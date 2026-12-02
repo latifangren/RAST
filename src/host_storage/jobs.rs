@@ -13,12 +13,14 @@
 //! a restart marks any non-terminal operation `failed` ("interrupted by
 //! restart") instead of silently resuming it.
 
+use serde::Serialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use sqlx::{Row, SqlitePool};
 
 use crate::{
     audit::{self, AuditLog},
+    config::Config,
     error::{AppError, AppResult},
     events::EventBus,
     host_storage::{
@@ -891,6 +893,122 @@ async fn set_managed_desired(db: &SqlitePool, mount_point: &str, desired: &str) 
     .bind(mount_point)
     .execute(db)
     .await;
+}
+
+/// What adopting a CasaOS-owned mount recorded, as the API returns it.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdoptedMount {
+    pub mount_point: String,
+    pub filesystem_uuid: String,
+    pub filesystem: String,
+    pub read_only: bool,
+}
+
+/// Adopt an observed CasaOS-owned mount as a RAST managed mount (Tahap 5
+/// step 2, proposal §12 + §14.5). Performs no mount syscall: the mount is
+/// already there, and adoption only records desired state `mounted`
+/// through the same row a mount job writes, so startup reconciliation
+/// keeps it and the coexistence report starts calling it RAST-owned.
+///
+/// Refusals (fail-closed):
+/// * mount not observed in the mount table → 404;
+/// * mount not CasaOS-owned (anything under `/DATA`) → 400;
+/// * the `/DATA` mountpoint itself → 400: the core data dir is never
+///   adopted or moved until backup + rollback are verified separately;
+/// * pseudo filesystems → 400;
+/// * filesystem UUID unknown → 400 (identity is mandatory for a managed
+///   mount: a device path that changes after reboot must not silently
+///   rebind the adoption to another disk).
+pub(crate) async fn adopt_casaos_mount(
+    db: &SqlitePool,
+    config: &Config,
+    mount_point: &str,
+    actor_id: i64,
+) -> AppResult<AdoptedMount> {
+    use crate::host_storage::casaos;
+    let managed: Vec<String> = sqlx::query("SELECT mount_point FROM managed_mounts")
+        .fetch_all(db)
+        .await
+        .map_err(|e| AppError::internal(format!("cannot list managed mounts: {e}")))?
+        .iter()
+        .map(|row| row.get::<String, _>("mount_point"))
+        .collect();
+    let inventory = collect_inventory(config);
+    let Some(mount) = inventory
+        .mounts
+        .iter()
+        .find(|m| m.mount_point == mount_point)
+    else {
+        return Err(AppError::NotFound("mount not observed"));
+    };
+    if mount.pseudo {
+        return Err(AppError::bad_request(
+            "pseudo filesystems cannot be adopted",
+        ));
+    }
+    if mount_point == casaos::DATA_DIR {
+        return Err(AppError::bad_request(
+            "/DATA itself is never adopted: the core data dir stays put until backup and rollback are verified",
+        ));
+    }
+    let owner = casaos::mount_owner(mount_point, &config.data_dir, &config.storage_dir, &managed);
+    if owner != "casaos" {
+        return Err(AppError::bad_request(format!(
+            "mount is not CasaOS-owned (owner: {owner})"
+        )));
+    }
+    let mut found: Option<(host_storage::DeviceDto, host_storage::PartitionDto)> = None;
+    for device in &inventory.devices {
+        for partition in &device.partitions {
+            if same_source(&mount.source, std::path::Path::new(&partition.path)) {
+                found = Some((device.clone(), partition.clone()));
+                break;
+            }
+        }
+        if found.is_some() {
+            break;
+        }
+    }
+    let Some((device, partition)) = found else {
+        return Err(AppError::bad_request(
+            "mount source is not a known partition",
+        ));
+    };
+    let Some(uuid) = partition.uuid.clone() else {
+        return Err(AppError::bad_request(
+            "filesystem UUID is unknown: adoption needs a stable identity",
+        ));
+    };
+    let options: Vec<&str> = mount
+        .options
+        .split(',')
+        .filter(|o| policy::ALLOWED_MOUNT_OPTIONS.contains(o))
+        .collect();
+    let mount_options = json!({
+        "readOnly": mount.readonly,
+        "options": options,
+    });
+    upsert_managed_mount(
+        db,
+        ManagedMountRecord {
+            filesystem_uuid: &uuid,
+            partition_uuid: partition.part_uuid.as_deref(),
+            device_wwn: device.wwn.as_deref(),
+            last_device_path: &partition.path,
+            mount_point,
+            filesystem_type: &mount.filesystem,
+            mount_options: &mount_options,
+            created_by: actor_id,
+        },
+    )
+    .await?;
+    Ok(AdoptedMount {
+        mount_point: mount_point.to_string(),
+        filesystem_uuid: uuid,
+        filesystem: mount.filesystem.clone(),
+        read_only: mount.readonly,
+    })
 }
 
 /// Run a mount operation to its terminal state. Never panics; every failure

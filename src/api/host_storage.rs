@@ -89,6 +89,35 @@ pub fn routes() -> Router<AppState> {
         )
         .route("/api/admin/storage/casaos", get(casaos_report))
         .route(
+            "/api/admin/storage/casaos/mounts/adopt",
+            post(adopt_casaos_mount),
+        )
+        .route(
+            "/api/admin/storage/casaos/apps/{app}/import",
+            post(import_casaos_app),
+        )
+        .route(
+            "/api/admin/storage/casaos/imports",
+            get(list_casaos_imports),
+        )
+        .route(
+            "/api/admin/storage/casaos/imports/{id}",
+            delete(delete_casaos_import),
+        )
+        .route(
+            "/api/admin/storage/casaos/imports/{id}/handover-autostart",
+            post(handover_autostart),
+        )
+        .route(
+            "/api/admin/storage/casaos/imports/{id}/revert-autostart",
+            post(revert_autostart),
+        )
+        .route(
+            "/api/admin/storage/casaos/removal-readiness",
+            get(casaos_removal_readiness),
+        )
+        .route("/api/admin/storage/casaos/remove", post(remove_casaos))
+        .route(
             "/api/admin/storage/casaos/apps/{app}",
             get(casaos_app_preview),
         )
@@ -1419,17 +1448,23 @@ async fn casaos_report(
     State(state): State<AppState>,
     _admin: AdminUser,
 ) -> AppResult<Json<casaos::CasaOsReport>> {
+    let managed = managed_mount_points(&state.db).await?;
+    let mut report = casaos::build_report(&state.config, &state.docker, &managed).await;
+    report.imports = casaos::list_imports(&state.db).await?;
+    report.adopted_mounts = managed;
+    Ok(Json(report))
+}
+
+/// Mountpoints recorded as RAST managed mounts (adopted or mounted).
+async fn managed_mount_points(db: &sqlx::SqlitePool) -> AppResult<Vec<String>> {
     use sqlx::Row;
-    let managed: Vec<String> = sqlx::query("SELECT mount_point FROM managed_mounts")
-        .fetch_all(&state.db)
+    Ok(sqlx::query("SELECT mount_point FROM managed_mounts")
+        .fetch_all(db)
         .await
         .map_err(|e| AppError::internal(format!("cannot list managed mounts: {e}")))?
         .iter()
         .map(|row| row.get::<String, _>("mount_point"))
-        .collect();
-    Ok(Json(
-        casaos::build_report(&state.config, &state.docker, &managed).await,
-    ))
+        .collect())
 }
 
 /// A CasaOS application name as it appears under `/DATA/AppData`: one safe
@@ -1447,16 +1482,11 @@ fn valid_casa_app_name(name: &str) -> bool {
         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
 }
 
-/// GET /api/admin/storage/casaos/apps/{app} — the import preview for one
-/// CasaOS application: its services, images, published ports, volumes and
-/// environment variable names, plus what a RAST-managed import would have
-/// to change. Read-only; nothing is imported or started.
-async fn casaos_app_preview(
-    State(state): State<AppState>,
-    _admin: AdminUser,
-    Path(app): Path<String>,
-) -> AppResult<Json<casaos::ComposeMapping>> {
-    if !valid_casa_app_name(&app) {
+/// Shared by the preview and the import: find the app in AppData and map
+/// its Compose file through the Docker worker. Read-only; nothing is
+/// started.
+async fn load_casa_mapping(state: &AppState, app: &str) -> AppResult<casaos::ComposeMapping> {
+    if !valid_casa_app_name(app) {
         return Err(AppError::bad_request("invalid CasaOS application name"));
     }
     let scan = casaos::scan_appdata();
@@ -1471,8 +1501,317 @@ async fn casaos_app_preview(
         .docker
         .compose_inspect(&compose_path.display().to_string())
         .await?;
-    Ok(Json(casaos::map_compose(
+    Ok(casaos::map_compose(
         &normalized,
         std::path::Path::new(&found.path),
-    )))
+    ))
+}
+
+/// GET /api/admin/storage/casaos/apps/{app} — the import preview for one
+/// CasaOS application: its services, images, published ports, volumes and
+/// environment variable names, plus what a RAST-managed import would have
+/// to change. Read-only; nothing is imported or started.
+async fn casaos_app_preview(
+    State(state): State<AppState>,
+    _admin: AdminUser,
+    Path(app): Path<String>,
+) -> AppResult<Json<casaos::ComposeMapping>> {
+    Ok(Json(load_casa_mapping(&state, &app).await?))
+}
+
+// ---------------------------------------------------------------------------
+// Tahap 5 step 2 — ownership transition, staged and gated (proposal §12)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct AdoptMountBody {
+    #[serde(rename = "mountPoint")]
+    mount_point: String,
+}
+
+/// POST /api/admin/storage/casaos/mounts/adopt — adopt an observed
+/// CasaOS-owned mount as a RAST managed mount. No mount syscall happens;
+/// only desired state is recorded (the Tahap 3 machinery keeps it from
+/// then on). Refuses /DATA itself, non-CasaOS mounts, pseudo filesystems
+/// and mounts without a filesystem UUID.
+async fn adopt_casaos_mount(
+    State(state): State<AppState>,
+    admin: AdminUser,
+    ip: ClientIp,
+    Json(body): Json<AdoptMountBody>,
+) -> AppResult<Json<jobs::AdoptedMount>> {
+    let adopted =
+        jobs::adopt_casaos_mount(&state.db, &state.config, &body.mount_point, admin.0.id).await?;
+    audit::record_with_events(
+        &state.db,
+        &state.events,
+        AuditLog::new("casaos.mount.adopt")
+            .actor(&admin.0)
+            .object("mount", adopted.mount_point.clone())
+            .success()
+            .detail(format!(
+                "CasaOS mount {} adopted as a RAST managed mount (uuid {})",
+                adopted.mount_point, adopted.filesystem_uuid
+            ))
+            .ip(ip.as_string()),
+    )
+    .await;
+    Ok(Json(adopted))
+}
+
+/// POST /api/admin/storage/casaos/apps/{app}/import — record a CasaOS app's
+/// Compose mapping as a metadata-only import. Nothing is started: the
+/// record holds the mapping (environment values were already dropped by
+/// the mapper) and the autostart decision stays with CasaOS until an
+/// explicit handover.
+async fn import_casaos_app(
+    State(state): State<AppState>,
+    admin: AdminUser,
+    ip: ClientIp,
+    Path(app): Path<String>,
+) -> AppResult<Json<casaos::CasaAppImport>> {
+    let mapping = load_casa_mapping(&state, &app).await?;
+    let slug = crate::api::apps::slugify(&app);
+    let imported = casaos::import_casa_app(
+        &state.db,
+        &app,
+        &slug,
+        &mapping.compose_path,
+        &serde_json::to_value(&mapping)
+            .map_err(|e| AppError::internal(format!("cannot serialize mapping: {e}")))?,
+        &admin.0.username,
+    )
+    .await?;
+    audit::record_with_events(
+        &state.db,
+        &state.events,
+        AuditLog::new("casaos.app.import")
+            .actor(&admin.0)
+            .object("casaos_app", app.clone())
+            .success()
+            .detail(format!(
+                "CasaOS app {app} imported as metadata (slug {slug})"
+            ))
+            .ip(ip.as_string()),
+    )
+    .await;
+    Ok(Json(imported))
+}
+
+/// GET /api/admin/storage/casaos/imports — all recorded app imports.
+async fn list_casaos_imports(
+    State(state): State<AppState>,
+    _admin: AdminUser,
+) -> AppResult<Json<Vec<casaos::CasaAppImport>>> {
+    Ok(Json(casaos::list_imports(&state.db).await?))
+}
+
+/// DELETE /api/admin/storage/casaos/imports/{id} — delete an import record.
+/// Metadata only; nothing running is touched.
+async fn delete_casaos_import(
+    State(state): State<AppState>,
+    admin: AdminUser,
+    ip: ClientIp,
+    Path(id): Path<String>,
+) -> AppResult<Json<serde_json::Value>> {
+    let deleted = casaos::delete_import(&state.db, &id).await?;
+    if !deleted {
+        return Err(AppError::NotFound("CasaOS import not found"));
+    }
+    audit::record_with_events(
+        &state.db,
+        &state.events,
+        AuditLog::new("casaos.app.import.delete")
+            .actor(&admin.0)
+            .object("casaos_import", id)
+            .success()
+            .detail("CasaOS import record deleted (metadata only)".to_string())
+            .ip(ip.as_string()),
+    )
+    .await;
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Debug, Deserialize)]
+struct CasaConfirmBody {
+    confirm: Option<bool>,
+}
+
+/// Port conflicts that involve one CasaOS app, from a fresh report.
+fn app_port_conflicts(report: &casaos::CasaOsReport, app: &str) -> Vec<casaos::PortConflict> {
+    let prefix = format!("{app}/");
+    report
+        .port_conflicts
+        .iter()
+        .filter(|c| c.users.iter().any(|u| u.starts_with(&prefix)))
+        .cloned()
+        .collect()
+}
+
+/// POST /api/admin/storage/casaos/imports/{id}/handover-autostart — record
+/// that the autostart decision for one imported app moved from CasaOS to
+/// RAST. Needs `confirm: true`, and refuses while the app's ports
+/// conflict with RAST or another app. No container is started or stopped:
+/// RAST has no autostart engine, so the handover is the operator's
+/// attestation that CasaOS autostart for the app is off, and it is
+/// reversible via `revert-autostart`.
+async fn handover_autostart(
+    State(state): State<AppState>,
+    admin: AdminUser,
+    ip: ClientIp,
+    Path(id): Path<String>,
+    Json(body): Json<CasaConfirmBody>,
+) -> AppResult<Json<casaos::CasaAppImport>> {
+    if !body.confirm.unwrap_or(false) {
+        return Err(AppError::bad_request(
+            "autostart handover requires confirm: true",
+        ));
+    }
+    let Some(import) = casaos::get_import(&state.db, &id).await? else {
+        return Err(AppError::NotFound("CasaOS import not found"));
+    };
+    if import.autostart_state != "casaos" {
+        return Err(AppError::bad_request("autostart is already handed over"));
+    }
+    let managed = managed_mount_points(&state.db).await?;
+    let report = casaos::build_report(&state.config, &state.docker, &managed).await;
+    let conflicts = app_port_conflicts(&report, &import.app);
+    if !conflicts.is_empty() {
+        let ports: Vec<String> = conflicts
+            .iter()
+            .map(|c| format!("{}/{}", c.host_port, c.protocol))
+            .collect();
+        return Err(AppError::conflict(format!(
+            "cannot hand over autostart while the app's ports conflict: {}",
+            ports.join(", ")
+        )));
+    }
+    let updated = casaos::set_autostart_state(&state.db, &id, "handed_over")
+        .await?
+        .ok_or(AppError::NotFound("CasaOS import not found"))?;
+    audit::record_with_events(
+        &state.db,
+        &state.events,
+        AuditLog::new("casaos.app.autostart.handover")
+            .actor(&admin.0)
+            .object("casaos_import", id)
+            .success()
+            .detail(format!(
+                "Autostart for CasaOS app {} handed over to RAST (operator attests CasaOS autostart is off; no container was started or stopped)",
+                import.app
+            ))
+            .ip(ip.as_string()),
+    )
+    .await;
+    Ok(Json(updated))
+}
+
+/// POST /api/admin/storage/casaos/imports/{id}/revert-autostart — hand the
+/// autostart decision for one imported app back to CasaOS. Needs
+/// `confirm: true`. No container is started or stopped.
+async fn revert_autostart(
+    State(state): State<AppState>,
+    admin: AdminUser,
+    ip: ClientIp,
+    Path(id): Path<String>,
+    Json(body): Json<CasaConfirmBody>,
+) -> AppResult<Json<casaos::CasaAppImport>> {
+    if !body.confirm.unwrap_or(false) {
+        return Err(AppError::bad_request(
+            "autostart revert requires confirm: true",
+        ));
+    }
+    let Some(import) = casaos::get_import(&state.db, &id).await? else {
+        return Err(AppError::NotFound("CasaOS import not found"));
+    };
+    if import.autostart_state != "handed_over" {
+        return Err(AppError::bad_request("autostart is not handed over"));
+    }
+    let updated = casaos::set_autostart_state(&state.db, &id, "casaos")
+        .await?
+        .ok_or(AppError::NotFound("CasaOS import not found"))?;
+    audit::record_with_events(
+        &state.db,
+        &state.events,
+        AuditLog::new("casaos.app.autostart.revert")
+            .actor(&admin.0)
+            .object("casaos_import", id)
+            .success()
+            .detail(format!(
+                "Autostart for CasaOS app {} handed back to CasaOS",
+                import.app
+            ))
+            .ip(ip.as_string()),
+    )
+    .await;
+    Ok(Json(updated))
+}
+
+/// GET /api/admin/storage/casaos/removal-readiness — every gate for CasaOS
+/// removal and its state. Readiness alone never authorises removal.
+async fn casaos_removal_readiness(
+    State(state): State<AppState>,
+    _admin: AdminUser,
+) -> AppResult<Json<casaos::RemovalReadiness>> {
+    let adopted = managed_mount_points(&state.db).await?;
+    Ok(Json(
+        casaos::removal_readiness(&state.db, &state.config, &state.docker, &adopted).await?,
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+struct RemoveCasaOsBody {
+    confirm: Option<bool>,
+    typed: Option<String>,
+}
+
+/// POST /api/admin/storage/casaos/remove — the gated CasaOS removal. The
+/// removal step itself is NOT implemented: the endpoint evaluates the
+/// readiness gates and refuses (409 with the unmet gates) until all pass,
+/// and even then refuses (503) because there is no verified /DATA backup
+/// mechanism and no rollback path yet. Nothing is ever deleted here.
+async fn remove_casaos(
+    State(state): State<AppState>,
+    admin: AdminUser,
+    ip: ClientIp,
+    Json(body): Json<RemoveCasaOsBody>,
+) -> AppResult<Json<serde_json::Value>> {
+    let adopted = managed_mount_points(&state.db).await?;
+    let readiness =
+        casaos::removal_readiness(&state.db, &state.config, &state.docker, &adopted).await?;
+    let confirmed = body.confirm.unwrap_or(false) && body.typed.as_deref() == Some("casaos");
+    if !readiness.ready {
+        let unmet: Vec<String> = readiness
+            .gates
+            .iter()
+            .filter(|g| !g.satisfied)
+            .map(|g| format!("{}: {}", g.id, g.detail))
+            .collect();
+        audit::record_with_events(
+            &state.db,
+            &state.events,
+            AuditLog::new("casaos.remove.refused")
+                .actor(&admin.0)
+                .object("casaos", "casaos")
+                .success()
+                .detail(format!(
+                    "CasaOS removal refused ({} unmet gates)",
+                    unmet.len()
+                ))
+                .ip(ip.as_string()),
+        )
+        .await;
+        return Err(AppError::conflict(format!(
+            "CasaOS removal is refused: {}",
+            unmet.join(" ")
+        )));
+    }
+    if !confirmed {
+        return Err(AppError::bad_request(
+            "CasaOS removal requires confirm: true and typed: \"casaos\"",
+        ));
+    }
+    Err(AppError::unavailable(
+        "CasaOS removal is not implemented yet: the final removal step is pending a verified /DATA backup mechanism and a rollback path",
+    ))
 }

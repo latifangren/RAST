@@ -9,7 +9,7 @@
 
 import type { AppContext, AppDefinition } from "../../core/app";
 import { clear, h } from "../../core/dom";
-import { errorMessage } from "../../core/ui";
+import { confirmDialog, errorMessage } from "../../core/ui";
 
 interface MarkerView {
   path: string;
@@ -75,6 +75,26 @@ interface ConflictView {
   users: string[];
 }
 
+interface ImportView {
+  id: string;
+  app: string;
+  slug: string;
+  composePath: string;
+  autostartState: string;
+}
+
+interface GateView {
+  id: string;
+  label: string;
+  satisfied: boolean;
+  detail: string;
+}
+
+interface ReadinessView {
+  ready: boolean;
+  gates: GateView[];
+}
+
 interface ReportView {
   detected: boolean;
   markers: MarkerView[];
@@ -88,6 +108,8 @@ interface ReportView {
   dockerReason?: string | null;
   portConflicts: ConflictView[];
   generatedAtMs: number;
+  imports: ImportView[];
+  adoptedMounts: string[];
 }
 
 class CasaOsApp {
@@ -137,7 +159,15 @@ class CasaOsApp {
         signal: controller.signal,
       });
       if (this.disposed || controller.signal.aborted) return;
-      this.render(report);
+      // Readiness is best-effort: an older backend has no endpoint, and
+      // the report stays usable without the removal section.
+      const readiness = await this.ctx.api
+        .get<ReadinessView>("/api/admin/storage/casaos/removal-readiness", undefined, {
+          signal: controller.signal,
+        })
+        .catch(() => null);
+      if (this.disposed || controller.signal.aborted) return;
+      this.render(report, readiness);
       this.status.textContent = `Report from ${new Date(report.generatedAtMs).toLocaleString()}. Read-only: nothing here moves, deletes or starts anything.`;
     } catch (error) {
       if (this.disposed || controller.signal.aborted) return;
@@ -149,7 +179,7 @@ class CasaOsApp {
     }
   }
 
-  private render(report: ReportView): void {
+  private render(report: ReportView, readiness: ReadinessView | null): void {
     clear(this.content);
     const detection = report.detected
       ? `CasaOS detected — AppData at ${report.appdataPath} is readable.`
@@ -198,29 +228,95 @@ class CasaOsApp {
     this.content.append(
       h("h3", {}, "Mounts"),
       h(
+        "p",
+        { class: "small muted" },
+        "Adopting a CasaOS-owned mount records it as a RAST managed mount — no mount command runs; the mount is already there. /DATA itself is never adoptable.",
+      ),
+      h(
         "table",
         { class: "table" },
         h(
           "thead",
           {},
-          h("tr", {}, h("th", {}, "Mount point"), h("th", {}, "Source"), h("th", {}, "Filesystem"), h("th", {}, "Owner")),
+          h("tr", {}, h("th", {}, "Mount point"), h("th", {}, "Source"), h("th", {}, "Filesystem"), h("th", {}, "Owner"), h("th", {}, "")),
         ),
         h(
           "tbody",
           {},
-          ...report.mounts.map((mount) =>
-            h(
-              "tr",
-              {},
-              h("td", {}, mount.mountPoint),
-              h("td", {}, mount.source),
-              h("td", {}, mount.filesystem),
-              h("td", {}, mount.owner),
-            ),
-          ),
+          ...report.mounts.map((mount) => this.mountRow(mount, report.adoptedMounts)),
         ),
       ),
     );
+
+    if (report.imports.length > 0) {
+      this.content.append(
+        h("h3", {}, `Imported apps (${report.imports.length})`),
+        h(
+          "p",
+          { class: "small muted" },
+          "Metadata records only — importing never starts a container. Autostart handover records that the autostart decision moved to RAST; RAST has no autostart engine, so nothing starts or stops.",
+        ),
+        h(
+          "table",
+          { class: "table" },
+          h(
+            "thead",
+            {},
+            h("tr", {}, h("th", {}, "App"), h("th", {}, "Slug"), h("th", {}, "Autostart"), h("th", {}, "")),
+          ),
+          h(
+            "tbody",
+            {},
+            ...report.imports.map((imp) => this.importRow(imp)),
+          ),
+        ),
+      );
+    }
+
+    if (readiness) {
+      this.content.append(
+        h("h3", {}, "Remove CasaOS"),
+        h(
+          "p",
+          { class: "small muted" },
+          readiness.ready
+            ? "All gates pass — but the removal step itself is not implemented yet, so removal still refuses."
+            : "CasaOS cannot be removed yet. Every gate below must pass first, and the removal step itself is still pending.",
+        ),
+        h(
+          "table",
+          { class: "table" },
+          h(
+            "thead",
+            {},
+            h("tr", {}, h("th", {}, "Gate"), h("th", {}, "Status"), h("th", {}, "Detail")),
+          ),
+          h(
+            "tbody",
+            {},
+            ...readiness.gates.map((gate) =>
+              h(
+                "tr",
+                {},
+                h("td", {}, gate.label),
+                h("td", {}, gate.satisfied ? "Pass" : "Blocked"),
+                h("td", {}, gate.detail),
+              ),
+            ),
+          ),
+        ),
+        h(
+          "button",
+          {
+            class: "btn btn-sm btn-danger",
+            type: "button",
+            disabled: !readiness.ready,
+            onClick: () => void this.removeCasaOs(),
+          },
+          "Remove CasaOS",
+        ),
+      );
+    }
 
     if (!report.appdataReadable) {
       this.content.append(
@@ -241,7 +337,7 @@ class CasaOsApp {
         h(
           "tbody",
           {},
-          ...report.apps.map((app) => this.appRow(app)),
+          ...report.apps.map((app) => this.appRow(app, report.imports)),
         ),
       ),
     );
@@ -250,7 +346,191 @@ class CasaOsApp {
     }
   }
 
-  private appRow(app: AppView): HTMLElement {
+  private mountRow(mount: MountView, adoptedMounts: string[]): HTMLElement {
+    const adopted = adoptedMounts.includes(mount.mountPoint);
+    const adoptable = mount.owner === "casaos" && mount.mountPoint !== "/DATA" && !adopted;
+    return h(
+      "tr",
+      {},
+      h("td", {}, mount.mountPoint),
+      h("td", {}, mount.source),
+      h("td", {}, mount.filesystem),
+      h("td", {}, adopted ? "rast (adopted)" : mount.owner),
+      h(
+        "td",
+        {},
+        adopted
+          ? h("span", { class: "small faint" }, "adopted")
+          : adoptable
+            ? h(
+                "button",
+                {
+                  class: "btn btn-sm",
+                  type: "button",
+                  onClick: () => void this.adoptMount(mount.mountPoint),
+                },
+                "Adopt",
+              )
+            : h("span", {}, ""),
+      ),
+    );
+  }
+
+  private importRow(imp: ImportView): HTMLElement {
+    const handedOver = imp.autostartState === "handed_over";
+    return h(
+      "tr",
+      {},
+      h("td", {}, imp.app),
+      h("td", {}, imp.slug),
+      h("td", {}, handedOver ? "RAST (handed over)" : "CasaOS"),
+      h(
+        "td",
+        {},
+        h(
+          "div",
+          { class: "row" },
+          handedOver
+            ? h(
+                "button",
+                {
+                  class: "btn btn-sm",
+                  type: "button",
+                  onClick: () => void this.revertAutostart(imp),
+                },
+                "Hand back",
+              )
+            : h(
+                "button",
+                {
+                  class: "btn btn-sm",
+                  type: "button",
+                  onClick: () => void this.handoverAutostart(imp),
+                },
+                "Hand over autostart",
+              ),
+          h(
+            "button",
+            {
+              class: "btn btn-sm btn-danger",
+              type: "button",
+              onClick: () => void this.deleteImport(imp),
+            },
+            "Delete",
+          ),
+        ),
+      ),
+    );
+  }
+
+  private async adoptMount(mountPoint: string): Promise<void> {
+    const ok = await confirmDialog({
+      title: "Adopt CasaOS mount",
+      message: `Record ${mountPoint} as a RAST managed mount? No mount command runs — the mount is already there, and RAST only takes over its desired state from now on.`,
+      confirmLabel: "Adopt",
+      session: this.ctx.dialog("casaos-adopt", { mountPoint }),
+    });
+    if (!ok) return;
+    try {
+      await this.ctx.api.post("/api/admin/storage/casaos/mounts/adopt", { mountPoint });
+      this.ctx.toast.success(`Mount ${mountPoint} adopted`);
+      await this.refresh();
+    } catch (error) {
+      this.ctx.toast.error(`Could not adopt mount: ${errorMessage(error)}`);
+    }
+  }
+
+  private async importApp(app: AppView): Promise<void> {
+    try {
+      await this.ctx.api.post(`/api/admin/storage/casaos/apps/${encodeURIComponent(app.name)}/import`);
+      this.ctx.toast.success(`CasaOS app ${app.name} imported as metadata`);
+      await this.refresh();
+    } catch (error) {
+      this.ctx.toast.error(`Could not import app: ${errorMessage(error)}`);
+    }
+  }
+
+  private async handoverAutostart(imp: ImportView): Promise<void> {
+    const ok = await confirmDialog({
+      title: "Hand over autostart",
+      message: `Record that autostart for ${imp.app} moved from CasaOS to RAST? Confirm that CasaOS autostart for this app is off. No container is started or stopped by this.`,
+      confirmLabel: "Hand over",
+      session: this.ctx.dialog("casaos-handover", { importId: imp.id }),
+    });
+    if (!ok) return;
+    try {
+      await this.ctx.api.post(
+        `/api/admin/storage/casaos/imports/${encodeURIComponent(imp.id)}/handover-autostart`,
+        { confirm: true },
+      );
+      this.ctx.toast.success(`Autostart for ${imp.app} handed over to RAST`);
+      await this.refresh();
+    } catch (error) {
+      this.ctx.toast.error(`Could not hand over autostart: ${errorMessage(error)}`);
+    }
+  }
+
+  private async revertAutostart(imp: ImportView): Promise<void> {
+    const ok = await confirmDialog({
+      title: "Hand autostart back",
+      message: `Hand the autostart decision for ${imp.app} back to CasaOS? No container is started or stopped by this.`,
+      confirmLabel: "Hand back",
+      session: this.ctx.dialog("casaos-revert", { importId: imp.id }),
+    });
+    if (!ok) return;
+    try {
+      await this.ctx.api.post(
+        `/api/admin/storage/casaos/imports/${encodeURIComponent(imp.id)}/revert-autostart`,
+        { confirm: true },
+      );
+      this.ctx.toast.success(`Autostart for ${imp.app} handed back to CasaOS`);
+      await this.refresh();
+    } catch (error) {
+      this.ctx.toast.error(`Could not hand back autostart: ${errorMessage(error)}`);
+    }
+  }
+
+  private async deleteImport(imp: ImportView): Promise<void> {
+    const ok = await confirmDialog({
+      title: "Delete import record",
+      message: `Delete the metadata record for ${imp.app}? Nothing running is touched.`,
+      confirmLabel: "Delete",
+      danger: true,
+      session: this.ctx.dialog("casaos-import-delete", { importId: imp.id }),
+    });
+    if (!ok) return;
+    try {
+      await this.ctx.api.del(`/api/admin/storage/casaos/imports/${encodeURIComponent(imp.id)}`);
+      this.ctx.toast.success(`Import record for ${imp.app} deleted`);
+      await this.refresh();
+    } catch (error) {
+      this.ctx.toast.error(`Could not delete import: ${errorMessage(error)}`);
+    }
+  }
+
+  private async removeCasaOs(): Promise<void> {
+    const ok = await confirmDialog({
+      title: "Remove CasaOS",
+      message: "This is the final, destructive step of the migration. It is gated: the request is refused unless every readiness gate passes and the removal is confirmed here.",
+      confirmLabel: "Remove CasaOS",
+      danger: true,
+      requireTyped: "casaos",
+      session: this.ctx.dialog("casaos-remove", {}),
+    });
+    if (!ok) return;
+    try {
+      await this.ctx.api.post("/api/admin/storage/casaos/remove", {
+        confirm: true,
+        typed: "casaos",
+      });
+      this.ctx.toast.success("CasaOS removed");
+      await this.refresh();
+    } catch (error) {
+      this.ctx.toast.error(`CasaOS removal refused: ${errorMessage(error)}`);
+    }
+  }
+
+  private appRow(app: AppView, imports: ImportView[]): HTMLElement {
     const mappingState = !app.compose
       ? "no Compose file"
       : app.mapping
@@ -258,6 +538,7 @@ class CasaOsApp {
         : app.mappingSkipped
           ? "skipped (Docker worker off)"
           : app.mappingError ?? "not mapped";
+    const imported = imports.some((imp) => imp.app === app.name);
     const row = h(
       "tr",
       {},
@@ -267,17 +548,34 @@ class CasaOsApp {
       h(
         "td",
         {},
-        app.compose
-          ? h(
-              "button",
-              {
-                class: "btn btn-sm",
-                type: "button",
-                onClick: () => void this.showPreview(app, row),
-              },
-              "Preview import",
-            )
-          : h("span", {}, ""),
+        h(
+          "div",
+          { class: "row" },
+          app.compose
+            ? h(
+                "button",
+                {
+                  class: "btn btn-sm",
+                  type: "button",
+                  onClick: () => void this.showPreview(app, row),
+                },
+                "Preview import",
+              )
+            : h("span", {}, ""),
+          app.compose && !imported
+            ? h(
+                "button",
+                {
+                  class: "btn btn-sm",
+                  type: "button",
+                  onClick: () => void this.importApp(app),
+                },
+                "Import",
+              )
+            : imported
+              ? h("span", { class: "small faint" }, "imported")
+              : h("span", {}, ""),
+        ),
       ),
     );
     return row;

@@ -34,10 +34,12 @@ use std::{collections::BTreeMap, path::Path};
 
 use serde::Serialize;
 use serde_json::Value;
+use sqlx::{Row, SqlitePool};
 
 use crate::{
     config::Config,
     docker::{DockerError, DockerManager},
+    error::{AppError, AppResult},
     host_storage::{collect_inventory, MountDto},
 };
 
@@ -191,6 +193,14 @@ pub struct CasaOsReport {
     pub docker_reason: Option<String>,
     pub port_conflicts: Vec<PortConflict>,
     pub generated_at_ms: i64,
+    /// Imported CasaOS apps (metadata records, step 2). Filled in by the
+    /// report handler; `build_report` leaves it empty.
+    #[serde(default)]
+    pub imports: Vec<CasaAppImport>,
+    /// Mountpoints adopted as RAST managed mounts (step 2). Filled in by
+    /// the report handler; `build_report` leaves it empty.
+    #[serde(default)]
+    pub adopted_mounts: Vec<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -793,6 +803,8 @@ pub async fn build_report(
                     docker_reason: Some(error.to_string()),
                     port_conflicts,
                     generated_at_ms: now_ms(),
+                    imports: Vec::new(),
+                    adopted_mounts: Vec::new(),
                 };
             }
         }
@@ -813,6 +825,8 @@ pub async fn build_report(
         docker_reason,
         port_conflicts,
         generated_at_ms: now_ms(),
+        imports: Vec::new(),
+        adopted_mounts: Vec::new(),
     }
 }
 
@@ -823,6 +837,356 @@ fn now_ms() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_millis() as i64)
         .unwrap_or(0)
+}
+
+// ---------------------------------------------------------------------------
+// Step 2 — ownership transition, staged and gated (proposal §12, §14.5)
+// ---------------------------------------------------------------------------
+//
+// The proposal is explicit about what step 2 is NOT: RAST must observe
+// CasaOS-owned mounts but must never take over `fstab`, systemd units or
+// Docker binds automatically, and CasaOS must not be removed (nor `/DATA`
+// moved) until backup and rollback are verified separately. So step 2
+// implements the transitions that are safe to make explicit, and gates the
+// destructive one:
+//
+// * **Mount adoption** — an observed CasaOS-owned mount becomes a RAST
+//   managed mount (desired state `mounted`, via the Tahap 3 machinery).
+//   Adoption performs no mount syscall: the mount is already there. The
+//   `/DATA` mountpoint itself is never adoptable — that is the core data
+//   dir, and moving it waits for verified backup + rollback.
+// * **App import** — a CasaOS app's Compose mapping becomes a metadata
+//   record (`casaos_app_imports`, migration 0038). Nothing is started:
+//   the record holds the mapping only (environment values were already
+//   dropped by the mapper).
+// * **Autostart handover** — a per-app, explicitly confirmed record that
+//   the autostart decision for that app moved from CasaOS to RAST. RAST
+//   has no autostart engine: no container is started or stopped by this
+//   action, and the handover is the operator's attestation that CasaOS
+//   autostart for the app is off. It is reversible.
+// * **CasaOS removal** — NOT implemented. The readiness report lists
+//   every gate and its state, and the removal endpoint refuses until all
+//   gates pass. Two gates cannot pass yet (no verified /DATA backup, no
+//   rollback path), so removal stays refused; the endpoint exists so the
+//   refusal — and what is missing — is inspectable instead of implicit.
+
+/// One imported CasaOS application: metadata only, never a running app.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CasaAppImport {
+    pub id: String,
+    pub app: String,
+    pub slug: String,
+    pub compose_path: String,
+    /// The Compose mapping: services, volumes, ports, environment names.
+    pub mapping: Value,
+    /// `casaos` until an explicit, confirmed handover; then `handed_over`.
+    pub autostart_state: String,
+    pub created_by: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+fn import_from_row(row: &sqlx::sqlite::SqliteRow) -> CasaAppImport {
+    let mapping: Value =
+        serde_json::from_str(&row.get::<String, _>("mapping_json")).unwrap_or(Value::Null);
+    CasaAppImport {
+        id: row.get("id"),
+        app: row.get("app"),
+        slug: row.get("slug"),
+        compose_path: row.get("compose_path"),
+        mapping,
+        autostart_state: row.get("autostart_state"),
+        created_by: row.get("created_by"),
+        created_at: row.get("created_at"),
+        updated_at: row.get("updated_at"),
+    }
+}
+
+/// Record a CasaOS app import. Refuses when the app (or its slug) is
+/// already imported, or when the slug collides with a RAST-managed app —
+/// never overwrites, never auto-renames: the operator decides.
+pub async fn import_casa_app(
+    pool: &SqlitePool,
+    app: &str,
+    slug: &str,
+    compose_path: &str,
+    mapping: &Value,
+    created_by: &str,
+) -> AppResult<CasaAppImport> {
+    let taken: Option<String> =
+        sqlx::query_scalar("SELECT id FROM casaos_app_imports WHERE app = ? OR slug = ?")
+            .bind(app)
+            .bind(slug)
+            .fetch_optional(pool)
+            .await
+            .map_err(|e| AppError::internal(format!("cannot check existing imports: {e}")))?;
+    if taken.is_some() {
+        return Err(AppError::bad_request(
+            "CasaOS application is already imported",
+        ));
+    }
+    let rast_app: Option<String> = sqlx::query_scalar("SELECT id FROM apps WHERE slug = ?")
+        .bind(slug)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| AppError::internal(format!("cannot check RAST apps: {e}")))?;
+    if rast_app.is_some() {
+        return Err(AppError::bad_request(
+            "slug collides with a RAST-managed app; rename the CasaOS app first",
+        ));
+    }
+    let id = uuid::Uuid::new_v4().to_string();
+    let now = now_ms();
+    sqlx::query(
+        "INSERT INTO casaos_app_imports \
+         (id, app, slug, compose_path, mapping_json, autostart_state, created_by, created_at, updated_at) \
+         VALUES (?, ?, ?, ?, ?, 'casaos', ?, ?, ?)",
+    )
+    .bind(&id)
+    .bind(app)
+    .bind(slug)
+    .bind(compose_path)
+    .bind(mapping.to_string())
+    .bind(created_by)
+    .bind(now)
+    .bind(now)
+    .execute(pool)
+    .await
+    .map_err(|e| AppError::internal(format!("cannot record CasaOS import: {e}")))?;
+    get_import(pool, &id)
+        .await?
+        .ok_or(AppError::internal("CasaOS import vanished"))
+}
+
+/// All imports, oldest first.
+pub async fn list_imports(pool: &SqlitePool) -> AppResult<Vec<CasaAppImport>> {
+    let rows = sqlx::query(
+        "SELECT id, app, slug, compose_path, mapping_json, autostart_state, \
+         created_by, created_at, updated_at FROM casaos_app_imports ORDER BY created_at",
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(|e| AppError::internal(format!("cannot list CasaOS imports: {e}")))?;
+    Ok(rows.iter().map(import_from_row).collect())
+}
+
+/// One import by id, if any.
+pub async fn get_import(pool: &SqlitePool, id: &str) -> AppResult<Option<CasaAppImport>> {
+    let row = sqlx::query(
+        "SELECT id, app, slug, compose_path, mapping_json, autostart_state, \
+         created_by, created_at, updated_at FROM casaos_app_imports WHERE id = ?",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| AppError::internal(format!("cannot load CasaOS import: {e}")))?;
+    Ok(row.as_ref().map(import_from_row))
+}
+
+/// Delete an import record (metadata only — nothing running is touched).
+pub async fn delete_import(pool: &SqlitePool, id: &str) -> AppResult<bool> {
+    let done = sqlx::query("DELETE FROM casaos_app_imports WHERE id = ?")
+        .bind(id)
+        .execute(pool)
+        .await
+        .map_err(|e| AppError::internal(format!("cannot delete CasaOS import: {e}")))?;
+    Ok(done.rows_affected() > 0)
+}
+
+/// Move an import's autostart state. Only the two recorded states exist;
+/// anything else is a caller bug.
+pub async fn set_autostart_state(
+    pool: &SqlitePool,
+    id: &str,
+    state: &str,
+) -> AppResult<Option<CasaAppImport>> {
+    if state != "casaos" && state != "handed_over" {
+        return Err(AppError::bad_request("unknown autostart state"));
+    }
+    sqlx::query("UPDATE casaos_app_imports SET autostart_state = ?, updated_at = ? WHERE id = ?")
+        .bind(state)
+        .bind(now_ms())
+        .bind(id)
+        .execute(pool)
+        .await
+        .map_err(|e| AppError::internal(format!("cannot update autostart state: {e}")))?;
+    get_import(pool, id).await
+}
+
+// ---------------------------------------------------------------------------
+// Removal readiness (pure gate evaluation + async input gathering)
+// ---------------------------------------------------------------------------
+
+/// One gate in the CasaOS removal readiness report.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemovalGate {
+    pub id: String,
+    pub label: String,
+    pub satisfied: bool,
+    pub detail: String,
+}
+
+/// The readiness verdict: CasaOS may only be removed when every gate is
+/// satisfied. Two gates cannot pass yet (no verified /DATA backup, no
+/// rollback path), so `ready` is false until those mechanisms exist.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemovalReadiness {
+    pub ready: bool,
+    pub gates: Vec<RemovalGate>,
+}
+
+/// Pure evaluation of the removal gates, so the verdict is unit-testable
+/// without a host, Docker or a database.
+///
+/// * `report` — the step-1 report (mounts, apps, /DATA markers).
+/// * `imports` — the recorded app imports.
+/// * `adopted_mounts` — mountpoints already adopted as managed mounts.
+/// * `backup_verified` — a verified backup snapshot covering /DATA exists.
+pub fn evaluate_removal_gates(
+    report: &CasaOsReport,
+    imports: &[CasaAppImport],
+    adopted_mounts: &[String],
+    backup_verified: bool,
+) -> Vec<RemovalGate> {
+    let mut gates = Vec::new();
+    gates.push(RemovalGate {
+        id: "backup-verified".into(),
+        label: "Verified backup of /DATA".into(),
+        satisfied: backup_verified,
+        detail: if backup_verified {
+            "A verified backup snapshot covering /DATA exists.".into()
+        } else {
+            "No verified backup snapshot covers /DATA: RAST backup scopes \
+             (db, config, users, apps, system) never include host data. \
+             CasaOS must not be removed until a /DATA backup exists and is \
+             verified separately."
+                .into()
+        },
+    });
+    gates.push(RemovalGate {
+        id: "rollback-available".into(),
+        label: "Rollback path".into(),
+        satisfied: false,
+        detail: "No CasaOS reinstall/rollback path is implemented in RAST; \
+            removal cannot be undone from here."
+            .into(),
+    });
+    let unadopted: Vec<&str> = report
+        .mounts
+        .iter()
+        .filter(|m| m.owner == "casaos" && m.mount_point != DATA_DIR)
+        .map(|m| m.mount_point.as_str())
+        .filter(|point| !adopted_mounts.iter().any(|a| a == point))
+        .collect();
+    gates.push(RemovalGate {
+        id: "mounts-adopted".into(),
+        label: "CasaOS mounts adopted".into(),
+        satisfied: unadopted.is_empty(),
+        detail: if unadopted.is_empty() {
+            "Every CasaOS-owned mount besides /DATA itself is adopted as a \
+             RAST managed mount (or there are none)."
+                .into()
+        } else {
+            format!(
+                "CasaOS-owned mounts not yet adopted: {}.",
+                unadopted.join(", ")
+            )
+        },
+    });
+    let imported_apps: Vec<&str> = imports.iter().map(|i| i.app.as_str()).collect();
+    let unimported: Vec<&str> = report
+        .apps
+        .iter()
+        .map(|a| a.app.name.as_str())
+        .filter(|name| !imported_apps.contains(name))
+        .collect();
+    let not_handed_over: Vec<&str> = imports
+        .iter()
+        .filter(|i| i.autostart_state != "handed_over")
+        .map(|i| i.app.as_str())
+        .collect();
+    gates.push(RemovalGate {
+        id: "apps-handed-over".into(),
+        label: "CasaOS apps imported and handed over".into(),
+        satisfied: unimported.is_empty() && not_handed_over.is_empty(),
+        detail: match (unimported.is_empty(), not_handed_over.is_empty()) {
+            (true, true) => "Every CasaOS app is imported and its autostart \
+                is handed over (or there are no CasaOS apps)."
+                .into(),
+            (false, true) => format!("CasaOS apps not yet imported: {}.", unimported.join(", ")),
+            (true, false) => format!(
+                "Imported apps whose autostart is still CasaOS-owned: {}.",
+                not_handed_over.join(", ")
+            ),
+            (false, false) => format!(
+                "CasaOS apps not yet imported: {}; imported apps whose \
+                 autostart is still CasaOS-owned: {}.",
+                unimported.join(", "),
+                not_handed_over.join(", ")
+            ),
+        },
+    });
+    let data_present = report
+        .markers
+        .iter()
+        .any(|m| m.path == DATA_DIR && m.exists);
+    gates.push(RemovalGate {
+        id: "data-preserved".into(),
+        label: "/DATA untouched".into(),
+        satisfied: data_present,
+        detail: if data_present {
+            "/DATA is still present and untouched; nothing has moved it.".into()
+        } else {
+            "/DATA is not present on this host; there is nothing to preserve \
+             (and nothing CasaOS-shaped to remove)."
+                .into()
+        },
+    });
+    gates.push(RemovalGate {
+        id: "explicit-confirmation".into(),
+        label: "Explicit confirmation".into(),
+        satisfied: false,
+        detail: "Removal needs confirm:true plus the typed word 'casaos' in \
+            the removal request itself; readiness alone never authorises it."
+            .into(),
+    });
+    gates
+}
+
+/// Gather the inputs and evaluate the gates. The backup check looks for a
+/// completed RAST backup whose scope covers host data; no current scope
+/// does, so the gate stays unsatisfied until a /DATA backup mechanism
+/// exists.
+pub async fn removal_readiness(
+    pool: &SqlitePool,
+    config: &Config,
+    docker: &DockerManager,
+    adopted_mounts: &[String],
+) -> AppResult<RemovalReadiness> {
+    let managed: Vec<String> = sqlx::query("SELECT mount_point FROM managed_mounts")
+        .fetch_all(pool)
+        .await
+        .map_err(|e| AppError::internal(format!("cannot list managed mounts: {e}")))?
+        .iter()
+        .map(|row| row.get::<String, _>("mount_point"))
+        .collect();
+    let report = build_report(config, docker, &managed).await;
+    let imports = list_imports(pool).await?;
+    let backup_verified: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM backups WHERE status = 'completed' \
+         AND sha256 != '' AND scope LIKE '%\"data\"%'",
+    )
+    .fetch_one(pool)
+    .await
+    .map_err(|e| AppError::internal(format!("cannot check backups: {e}")))?;
+    let gates = evaluate_removal_gates(&report, &imports, adopted_mounts, backup_verified > 0);
+    Ok(RemovalReadiness {
+        ready: gates.iter().all(|g| g.satisfied),
+        gates,
+    })
 }
 
 #[cfg(test)]
@@ -1000,5 +1364,258 @@ mod tests {
         let missing = scan_appdata_at(&dir.path().join("NoSuchDir"));
         assert!(!missing.readable);
         assert!(missing.apps.is_empty());
+    }
+
+    async fn import_pool() -> SqlitePool {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .connect("sqlite::memory:")
+            .await
+            .expect("in-memory pool");
+        sqlx::query(
+            "CREATE TABLE apps (id TEXT PRIMARY KEY, name TEXT NOT NULL, \
+             slug TEXT NOT NULL UNIQUE, compose TEXT NOT NULL)",
+        )
+        .execute(&pool)
+        .await
+        .expect("apps table");
+        sqlx::query(include_str!("../../migrations/0038_casaos_app_imports.sql"))
+            .execute(&pool)
+            .await
+            .expect("casaos imports migration");
+        pool
+    }
+
+    fn sample_mapping() -> Value {
+        json!({
+            "app": "nextcloud",
+            "composePath": "/DATA/AppData/nextcloud/docker-compose.yml",
+            "services": [{"name": "web", "image": "nextcloud:29", "ports": [{"host": 8080, "container": 80, "protocol": "tcp"}], "volumes": [], "environment": [], "dependsOn": []}],
+            "topVolumes": [],
+            "topNetworks": [],
+            "notes": []
+        })
+    }
+
+    #[tokio::test]
+    async fn casaos_import_roundtrip_and_autostart_states() {
+        let pool = import_pool().await;
+        let mapping = sample_mapping();
+        let imported = import_casa_app(
+            &pool,
+            "nextcloud",
+            "nextcloud",
+            "/DATA/AppData/nextcloud/docker-compose.yml",
+            &mapping,
+            "admin",
+        )
+        .await
+        .expect("import");
+        assert_eq!(imported.app, "nextcloud");
+        assert_eq!(imported.autostart_state, "casaos");
+        assert_eq!(imported.mapping["services"][0]["image"], "nextcloud:29");
+
+        // Same app or slug twice is refused, never overwritten.
+        assert!(import_casa_app(
+            &pool,
+            "nextcloud",
+            "nextcloud",
+            "/DATA/AppData/nextcloud/docker-compose.yml",
+            &mapping,
+            "admin",
+        )
+        .await
+        .is_err());
+        assert!(import_casa_app(
+            &pool,
+            "other",
+            "nextcloud",
+            "/DATA/AppData/other/docker-compose.yml",
+            &mapping,
+            "admin",
+        )
+        .await
+        .is_err());
+
+        // A slug collision with a RAST-managed app is refused too.
+        sqlx::query("INSERT INTO apps (id, name, slug, compose) VALUES (?, ?, ?, ?)")
+            .bind("rast-1")
+            .bind("Shop")
+            .bind("shop")
+            .bind("services: {}")
+            .execute(&pool)
+            .await
+            .expect("insert rast app");
+        assert!(import_casa_app(
+            &pool,
+            "shop",
+            "shop",
+            "/DATA/AppData/shop/docker-compose.yml",
+            &mapping,
+            "admin",
+        )
+        .await
+        .is_err());
+
+        // Autostart handover and revert are recorded state moves.
+        let handed = set_autostart_state(&pool, &imported.id, "handed_over")
+            .await
+            .expect("handover")
+            .expect("row");
+        assert_eq!(handed.autostart_state, "handed_over");
+        assert!(set_autostart_state(&pool, &imported.id, "bogus")
+            .await
+            .is_err());
+        let back = set_autostart_state(&pool, &imported.id, "casaos")
+            .await
+            .expect("revert")
+            .expect("row");
+        assert_eq!(back.autostart_state, "casaos");
+
+        assert_eq!(list_imports(&pool).await.expect("list").len(), 1);
+        assert!(delete_import(&pool, &imported.id).await.expect("delete"));
+        assert!(!delete_import(&pool, &imported.id)
+            .await
+            .expect("delete again"));
+        assert!(get_import(&pool, &imported.id)
+            .await
+            .expect("get")
+            .is_none());
+    }
+
+    fn empty_report() -> CasaOsReport {
+        CasaOsReport {
+            detected: false,
+            markers: vec![
+                CasaOsMarker {
+                    path: "/DATA".into(),
+                    exists: true,
+                    is_dir: true,
+                },
+                CasaOsMarker {
+                    path: "/DATA/AppData".into(),
+                    exists: false,
+                    is_dir: false,
+                },
+            ],
+            appdata_path: "/DATA/AppData".into(),
+            appdata_readable: false,
+            appdata_error: None,
+            apps: vec![],
+            mounts: vec![],
+            data_is_mount: false,
+            docker_available: false,
+            docker_reason: None,
+            port_conflicts: vec![],
+            generated_at_ms: 0,
+            imports: vec![],
+            adopted_mounts: vec![],
+        }
+    }
+
+    #[test]
+    fn removal_gates_refuse_without_backup_and_rollback() {
+        let report = empty_report();
+        let gates = evaluate_removal_gates(&report, &[], &[], false);
+        assert_eq!(gates.len(), 6);
+        assert!(!gates.iter().all(|g| g.satisfied));
+        let backup = gates.iter().find(|g| g.id == "backup-verified").unwrap();
+        assert!(!backup.satisfied);
+        let rollback = gates.iter().find(|g| g.id == "rollback-available").unwrap();
+        assert!(!rollback.satisfied);
+        // With nothing CasaOS-shaped around, the mount/app/data gates pass.
+        assert!(
+            gates
+                .iter()
+                .find(|g| g.id == "mounts-adopted")
+                .unwrap()
+                .satisfied
+        );
+        assert!(
+            gates
+                .iter()
+                .find(|g| g.id == "apps-handed-over")
+                .unwrap()
+                .satisfied
+        );
+        assert!(
+            gates
+                .iter()
+                .find(|g| g.id == "data-preserved")
+                .unwrap()
+                .satisfied
+        );
+    }
+
+    #[test]
+    fn removal_gates_list_unadopted_mounts_and_unimported_apps() {
+        let mut report = empty_report();
+        report.detected = true;
+        report.mounts = vec![
+            MountOwnership {
+                mount_point: "/DATA".into(),
+                source: "/dev/sda2".into(),
+                filesystem: "ext4".into(),
+                owner: "casaos".into(),
+            },
+            MountOwnership {
+                mount_point: "/DATA/media".into(),
+                source: "/dev/sdb1".into(),
+                filesystem: "ext4".into(),
+                owner: "casaos".into(),
+            },
+        ];
+        report.apps = vec![CasaAppReport {
+            app: CasaAppDir {
+                name: "nextcloud".into(),
+                path: "/DATA/AppData/nextcloud".into(),
+                entries: 3,
+                compose: None,
+            },
+            mapping: None,
+            mapping_error: None,
+            mapping_skipped: true,
+        }];
+        let gates = evaluate_removal_gates(&report, &[], &[], true);
+        let mounts = gates.iter().find(|g| g.id == "mounts-adopted").unwrap();
+        assert!(!mounts.satisfied);
+        // /DATA itself is never in the adoption list — only /DATA/media.
+        assert_eq!(
+            mounts.detail,
+            "CasaOS-owned mounts not yet adopted: /DATA/media."
+        );
+        let apps = gates.iter().find(|g| g.id == "apps-handed-over").unwrap();
+        assert!(!apps.satisfied);
+        assert!(apps.detail.contains("nextcloud"));
+
+        // Adopt the mount and import + hand over the app: those gates pass.
+        let adopted = vec!["/DATA/media".to_string()];
+        let imports = vec![CasaAppImport {
+            id: "i1".into(),
+            app: "nextcloud".into(),
+            slug: "nextcloud".into(),
+            compose_path: "/DATA/AppData/nextcloud/docker-compose.yml".into(),
+            mapping: json!({}),
+            autostart_state: "handed_over".into(),
+            created_by: "admin".into(),
+            created_at: 0,
+            updated_at: 0,
+        }];
+        let gates = evaluate_removal_gates(&report, &imports, &adopted, true);
+        assert!(
+            gates
+                .iter()
+                .find(|g| g.id == "mounts-adopted")
+                .unwrap()
+                .satisfied
+        );
+        assert!(
+            gates
+                .iter()
+                .find(|g| g.id == "apps-handed-over")
+                .unwrap()
+                .satisfied
+        );
+        // Backup + rollback still block removal.
+        assert!(!gates.iter().all(|g| g.satisfied));
     }
 }

@@ -78,6 +78,20 @@ this file by `scripts/changelog-section.sh`.
   `DELETE /api/admin/files/share-locations/{shareId}`. Managed in the
   Control Panel → Shares tab, which notes that quota does not apply to
   host folders.
+- Tahap 5 step 2 (proposal §12, §14.5): staged, gated ownership
+  transition from CasaOS to RAST. Mount adoption
+  (`POST /api/admin/storage/casaos/mounts/adopt`) records an observed
+  CasaOS-owned mount as a RAST managed mount — no mount syscall, and
+  `/DATA` itself is never adoptable. App import
+  (`POST /api/admin/storage/casaos/apps/{app}/import`) records a
+  CasaOS app's Compose mapping as metadata only (migration `0038`,
+  environment values never kept); autostart handover per app needs
+  explicit confirmation, refuses on port conflicts, starts or stops
+  nothing (RAST has no autostart engine), and is reversible. CasaOS
+  removal is NOT implemented: a readiness endpoint lists all six gates
+  and the removal endpoint refuses (409 with the unmet gates) until
+  they pass — two gates cannot pass yet (no verified `/DATA` backup,
+  no rollback path).
 
 ### Fixed
 

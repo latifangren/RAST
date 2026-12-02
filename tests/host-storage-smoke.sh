@@ -585,6 +585,43 @@ check "casaos preview unknown app rejected" 404 "$S"
 S=$(api "$ADMIN_JAR" GET "/api/admin/storage/casaos/apps/..%2F..%2Fetc")
 check "casaos preview traversal rejected" 400 "$S"
 
+# --- Tahap 5 step 2: ownership transition, staged and gated -----------------
+# No CasaOS on this VM, so only the negative/gating paths are reachable:
+# adoption, import and handover refuse, and removal stays refused.
+S=$(api "$ADMIN_JAR" GET /api/admin/storage/casaos/imports)
+check "list casaos imports empty" 200 "$S"
+python3 -c "import json;assert json.load(open('$WORK/body'))==[]" && pass "casaos imports list is empty" || fail "casaos imports list is empty"
+S=$(api "$ADMIN_JAR" GET /api/admin/storage/casaos/removal-readiness)
+check "casaos removal readiness" 200 "$S" '"ready":false' "$WORK/body"
+python3 -c "import json;d=json.load(open('$WORK/body'));assert [g['id'] for g in d['gates']]==['backup-verified','rollback-available','mounts-adopted','apps-handed-over','data-preserved','explicit-confirmation'], d" && pass "removal readiness lists all gates" || fail "removal readiness lists all gates"
+# Adopting the root mount is refused: it is not CasaOS-owned.
+S=$(api "$ADMIN_JAR" POST /api/admin/storage/casaos/mounts/adopt '{"mountPoint":"/"}' "$CSRF")
+check "adopt system mount refused" 400 "$S"
+S=$(api "$ADMIN_JAR" POST /api/admin/storage/casaos/mounts/adopt '{"mountPoint":"/nonexistent"}' "$CSRF")
+check "adopt unobserved mount refused" 404 "$S"
+# Import refuses unknown apps and traversal.
+S=$(api "$ADMIN_JAR" POST /api/admin/storage/casaos/apps/does-not-exist/import "" "$CSRF")
+check "casaos import unknown app rejected" 404 "$S"
+S=$(api "$ADMIN_JAR" POST "/api/admin/storage/casaos/apps/..%2F..%2Fetc/import" "" "$CSRF")
+check "casaos import traversal rejected" 400 "$S"
+# Handover/revert/delete refuse unknown imports.
+S=$(api "$ADMIN_JAR" POST /api/admin/storage/casaos/imports/nope/handover-autostart '{"confirm":true}' "$CSRF")
+check "handover unknown import rejected" 404 "$S"
+S=$(api "$ADMIN_JAR" POST /api/admin/storage/casaos/imports/nope/revert-autostart '{"confirm":true}' "$CSRF")
+check "revert unknown import rejected" 404 "$S"
+S=$(api "$ADMIN_JAR" DELETE /api/admin/storage/casaos/imports/nope "" "$CSRF")
+check "delete unknown import rejected" 404 "$S"
+# Removal is refused with the unmet gates, even with full confirmation.
+S=$(api "$ADMIN_JAR" POST /api/admin/storage/casaos/remove '{"confirm":true,"typed":"casaos"}' "$CSRF")
+check "casaos removal refused" 409 "$S" 'backup-verified' "$WORK/body"
+# Non-admin is rejected on every step-2 route.
+S=$(api "$ALICE_JAR" POST /api/admin/storage/casaos/mounts/adopt '{"mountPoint":"/"}' "$ALICE_CSRF")
+check "non-admin adopt rejected" 403 "$S"
+S=$(api "$ALICE_JAR" GET /api/admin/storage/casaos/removal-readiness)
+check "non-admin readiness rejected" 403 "$S"
+S=$(api "$ALICE_JAR" POST /api/admin/storage/casaos/remove '{"confirm":true,"typed":"casaos"}' "$ALICE_CSRF")
+check "non-admin remove rejected" 403 "$S"
+
 # --- Frontend serves the new apps -------------------------------------------
 curl -sS "$BASE/" -o "$WORK/index.html"
 JS=$(grep -o 'src="[^"]*\.js"' "$WORK/index.html" | head -1 | sed 's/src="//;s/"$//')

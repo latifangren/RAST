@@ -1,16 +1,18 @@
 # Host Storage (admin-only)
 
-Implements Tahap 0–5 (step 1) of
+Implements Tahap 0–5 of
 `RAST-ADMIN-HOST-MANAGEMENT-ARCHITECTURE` (the Hermes research doc): a
 read-only host inventory, an admin-only Host Files browser, writes on
 admin-approved data roots, mount/unmount of existing filesystems as
 jobs through a privileged helper, format / partition-create /
-partition-delete as confirmed jobs through the same helper, and a
-read-only CasaOS coexistence report with a Compose import preview.
+partition-delete as confirmed jobs through the same helper, a
+read-only CasaOS coexistence report with a Compose import preview, and
+the staged, gated Tahap 5 step-2 ownership transition (mount adoption,
+app import, autostart handover; CasaOS removal itself is gated and not
+implemented — see
+[What is not implemented yet](#what-is-not-implemented-yet)).
 Pool creation is deliberately out of scope (proposal §14.3: no pool
-until recovery is defined). Tahap 5 step 2 (ownership transition) is
-**not** implemented yet — see
-[What is not implemented yet](#what-is-not-implemented-yet).
+until recovery is defined).
 
 ## What exists
 
@@ -326,6 +328,67 @@ for the path validation, and by the smoke script's negative cases
 400); the first real mapping must be observed on the user's Ubuntu
 server.
 
+### Tahap 5 step 2 — ownership transition, staged and gated
+
+The transitions that are safe to make explicit, plus the gates for the
+one that is not. Nothing here takes over `fstab`, systemd units or
+Docker binds automatically, and nothing deletes CasaOS or moves `/DATA`.
+
+**Mount adoption.** `POST /api/admin/storage/casaos/mounts/adopt`
+`{mountPoint}` records an observed CasaOS-owned mount as a RAST
+managed mount (desired state `mounted`, through the Tahap 3 row).
+No mount syscall happens — the mount is already there — and from then
+on startup reconciliation keeps it and the report calls it
+RAST-owned. Refused: mounts that are not observed (404), not
+CasaOS-owned (400), pseudo filesystems (400), mounts without a
+filesystem UUID (400 — identity is mandatory), and `/DATA` itself
+(400 — the core data dir stays put until backup and rollback are
+verified). Adopted options are the observed mount options filtered to
+the Tahap 3 allowlist (`noatime`, `relatime`).
+
+**App import.** `POST /api/admin/storage/casaos/apps/{app}/import`
+records the app's Compose mapping as a metadata-only row
+(`casaos_app_imports`, migration `0038`). Nothing is started: the
+record holds the mapping only, and the autostart decision stays with
+CasaOS until an explicit handover. Import refuses an app (or slug)
+that is already imported, and a slug that collides with a
+RAST-managed app — never overwrites, never auto-renames.
+`GET /api/admin/storage/casaos/imports` lists imports;
+`DELETE /api/admin/storage/casaos/imports/{id}` deletes the metadata
+record only. The report carries the imports and the adopted
+mountpoints, and the CasaOS Migration UI shows them with Adopt /
+Import buttons.
+
+**Autostart handover.** `POST /api/admin/storage/casaos/imports/{id}/handover-autostart`
+`{confirm: true}` records that the autostart decision for one
+imported app moved from CasaOS to RAST. It refuses without
+confirmation, when the app's ports conflict with RAST or another app,
+and when the handover already happened. No container is started or
+stopped: RAST has no autostart engine, so the handover is the
+operator's attestation that CasaOS autostart for the app is off.
+`.../revert-autostart` (`{confirm: true}`) hands the decision back.
+Both are audited (`casaos.app.autostart.handover` /
+`casaos.app.autostart.revert`).
+
+**CasaOS removal — not implemented, gated.** `GET /api/admin/storage/casaos/removal-readiness`
+lists every gate and its state: verified backup of `/DATA`, rollback
+path, CasaOS mounts adopted (besides `/DATA` itself), CasaOS apps
+imported and handed over, `/DATA` untouched, explicit confirmation.
+`POST /api/admin/storage/casaos/remove` `{confirm: true, typed:
+"casaos"}` evaluates the gates and refuses with 409 (naming the unmet
+gates) until all pass — and even then refuses, because the final
+removal step itself is pending: no RAST backup scope covers `/DATA`
+(scopes are db, config, users, apps, system), and no CasaOS
+reinstall/rollback path exists. The removal endpoint exists so the
+refusal — and what is missing — is inspectable instead of implicit.
+The live adoption/import/handover paths are not verifiable in a VM
+without CasaOS or Docker: they are covered by unit tests (import
+roundtrip, slug collisions, autostart state moves, gate evaluation)
+and by the smoke script's negative cases (adopt/import/handover
+refusals, readiness gates, removal 409, non-admin 403); the first
+real adoption and import must be observed on the user's Ubuntu
+server.
+
 ## Security model
 
 - **Admin only, enforced in the backend.** Every route extracts
@@ -363,10 +426,10 @@ server.
 
 ## What is not implemented yet
 
-- **Tahap 5 step 2 — ownership transition.** Moving mount ownership,
-  dashboard, app metadata and autostart from CasaOS to RAST, and
-  removing CasaOS. Only after the report and the importer are stable,
-  and only after backup and rollback are verified separately.
+- **CasaOS removal (the final step of Tahap 5 step 2).** The readiness
+  gates and the refusing endpoint exist, but the removal itself is
+  pending a verified `/DATA` backup mechanism (no RAST backup scope
+  covers host data) and a CasaOS reinstall/rollback path.
 
 ## Database
 
@@ -383,3 +446,7 @@ Migration `0034_host_storage.sql` (additive):
   (`share_id` PRIMARY KEY REFERENCES `shares(id)` ON DELETE CASCADE,
   `root_id` REFERENCES `host_roots(id)` ON DELETE CASCADE,
   `relative_path`, `created_by`, `created_at`).
+- `casaos_app_imports` (migration `0038`): metadata-only CasaOS app
+  imports (`id`, `app` UNIQUE, `slug` UNIQUE, `compose_path`,
+  `mapping_json`, `autostart_state` CHECK IN (`casaos`,
+  `handed_over`), `created_by`, `created_at`, `updated_at`).
