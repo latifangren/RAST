@@ -565,6 +565,53 @@ pub async fn list_roots(pool: &SqlitePool, cfg: &Config) -> AppResult<Vec<HostRo
 
 /// Resolve a root id to an operable root. Built-ins resolve directly;
 /// registered roots must pass the mount-identity check first.
+/// Resolve a *registered* host root by id, with the mount-identity check.
+/// The built-ins (`host`, `rast`) are refused here: a share binding must
+/// always point at an admin-approved data root, never at the host root
+/// itself or at RAST's own storage.
+pub async fn resolve_registered_root(
+    pool: &SqlitePool,
+    root_id: &str,
+) -> AppResult<ResolvedHostRoot> {
+    if root_id == "host" || root_id == "rast" {
+        return Err(AppError::bad_request(
+            "only registered host roots can be bound to a share",
+        ));
+    }
+    let row = sqlx::query(
+        "SELECT id, label, path, mode, mount_point, filesystem_uuid \
+         FROM host_roots WHERE id = ?",
+    )
+    .bind(root_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| AppError::internal(format!("cannot load host root: {e}")))?
+    .map(|row| RegisteredRootRow {
+        id: row.get("id"),
+        label: row.get("label"),
+        path: row.get("path"),
+        mode: row.get("mode"),
+        mount_point: row.get("mount_point"),
+        filesystem_uuid: row.get("filesystem_uuid"),
+    })
+    .ok_or(AppError::NotFound("host root not found"))?;
+    let mounts = read_mount_entries();
+    let uuids = disk_id_map("/dev/disk/by-uuid");
+    if registered_root_status(&row, &mounts, &uuids) != "ok" {
+        return Err(AppError::unavailable(
+            "host root is unavailable: its device is missing or its mount changed",
+        ));
+    }
+    let base = std::fs::canonicalize(&row.path)
+        .map_err(|_| AppError::unavailable("host root is unavailable"))?;
+    Ok(ResolvedHostRoot {
+        id: row.id,
+        label: row.label,
+        base,
+        mode: row.mode,
+    })
+}
+
 pub async fn resolve_root(
     pool: &SqlitePool,
     cfg: &Config,
@@ -587,40 +634,7 @@ pub async fn resolve_root(
                 mode: "read-only".into(),
             })
         }
-        _ => {
-            let row = sqlx::query(
-                "SELECT id, label, path, mode, mount_point, filesystem_uuid \
-                 FROM host_roots WHERE id = ?",
-            )
-            .bind(root_id)
-            .fetch_optional(pool)
-            .await
-            .map_err(|e| AppError::internal(format!("cannot load host root: {e}")))?
-            .map(|row| RegisteredRootRow {
-                id: row.get("id"),
-                label: row.get("label"),
-                path: row.get("path"),
-                mode: row.get("mode"),
-                mount_point: row.get("mount_point"),
-                filesystem_uuid: row.get("filesystem_uuid"),
-            })
-            .ok_or(AppError::NotFound("host root not found"))?;
-            let mounts = read_mount_entries();
-            let uuids = disk_id_map("/dev/disk/by-uuid");
-            if registered_root_status(&row, &mounts, &uuids) != "ok" {
-                return Err(AppError::unavailable(
-                    "host root is unavailable: its device is missing or its mount changed",
-                ));
-            }
-            let base = std::fs::canonicalize(&row.path)
-                .map_err(|_| AppError::unavailable("host root is unavailable"))?;
-            Ok(ResolvedHostRoot {
-                id: row.id,
-                label: row.label,
-                base,
-                mode: row.mode,
-            })
-        }
+        _ => resolve_registered_root(pool, root_id).await,
     }
 }
 
@@ -1257,6 +1271,177 @@ pub async fn empty_trash(pool: &SqlitePool, root: &ResolvedHostRoot) -> AppResul
     Ok(purged)
 }
 
+// ---------------------------------------------------------------------------
+// Share bindings to host subfolders (proposal §7)
+// ---------------------------------------------------------------------------
+
+/// A share bound to a host subfolder, as listed to administrators. Host
+/// paths are never exposed to non-admin accounts: this DTO is only served
+/// by the admin host-storage API.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShareLocationDto {
+    pub share_id: String,
+    pub share_name: String,
+    pub root_id: String,
+    pub root_label: String,
+    pub relative_path: String,
+    pub created_by: String,
+    pub created_at: i64,
+}
+
+/// A binding as stored (no joined names), for the file resolver.
+#[derive(Debug, Clone)]
+pub struct ShareLocation {
+    pub share_id: String,
+    pub root_id: String,
+    /// Relative to the host root, without a leading slash; empty means the
+    /// root itself.
+    pub relative_path: String,
+}
+
+/// Normalise a client-supplied relative path: no leading slash, no `..`,
+/// no backslashes, no empty components. Empty (or just `/`) means the
+/// root itself.
+pub fn normalize_relative_path(raw: &str) -> AppResult<String> {
+    let trimmed = raw.trim().trim_matches('/');
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    let mut parts = Vec::new();
+    for component in trimmed.split('/') {
+        safe_path::validate_component(component)?;
+        parts.push(component);
+    }
+    Ok(parts.join("/"))
+}
+
+/// The binding of one share, if any.
+pub async fn share_location(pool: &SqlitePool, share_id: &str) -> AppResult<Option<ShareLocation>> {
+    let row = sqlx::query(
+        "SELECT share_id, root_id, relative_path FROM share_locations WHERE share_id = ?",
+    )
+    .bind(share_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| AppError::internal(format!("cannot load share binding: {e}")))?;
+    Ok(row.map(|row| ShareLocation {
+        share_id: row.get("share_id"),
+        root_id: row.get("root_id"),
+        relative_path: row.get("relative_path"),
+    }))
+}
+
+async fn load_location_dto(
+    pool: &SqlitePool,
+    share_id: &str,
+) -> AppResult<Option<ShareLocationDto>> {
+    let row = sqlx::query(
+        "SELECT l.share_id, s.name AS share_name, l.root_id, r.label AS root_label, \
+         l.relative_path, l.created_by, l.created_at \
+         FROM share_locations l \
+         JOIN shares s ON s.id = l.share_id \
+         JOIN host_roots r ON r.id = l.root_id \
+         WHERE l.share_id = ?",
+    )
+    .bind(share_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| AppError::internal(format!("cannot load share binding: {e}")))?;
+    Ok(row.map(|row| ShareLocationDto {
+        share_id: row.get("share_id"),
+        share_name: row.get("share_name"),
+        root_id: row.get("root_id"),
+        root_label: row.get("root_label"),
+        relative_path: row.get("relative_path"),
+        created_by: row.get("created_by"),
+        created_at: row.get("created_at"),
+    }))
+}
+
+/// Bind a share to a host subfolder (one binding per share; re-binding
+/// replaces it). The share must exist, the root must be a registered,
+/// non-degraded root, and the subpath must resolve to a real directory
+/// under it — validated through the same symlink-refusing resolver the
+/// file API uses.
+pub async fn bind_share_location(
+    pool: &SqlitePool,
+    share_id: &str,
+    root_id: &str,
+    relative_path: &str,
+    created_by: &str,
+) -> AppResult<ShareLocationDto> {
+    let share_exists: Option<String> = sqlx::query_scalar("SELECT id FROM shares WHERE id = ?")
+        .bind(share_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| AppError::internal(format!("cannot load shared folder: {e}")))?;
+    if share_exists.is_none() {
+        return Err(AppError::NotFound("shared folder not found"));
+    }
+    let root = resolve_registered_root(pool, root_id).await?;
+    let relative = normalize_relative_path(relative_path)?;
+    let physical = resolve_host_path(&root.base, &format!("/{relative}"))?;
+    if !physical.is_dir() {
+        return Err(AppError::bad_request("bound path is not a directory"));
+    }
+    sqlx::query(
+        "INSERT INTO share_locations (share_id, root_id, relative_path, created_by, created_at) \
+         VALUES (?, ?, ?, ?, ?) \
+         ON CONFLICT(share_id) DO UPDATE SET \
+         root_id = excluded.root_id, relative_path = excluded.relative_path, \
+         created_by = excluded.created_by, created_at = excluded.created_at",
+    )
+    .bind(share_id)
+    .bind(&root.id)
+    .bind(&relative)
+    .bind(created_by)
+    .bind(now_millis())
+    .execute(pool)
+    .await
+    .map_err(|e| AppError::internal(format!("cannot bind share: {e}")))?;
+    load_location_dto(pool, share_id)
+        .await?
+        .ok_or(AppError::internal("share binding vanished"))
+}
+
+/// All bindings, ordered by share name.
+pub async fn list_share_locations(pool: &SqlitePool) -> AppResult<Vec<ShareLocationDto>> {
+    let rows = sqlx::query(
+        "SELECT l.share_id, s.name AS share_name, l.root_id, r.label AS root_label, \
+         l.relative_path, l.created_by, l.created_at \
+         FROM share_locations l \
+         JOIN shares s ON s.id = l.share_id \
+         JOIN host_roots r ON r.id = l.root_id \
+         ORDER BY s.name COLLATE NOCASE",
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(|e| AppError::internal(format!("cannot list share bindings: {e}")))?;
+    Ok(rows
+        .into_iter()
+        .map(|row| ShareLocationDto {
+            share_id: row.get("share_id"),
+            share_name: row.get("share_name"),
+            root_id: row.get("root_id"),
+            root_label: row.get("root_label"),
+            relative_path: row.get("relative_path"),
+            created_by: row.get("created_by"),
+            created_at: row.get("created_at"),
+        })
+        .collect())
+}
+
+/// Remove a share's binding, if any. The share keeps serving its container.
+pub async fn unbind_share_location(pool: &SqlitePool, share_id: &str) -> AppResult<bool> {
+    let done = sqlx::query("DELETE FROM share_locations WHERE share_id = ?")
+        .bind(share_id)
+        .execute(pool)
+        .await
+        .map_err(|e| AppError::internal(format!("cannot unbind share: {e}")))?;
+    Ok(done.rows_affected() > 0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1526,6 +1711,154 @@ mod tests {
         assert!(trash_entry(&pool, &root, "/.rast-trash", "admin")
             .await
             .is_err());
+    }
+
+    #[test]
+    fn normalize_relative_path_accepts_root_and_subpaths() {
+        assert_eq!(normalize_relative_path("").unwrap(), "");
+        assert_eq!(normalize_relative_path("/").unwrap(), "");
+        assert_eq!(normalize_relative_path("photos").unwrap(), "photos");
+        assert_eq!(
+            normalize_relative_path("/photos/2024/").unwrap(),
+            "photos/2024"
+        );
+        assert!(normalize_relative_path("../etc").is_err());
+        assert!(normalize_relative_path("a//b").is_err());
+        assert!(normalize_relative_path("a\\b").is_err());
+    }
+
+    async fn share_pool() -> SqlitePool {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .connect("sqlite::memory:")
+            .await
+            .expect("in-memory pool");
+        sqlx::query("PRAGMA foreign_keys = ON")
+            .execute(&pool)
+            .await
+            .expect("fk on");
+        sqlx::query(
+            "CREATE TABLE shares (id TEXT PRIMARY KEY, name TEXT NOT NULL, \
+             container_path TEXT NOT NULL)",
+        )
+        .execute(&pool)
+        .await
+        .expect("shares table");
+        sqlx::query(
+            "CREATE TABLE host_roots (id TEXT PRIMARY KEY, label TEXT NOT NULL, \
+             path TEXT NOT NULL, mode TEXT NOT NULL, mount_point TEXT, \
+             filesystem_uuid TEXT)",
+        )
+        .execute(&pool)
+        .await
+        .expect("roots table");
+        sqlx::query(include_str!("../../migrations/0037_share_locations.sql"))
+            .execute(&pool)
+            .await
+            .expect("share locations migration");
+        pool
+    }
+
+    #[tokio::test]
+    async fn share_binding_roundtrip_and_cascades() {
+        let pool = share_pool().await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        fs::create_dir(dir.path().join("sub")).expect("mkdir sub");
+        sqlx::query("INSERT INTO host_roots (id, label, path, mode) VALUES (?, ?, ?, ?)")
+            .bind("root-1")
+            .bind("data")
+            .bind(dir.path().to_string_lossy().to_string())
+            .bind("read-write")
+            .execute(&pool)
+            .await
+            .expect("insert root");
+        sqlx::query("INSERT INTO shares (id, name, container_path) VALUES (?, ?, ?)")
+            .bind("share-1")
+            .bind("team")
+            .bind("team-abc")
+            .execute(&pool)
+            .await
+            .expect("insert share");
+
+        // Built-ins can never be bound, and the subpath must exist.
+        assert!(
+            bind_share_location(&pool, "share-1", "host", "sub", "admin")
+                .await
+                .is_err()
+        );
+        assert!(
+            bind_share_location(&pool, "share-1", "root-1", "missing", "admin")
+                .await
+                .is_err()
+        );
+        assert!(bind_share_location(&pool, "nope", "root-1", "sub", "admin")
+            .await
+            .is_err());
+
+        let dto = bind_share_location(&pool, "share-1", "root-1", "/sub/", "admin")
+            .await
+            .expect("bind");
+        assert_eq!(dto.share_name, "team");
+        assert_eq!(dto.root_label, "data");
+        assert_eq!(dto.relative_path, "sub");
+        let found = share_location(&pool, "share-1")
+            .await
+            .expect("lookup")
+            .expect("bound");
+        assert_eq!(found.root_id, "root-1");
+
+        // Re-binding replaces the binding; empty means the root itself.
+        let dto = bind_share_location(&pool, "share-1", "root-1", "", "admin")
+            .await
+            .expect("rebind");
+        assert_eq!(dto.relative_path, "");
+        assert_eq!(list_share_locations(&pool).await.expect("list").len(), 1);
+
+        assert!(unbind_share_location(&pool, "share-1")
+            .await
+            .expect("unbind"));
+        assert!(!unbind_share_location(&pool, "share-1")
+            .await
+            .expect("unbind again"));
+        assert!(share_location(&pool, "share-1")
+            .await
+            .expect("lookup")
+            .is_none());
+
+        // Deleting the share drops its binding (FK cascade).
+        bind_share_location(&pool, "share-1", "root-1", "sub", "admin")
+            .await
+            .expect("bind again");
+        sqlx::query("DELETE FROM shares WHERE id = ?")
+            .bind("share-1")
+            .execute(&pool)
+            .await
+            .expect("delete share");
+        assert!(share_location(&pool, "share-1")
+            .await
+            .expect("lookup")
+            .is_none());
+        assert!(list_share_locations(&pool).await.expect("list").is_empty());
+
+        // Unregistering the root drops its binding too.
+        sqlx::query("INSERT INTO shares (id, name, container_path) VALUES (?, ?, ?)")
+            .bind("share-1")
+            .bind("team")
+            .bind("team-abc")
+            .execute(&pool)
+            .await
+            .expect("insert share again");
+        bind_share_location(&pool, "share-1", "root-1", "sub", "admin")
+            .await
+            .expect("bind once more");
+        sqlx::query("DELETE FROM host_roots WHERE id = ?")
+            .bind("root-1")
+            .execute(&pool)
+            .await
+            .expect("delete root");
+        assert!(share_location(&pool, "share-1")
+            .await
+            .expect("lookup")
+            .is_none());
     }
 
     #[test]

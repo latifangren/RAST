@@ -15,6 +15,24 @@ import { notifyError, type TabRenderContext } from "./common";
 
 type Perm = ShareMember["perms"];
 
+interface ShareLocation {
+  shareId: string;
+  shareName: string;
+  rootId: string;
+  rootLabel: string;
+  relativePath: string;
+  createdBy: string;
+  createdAt: number;
+}
+
+interface HostRoot {
+  id: string;
+  label: string;
+  path: string;
+  mode: string;
+  status: string;
+}
+
 interface MemberDraft {
   userId: number;
   perms: Perm;
@@ -208,6 +226,8 @@ export async function renderSharesTab(tab: TabRenderContext): Promise<() => void
   }
 
   let loadToken = 0;
+  let bindings: ShareLocation[] = [];
+  let roots: HostRoot[] = [];
 
   async function load(): Promise<void> {
     const token = ++loadToken;
@@ -217,6 +237,11 @@ export async function renderSharesTab(tab: TabRenderContext): Promise<() => void
       if (token !== loadToken) return;
       unavailable = false;
       addButton.disabled = false;
+      // Bindings and roots are best-effort: an older backend has no
+      // share-locations endpoint, and the page still works without it.
+      bindings = await ctx.api.get<ShareLocation[]>("/api/admin/files/share-locations").catch(() => []);
+      roots = await ctx.api.get<HostRoot[]>("/api/admin/files/roots").catch(() => []);
+      if (token !== loadToken) return;
       renderList(shares);
     } catch (error) {
       if (token !== loadToken) return;
@@ -316,6 +341,18 @@ export async function renderSharesTab(tab: TabRenderContext): Promise<() => void
         ),
       );
     }
+    const binding = bindings.find((b) => b.shareId === share.id);
+    const bindingRow = h("div", { class: "share-binding small" },
+      h("span", { class: binding ? "muted" : "faint" },
+        binding
+          ? `Host folder: ${binding.rootLabel}:/${binding.relativePath} — quota does not apply.`
+          : "Stored in RAST storage."),
+      h("button", { class: "btn btn-sm", type: "button", onClick: () => void openBindDialog(share, binding ?? null) },
+        binding ? "Change" : "Bind host folder"),
+      binding
+        ? h("button", { class: "btn btn-sm btn-danger", type: "button", onClick: () => void unbindShare(share) }, "Unbind")
+        : null,
+    );
     return card({
       class: "share-card",
       title: share.name,
@@ -324,6 +361,7 @@ export async function renderSharesTab(tab: TabRenderContext): Promise<() => void
       children: [
         share.description ? h("p", { class: "share-description muted" }, share.description) : h("p", { class: "share-description faint small" }, "No description"),
         memberChips,
+        bindingRow,
         h(
           "div",
           { class: "share-foot small faint" },
@@ -346,6 +384,89 @@ export async function renderSharesTab(tab: TabRenderContext): Promise<() => void
     try {
       await ctx.api.del(`/api/shares/${encodeURIComponent(share.id)}`);
       ctx.toast.success(`Shared folder ${share.name} removed`);
+      await load();
+    } catch (error) {
+      notifyError(ctx, error);
+    }
+  }
+
+  async function openBindDialog(share: Share, existing: ShareLocation | null): Promise<void> {
+    const readyRoots = roots.filter((root) => root.status === "ok");
+    const rootSelect = h(
+      "select",
+      { class: "select", ariaLabel: "Host root" },
+      ...roots.map((root) =>
+        h(
+          "option",
+          { value: root.id, selected: root.id === existing?.rootId, disabled: root.status !== "ok" },
+          `${root.label} (${root.path}, ${root.mode}${root.status === "ok" ? "" : `, ${root.status}`})`,
+        ),
+      ),
+    );
+    const rootField = formField({
+      label: "Host root",
+      control: rootSelect,
+      hint: "Only registered, non-degraded roots can be bound. The built-in host root (/) is never offered.",
+    });
+    const pathInput = h("input", {
+      class: "input",
+      type: "text",
+      value: existing?.relativePath ?? "",
+      placeholder: "e.g. photos/2024 — empty for the whole root",
+      autocomplete: "off",
+      spellcheck: false,
+    });
+    const pathField = formField({
+      label: "Subfolder (relative path)",
+      control: pathInput,
+      hint: "Members keep their share permissions; a read-only root caps them to read. Quota does not apply to host folders.",
+    });
+    const alert = h("div", { class: "banner banner-error", hidden: true, role: "alert" });
+    const body = h("div", { class: "col" }, rootField.el, pathField.el, alert);
+    modal({
+      title: existing ? `Change host folder — ${share.name}` : `Bind host folder — ${share.name}`,
+      body,
+      session: ctx.dialog("share-bind", { shareId: share.id }),
+      actions: [
+        { label: "Cancel", variant: "ghost", onClick: () => {} },
+        {
+          label: existing ? "Save binding" : "Bind",
+          variant: "primary",
+          keepOpen: true,
+          onClick: async () => {
+            alert.hidden = true;
+            try {
+              if (readyRoots.length === 0) {
+                throw new Error("No registered host root is available to bind.");
+              }
+              await ctx.api.post<ShareLocation>("/api/admin/files/share-locations", {
+                shareId: share.id,
+                rootId: rootSelect.value,
+                relativePath: pathInput.value,
+              });
+              ctx.toast.success(`Shared folder ${share.name} now serves its host folder`);
+              await load();
+            } catch (error) {
+              alert.hidden = false;
+              alert.textContent = apiErrorMessage(error);
+            }
+          },
+        },
+      ],
+    });
+  }
+
+  async function unbindShare(share: Share): Promise<void> {
+    const ok = await confirmDialog({
+      title: "Unbind host folder",
+      message: `Stop serving the host folder from “${share.name}”? The share goes back to serving its own RAST storage container; the host files are untouched.`,
+      confirmLabel: "Unbind",
+      session: ctx.dialog("share-unbind", { shareId: share.id }),
+    });
+    if (!ok) return;
+    try {
+      await ctx.api.del(`/api/admin/files/share-locations/${encodeURIComponent(share.id)}`);
+      ctx.toast.success(`Shared folder ${share.name} unbound from its host folder`);
       await load();
     } catch (error) {
       notifyError(ctx, error);

@@ -150,6 +150,33 @@ impl Storage {
             // fallback; admins bypass. No access => 404 (hidden, not 403).
             let access = crate::access::folder_access_by_id(pool, user, &share.id).await?;
             let perm = access.level.ok_or(AppError::NotFound("path not found"))?;
+            // A share bound to a host subfolder serves that subfolder
+            // instead of its container (proposal §7). The ACL above already
+            // ran: non-members never reach this point. A degraded or missing
+            // host root fails closed, and a read-only host root caps the
+            // share permission to read.
+            if let Some(binding) = crate::host_storage::share_location(pool, &share.id).await? {
+                let host_root =
+                    crate::host_storage::resolve_registered_root(pool, &binding.root_id).await?;
+                let physical = crate::host_storage::resolve_host_path(
+                    &host_root.base,
+                    &format!("/{}", binding.relative_path),
+                )?;
+                check_root_dir(&physical)?;
+                let perm = if host_root.readonly() {
+                    Perm::Read
+                } else {
+                    perm
+                };
+                return Ok(StorageRoot {
+                    physical,
+                    kind: RootKind::Share,
+                    perm,
+                    in_home: false,
+                    share_id: Some(share.id),
+                    share_name: Some(share.name),
+                });
+            }
             let container = shares::validated_container(&share.container_path)?;
             let physical = self.shared_root.join(container);
             check_root_dir(&physical)?;

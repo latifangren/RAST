@@ -113,6 +113,35 @@ the trash view back.
 Every mutation is audited (`hostfile.*`, `hostroot.*`) with actor, path
 and outcome.
 
+### Share a host subfolder (proposal §7)
+
+An administrator can bind an existing shared folder to a subfolder of a
+registered host root, so the share serves host files to its members
+instead of its RAST storage container:
+
+- `POST /api/admin/files/share-locations`
+  `{shareId, rootId, relativePath}` — one binding per share; re-binding
+  replaces it. `relativePath` is relative to the host root (empty means
+  the root itself); `..`, backslashes and empty components are refused.
+  The root must be a registered, non-degraded root — the built-ins
+  (`host`, `rast`) are never bindable — and the subpath must resolve to
+  a real directory under it, through the same symlink-refusing resolver
+  the file API uses (409 when the share or path is missing, 404 for an
+  unknown share or root).
+- `GET /api/admin/files/share-locations` lists all bindings (admin-only;
+  host paths are never exposed to non-admin accounts).
+- `DELETE /api/admin/files/share-locations/{shareId}` unbinds a share;
+  it serves its container again. Deleting the share or unregistering
+  its root drops the binding automatically (FK cascade, migration
+  `0037`).
+
+The share ACL is evaluated first, exactly as for unbound shares: a
+non-member still gets 404, so the binding leaks nothing about the host
+path. A read-only host root caps the share permission to read, and the
+per-user upload quota does not apply to host folders — uploads into a
+bound share are not reserved against a quota, so the admin UI says so
+explicitly.
+
 ### Tahap 3 — mount/unmount existing filesystems
 
 Mounts run as jobs through a privileged helper. The web server never
@@ -338,8 +367,6 @@ server.
   dashboard, app metadata and autostart from CasaOS to RAST, and
   removing CasaOS. Only after the report and the importer are stable,
   and only after backup and rollback are verified separately.
-- Archive extract, and sharing a host subfolder to RAST users
-  via `share_locations` (see the proposal §7).
 
 ## Database
 
@@ -352,3 +379,7 @@ Migration `0034_host_storage.sql` (additive):
   confirmation attempts for a destructive operation; at 5 the operation
   is failed (`confirmation_locked`) instead of allowing a brute-force of
   the token or the step-up.
+- `share_locations` (migration `0037`): one binding per share
+  (`share_id` PRIMARY KEY REFERENCES `shares(id)` ON DELETE CASCADE,
+  `root_id` REFERENCES `host_roots(id)` ON DELETE CASCADE,
+  `relative_path`, `created_by`, `created_at`).

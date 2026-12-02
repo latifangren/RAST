@@ -5,7 +5,9 @@
 //! coexistence report + Compose import preview (Tahap 5, read-only).
 //! Host trash (proposal §7) is part of the file API: trashing is a
 //! same-volume rename into `.rast-trash`, restore puts the item back,
-//! and permanent delete only happens inside the trash view.
+//! and permanent delete only happens inside the trash view. Share bindings
+//! to host subfolders (proposal §7) are managed here too: one binding per
+//! share, resolved by the user file API instead of the share container.
 //!
 //! Every handler extracts [`AdminUser`]; a non-admin calling any of these
 //! routes directly gets 403 from the extractor, and the responses never
@@ -36,7 +38,8 @@ use crate::{
     auth::{AdminUser, AuthUser, ClientIp},
     error::{AppError, AppResult},
     host_storage::{
-        self, casaos, client::StorageHelperClient, jobs, HostRootDto, InventoryDto, TrashDto,
+        self, casaos, client::StorageHelperClient, jobs, HostRootDto, InventoryDto,
+        ShareLocationDto, TrashDto,
     },
     state::AppState,
     storage::safe_path,
@@ -76,6 +79,14 @@ pub fn routes() -> Router<AppState> {
         .route("/api/admin/files/trash/empty", post(empty_trash))
         .route("/api/admin/files/trash/{id}/restore", post(restore_trash))
         .route("/api/admin/files/trash/{id}/delete", post(delete_trash))
+        .route(
+            "/api/admin/files/share-locations",
+            get(list_share_locations).post(bind_share_location),
+        )
+        .route(
+            "/api/admin/files/share-locations/{shareId}",
+            delete(unbind_share_location),
+        )
         .route("/api/admin/storage/casaos", get(casaos_report))
         .route(
             "/api/admin/storage/casaos/apps/{app}",
@@ -1222,6 +1233,87 @@ async fn empty_trash(
     let purged = host_storage::empty_trash(&state.db, &root).await?;
     audit_file(&state, &admin.0, &ip, "hostfile.trash.empty", "/").await;
     Ok(Json(json!({ "ok": true, "purged": purged })))
+}
+
+// ---------------------------------------------------------------------------
+// Share bindings to host subfolders (proposal §7)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct BindShareBody {
+    #[serde(rename = "shareId")]
+    share_id: String,
+    #[serde(rename = "rootId")]
+    root_id: String,
+    #[serde(rename = "relativePath")]
+    relative_path: String,
+}
+
+/// GET /api/admin/files/share-locations — all share → host subfolder
+/// bindings. Host paths are only ever shown to administrators.
+async fn list_share_locations(
+    State(state): State<AppState>,
+    _admin: AdminUser,
+) -> AppResult<Json<Vec<ShareLocationDto>>> {
+    Ok(Json(host_storage::list_share_locations(&state.db).await?))
+}
+
+/// POST /api/admin/files/share-locations — bind a share to a host
+/// subfolder (one binding per share; re-binding replaces it). The share
+/// then serves the host subfolder to its members instead of its container.
+async fn bind_share_location(
+    State(state): State<AppState>,
+    admin: AdminUser,
+    ip: ClientIp,
+    Json(body): Json<BindShareBody>,
+) -> AppResult<Json<ShareLocationDto>> {
+    let dto = host_storage::bind_share_location(
+        &state.db,
+        &body.share_id,
+        &body.root_id,
+        &body.relative_path,
+        &admin.0.username,
+    )
+    .await?;
+    audit::record_with_events(
+        &state.db,
+        &state.events,
+        AuditLog::new("hostshare.bind")
+            .actor(&admin.0)
+            .object("share", dto.share_id.clone())
+            .path(format!("{}:/{}", dto.root_label, dto.relative_path))
+            .success()
+            .detail(format!("share {} bound to host folder", dto.share_name))
+            .ip(ip.as_string()),
+    )
+    .await;
+    Ok(Json(dto))
+}
+
+/// DELETE /api/admin/files/share-locations/{shareId} — unbind a share; it
+/// serves its container again.
+async fn unbind_share_location(
+    State(state): State<AppState>,
+    admin: AdminUser,
+    ip: ClientIp,
+    Path(share_id): Path<String>,
+) -> AppResult<Json<serde_json::Value>> {
+    let bound = host_storage::unbind_share_location(&state.db, &share_id).await?;
+    if !bound {
+        return Err(AppError::NotFound("share has no host binding"));
+    }
+    audit::record_with_events(
+        &state.db,
+        &state.events,
+        AuditLog::new("hostshare.unbind")
+            .actor(&admin.0)
+            .object("share", share_id)
+            .success()
+            .detail("share unbound from host folder; serves its container again".to_string())
+            .ip(ip.as_string()),
+    )
+    .await;
+    Ok(Json(json!({ "ok": true })))
 }
 
 fn join_logical(parent: &str, name: &str) -> String {

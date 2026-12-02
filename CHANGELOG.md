@@ -64,6 +64,20 @@ this file by `scripts/changelog-section.sh`.
   host-side prescan: at most 10.000 entries, at most 1 GiB total, and no
   symbolic or hard links at all; a failed extraction removes the
   destination directory.
+- Admin-only share binding to a host subfolder (proposal §7): an
+  administrator binds an existing shared folder to a subfolder of a
+  registered host root (`POST /api/admin/files/share-locations`), and
+  the share then serves that host subfolder to its members instead of
+  its RAST storage container. One binding per share (re-binding
+  replaces it); the root must be registered and non-degraded, the
+  relative path is validated with the symlink-refusing host resolver,
+  and a read-only root caps the share permission to read. The share ACL
+  still runs first (non-members get 404), host paths are only ever
+  shown to administrators, and deleting the share or unregistering the
+  root drops the binding. Unbind via
+  `DELETE /api/admin/files/share-locations/{shareId}`. Managed in the
+  Control Panel → Shares tab, which notes that quota does not apply to
+  host folders.
 
 ### Fixed
 

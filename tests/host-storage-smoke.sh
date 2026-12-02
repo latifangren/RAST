@@ -256,6 +256,49 @@ check "non-admin roots rejected" 403 "$S"
 S=$(api "$ALICE_JAR" POST /api/admin/files/actions "{\"action\":\"extract\",\"rootId\":\"$ROOT_ID\",\"path\":\"/good.zip\"}" "$ALICE_CSRF")
 check "non-admin extract rejected" 403 "$S"
 
+# --- Share subfolder binding (proposal §7) ----------------------------------
+# Bind a share to the hostdata root's `good` subfolder, then check the user
+# file API serves the host subfolder instead of the container.
+S=$(api "$ADMIN_JAR" POST /api/shares '{"name":"smoke-host","description":"host-bound share"}' "$CSRF")
+check "create share smoke-host" 200 "$S" '"smoke-host"' "$WORK/body"
+SHARE_ID=$(python3 -c "import json;print(json.load(open('$WORK/body'))['id'])")
+S=$(api "$ADMIN_JAR" POST /api/admin/files/share-locations "{\"shareId\":\"$SHARE_ID\",\"rootId\":\"$ROOT_ID\",\"relativePath\":\"good\"}" "$CSRF")
+check "bind share to host subfolder" 200 "$S" '"good"' "$WORK/body"
+S=$(api "$ADMIN_JAR" GET /api/admin/files/share-locations)
+check "list share locations" 200 "$S" '"smoke-host"' "$WORK/body"
+# Admin bypasses the ACL, so the share lists the host subfolder's files.
+# (`good` holds `top.txt` plus `sub/`; `hello.txt` lives one level down,
+# in `good/sub/`.)
+S=$(api "$ADMIN_JAR" GET "/api/files?path=%2Fshared%2Fsmoke-host")
+check "bound share lists host subfolder (admin)" 200 "$S" 'top.txt' "$WORK/body"
+# Non-members still get 404: the binding leaks nothing about the host path.
+S=$(api "$ALICE_JAR" GET "/api/files?path=%2Fshared%2Fsmoke-host")
+check "non-member bound share hidden" 404 "$S"
+# Rebind to a deeper subfolder: the served content changes with it.
+# (`hostdata/sub` is gone by now — the trash section emptied it — so
+# rebind into `good/sub` instead.)
+S=$(api "$ADMIN_JAR" POST /api/admin/files/share-locations "{\"shareId\":\"$SHARE_ID\",\"rootId\":\"$ROOT_ID\",\"relativePath\":\"good/sub\"}" "$CSRF")
+check "rebind share to another subfolder" 200 "$S" '"good/sub"' "$WORK/body"
+S=$(api "$ADMIN_JAR" GET "/api/files?path=%2Fshared%2Fsmoke-host")
+check "rebound share lists new subfolder (admin)" 200 "$S" 'hello.txt' "$WORK/body"
+# Traversal, unknown roots and unknown shares are refused at bind time.
+S=$(api "$ADMIN_JAR" POST /api/admin/files/share-locations "{\"shareId\":\"$SHARE_ID\",\"rootId\":\"$ROOT_ID\",\"relativePath\":\"../etc\"}" "$CSRF")
+check "bind traversal rejected" 400 "$S"
+S=$(api "$ADMIN_JAR" POST /api/admin/files/share-locations "{\"shareId\":\"$SHARE_ID\",\"rootId\":\"nope\",\"relativePath\":\"good\"}" "$CSRF")
+check "bind unknown root rejected" 404 "$S"
+S=$(api "$ADMIN_JAR" POST /api/admin/files/share-locations "{\"shareId\":\"nope\",\"rootId\":\"$ROOT_ID\",\"relativePath\":\"good\"}" "$CSRF")
+check "bind unknown share rejected" 404 "$S"
+# Unbind: the share serves its (empty) container again, no host files leak.
+S=$(api "$ADMIN_JAR" DELETE "/api/admin/files/share-locations/$SHARE_ID" "" "$CSRF")
+check "unbind share" 200 "$S" '"ok":true' "$WORK/body"
+S=$(api "$ADMIN_JAR" GET "/api/files?path=%2Fshared%2Fsmoke-host")
+check "unbound share serves container" 200 "$S"
+python3 -c "import json;d=json.load(open('$WORK/body'));assert 'top.txt' not in json.dumps(d), 'container leaked host files'" && pass "unbound share shows no host files" || fail "unbound share shows no host files"
+# Rebind so the degraded-root section below can prove unregistering the root
+# drops its binding (FK cascade).
+S=$(api "$ADMIN_JAR" POST /api/admin/files/share-locations "{\"shareId\":\"$SHARE_ID\",\"rootId\":\"$ROOT_ID\",\"relativePath\":\"good\"}" "$CSRF")
+check "rebind share before root unregister" 200 "$S"
+
 # --- Degraded root fails closed --------------------------------------------
 rm -rf "$WORK/hostdata"
 S=$(api "$ADMIN_JAR" GET /api/admin/files/roots)
@@ -264,6 +307,10 @@ S=$(api "$ADMIN_JAR" GET "/api/admin/files/entries?rootId=$ROOT_ID&path=%2F")
 check "degraded root refuses entries" 503 "$S"
 S=$(api "$ADMIN_JAR" DELETE "/api/admin/files/roots/$ROOT_ID" "" "$CSRF")
 check "unregister root" 200 "$S" '"ok":true' "$WORK/body"
+# Unregistering the root drops the share binding with it (FK cascade).
+S=$(api "$ADMIN_JAR" GET /api/admin/files/share-locations)
+check "bindings gone after root unregister" 200 "$S"
+python3 -c "import json;assert json.load(open('$WORK/body'))==[]" && pass "share locations list is empty" || fail "share locations list is empty"
 
 # --- Tahap 3: mount/unmount jobs -------------------------------------------
 S=$(api "$ADMIN_JAR" GET /api/admin/storage/mounts)
