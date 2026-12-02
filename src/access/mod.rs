@@ -277,13 +277,22 @@ fn app_default_read_only(_app_id: &str) -> bool {
     false
 }
 
+/// Applications only administrators use, whatever a rule says. Sandbox
+/// Studio runs project code as RAST's own service account (uid `rast`, no
+/// per-project confinement), which reaches `secret.key`, `rast.db` and the
+/// root Terminal helper's socket: a grant would make any account an
+/// administrator.
+pub fn app_admin_only(app_id: &str) -> bool {
+    app_id == "studio"
+}
+
 /// Admin-only surfaces whose group grant is a full grant rather than
 /// read-only: members of a group granted App Center install, update,
 /// uninstall and cancel packages (approving a new GitHub source stays
 /// administrator-only); members granted Terminal get shells in their own
 /// sandbox container (`crate::sandbox`), never on the server itself.
 fn app_grant_manages(app_id: &str) -> bool {
-    matches!(app_id, "packages" | "terminal" | "studio" | "agent") || package_app(app_id).is_some()
+    matches!(app_id, "packages" | "terminal" | "agent") || package_app(app_id).is_some()
 }
 
 /// Whether an explicit group allow is read-only for this application.
@@ -405,7 +414,7 @@ pub struct AppAccess {
     /// Applications/Backup; this flag drives UI and mutation guards.
     pub read_only: bool,
     pub sources: Vec<RuleSource>,
-    /// `admin`, `default`, `explicit`, `none` or `not-installed`.
+    /// `admin`, `admin-only`, `default`, `explicit`, `none` or `not-installed`.
     pub fallback: String,
 }
 
@@ -713,6 +722,15 @@ pub async fn app_access(pool: &SqlitePool, user: &AuthUser, app_id: &str) -> App
             read_only: false,
             sources: Vec::new(),
             fallback: "admin".into(),
+        });
+    }
+    if app_admin_only(app_id) {
+        return Ok(AppAccess {
+            app_id: app_id.to_string(),
+            allowed: false,
+            read_only: false,
+            sources: Vec::new(),
+            fallback: "admin-only".into(),
         });
     }
     if app_always_allowed(app_id) {

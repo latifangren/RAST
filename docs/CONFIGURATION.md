@@ -65,7 +65,7 @@ applied by `src/config.rs`.
 | `packages_catalog_url` | string | official catalog (`https://github.com/Enricko/rast-packages/releases/download/catalog/catalog.json`) | `https://` or `file:///`; the detached signature is read from `<url>.sig` | `RAST_PACKAGES_CATALOG_URL` |
 | `packages_catalog_keys` | array of strings | `[]` | Extra trusted catalog keys, each `"<key-id>:<base64 Ed25519 public key>"` (32 bytes); invalid entries fail startup. The official key is always trusted | `RAST_PACKAGES_CATALOG_KEYS` (comma separated) |
 | `packages_check_interval_minutes` | integer | `360` | 0–10080; `0` disables automatic checks, including the one at start (the refresh button, *Check for updates*, still works) | `RAST_PACKAGES_CHECK_INTERVAL_MINUTES` |
-| `packages_shell_path` | bool | `true` | Put the App Center defaults (`<data_dir>/packages/bin`) first on every login shell's PATH through `/etc/profile.d/rast-packages.sh`, and let other users read the installed runtimes (the data directory and package root get only the traverse bit for others). Applied by `sudo rast packages path sync`, which the installer and `rast update` run | `RAST_PACKAGES_SHELL_PATH` |
+| `packages_shell_path` | bool | `true` | Put the official App Center defaults (`<data_dir>/packages/bin`) first on every login shell's PATH through `/etc/profile.d/rast-packages.sh` (commands of imported third-party packages, `<data_dir>/packages/imported-bin`, come after the system's own and never on root's PATH), and let other users read the installed runtimes (the data directory and package root get only the traverse bit for others). Applied by `sudo rast packages path sync`, which the installer and `rast update` run | `RAST_PACKAGES_SHELL_PATH` |
 | `packages_system_wide` | bool | `false` | Also link the official defaults into `/usr/local/bin`, so `sudo`, systemd services, cron (`/etc/crontab`) and scripts run them, not only login shells. A root watcher (`rast-packages-links.path`) re-links after every change. apt files are never changed (`/usr/local/bin` only shadows `/usr/bin`); a command installed there by hand is moved aside to `.rast-displaced.<name>` and put back by *Use the system version* or *Uninstall*. Only the commands of official PHP, Node.js, Go and Python are linked. Root then runs files the `rast` account can change. Needs `packages_shell_path`; applied by `sudo rast packages path sync` | `RAST_PACKAGES_SYSTEM_WIDE` |
 | `packages_github_token` | string | unset | Optional token for GitHub API lookups by Install from GitHub (rate limit only; public repositories need no token). Never printed by `rast config` | `RAST_PACKAGES_GITHUB_TOKEN` |
 
@@ -238,6 +238,10 @@ Installed runtimes live under `<data_dir>/packages/` (`runtimes/<id>/<version>/`
 `/etc/profile.d/rast-packages.sh` puts `bin/` first on every login shell's PATH,
 so a terminal runs the version chosen with *Make default*. A package without a
 App Center default has no shim there, and the system's own command is used.
+Packages imported from GitHub (third-party publishers) keep their shims in
+`imported-bin/` instead: login shells of other users than root find them
+after the system's own commands (they add commands, never replace one such as
+`ls` or `sudo`), and root's login shells leave them out.
 RAST never modifies the operating system's own runtimes (apt packages): it
 lists them as *System* and installs updates next to them. `sudo` keeps its own
 `secure_path` and services have their own PATH, so they use the system

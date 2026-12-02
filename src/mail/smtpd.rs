@@ -47,8 +47,24 @@ const MAX_LINE: u64 = 4096;
 /// §4.5.3.2 asks for at least 5 and 3 minutes).
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const DATA_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+/// Messages received at once by the whole listener. Each holds up to
+/// MAX_MESSAGE (and a copy while it is checked and stored), so this bounds
+/// the memory anonymous clients can make RAST hold; the others are asked to
+/// try again later before they send anything.
+const MAX_DATA_AT_ONCE: usize = 4;
+/// The longest one message's DATA may take as a whole (a slow client could
+/// otherwise keep its share of memory for as long as it sends a line now
+/// and then).
+const DATA_DEADLINE: Duration = Duration::from_secs(10 * 60);
 /// Bad commands before the server hangs up.
 const MAX_ERRORS: u32 = 10;
+/// How long SPF, DKIM and DMARC may take for one message. A message whose
+/// checks do not finish is deferred (451), never taken unchecked: the
+/// sender's own DNS decides how long its lookups take.
+const CHECK_TIMEOUT: Duration = Duration::from_secs(30);
+/// DKIM signatures one message may carry (each costs a DNS lookup the
+/// sender's DNS controls); real mail carries one to three.
+const MAX_DKIM_SIGNATURES: usize = 8;
 
 /// The server's state for Control Panel.
 #[derive(Default)]
@@ -139,6 +155,7 @@ async fn start(state: &AppState) {
         hostname,
         tls: tls.clone(),
         per_ip: Mutex::new(HashMap::new()),
+        data_slots: Arc::new(tokio::sync::Semaphore::new(MAX_DATA_AT_ONCE)),
     });
     let handle = tokio::spawn(accept(state.clone(), listener, context));
     let mut current = state.mail.smtpd();
@@ -168,6 +185,8 @@ struct Context {
     hostname: String,
     tls: Option<TlsAcceptor>,
     per_ip: Mutex<HashMap<IpAddr, u32>>,
+    /// One permit per message being received (MAX_DATA_AT_ONCE).
+    data_slots: Arc<tokio::sync::Semaphore>,
 }
 
 impl Context {
@@ -399,22 +418,32 @@ async fn converse<S: AsyncRead + AsyncWrite + Unpin>(
                     "503 5.5.1 Send MAIL first".to_string()
                 } else if session.recipients.is_empty() {
                     "554 5.5.1 No valid recipients".to_string()
-                } else {
+                } else if !super::has_room(state, super::MAX_MESSAGE as u64) {
+                    "452 4.3.1 Insufficient system storage, try again later".to_string()
+                } else if let Ok(slot) = context.data_slots.clone().try_acquire_owned() {
                     if reply(reader, "354 End data with <CR><LF>.<CR><LF>")
                         .await
                         .is_err()
                     {
                         return Next::Close;
                     }
-                    let Some(data) = read_data(reader).await else {
+                    let Ok(read) = tokio::time::timeout(DATA_DEADLINE, read_data(reader)).await
+                    else {
+                        let _ = reply(reader, "451 4.4.2 The message took too long").await;
+                        return Next::Close;
+                    };
+                    let Some(data) = read else {
                         return Next::Close;
                     };
                     let answer = match data {
                         Data::TooBig => "552 5.3.4 Message too big".to_string(),
                         Data::Message(data) => take(state, context, session, data).await,
                     };
+                    drop(slot);
                     session.reset();
                     answer
+                } else {
+                    "452 4.3.1 Too many messages arriving at once, try again later".to_string()
                 }
             }
             "RSET" => {
@@ -599,28 +628,36 @@ struct Checked {
 async fn take(state: &AppState, context: &Context, session: &Session, data: Vec<u8>) -> String {
     let mail_from = session.mail_from.clone().unwrap_or_default();
     let helo = session.helo.clone().unwrap_or_else(|| "unknown".into());
-    let checked = tokio::time::timeout(
-        Duration::from_secs(30),
-        check(
-            state,
-            &context.hostname,
-            session.ip,
-            &helo,
-            &mail_from,
-            &data,
-        ),
-    )
-    .await
-    .unwrap_or(Checked {
-        header: String::new(),
-        verdict: "",
-        refuse: None,
-    });
     let first = session
         .recipients
         .first()
         .map(|a| a.address.clone())
         .unwrap_or_default();
+    // The deadline is looked at first: a check that is still running when
+    // it passes never decides.
+    let limit = state.mail.check_timeout().unwrap_or(CHECK_TIMEOUT);
+    let checked = if limit.is_zero() {
+        None
+    } else {
+        tokio::select! {
+            biased;
+            () = tokio::time::sleep(limit) => None,
+            checked = check(state, &context.hostname, session.ip, &helo, &mail_from, &data) => {
+                Some(checked)
+            }
+        }
+    };
+    let Some(checked) = checked else {
+        super::note_via(
+            state,
+            Way::Smtp,
+            &first,
+            false,
+            "the sender checks did not finish",
+        )
+        .await;
+        return "451 4.7.0 Could not check the sender in time, try again later".into();
+    };
     if let Some(why) = checked.refuse {
         super::note_via(state, Way::Smtp, &first, false, &why).await;
         return format!("550 5.7.1 {why}");
@@ -684,6 +721,18 @@ async fn reverse_name(state: &AppState, ip: IpAddr) -> Option<String> {
         .map(|name| name.trim_end_matches('.').to_string())
 }
 
+/// The `DKIM-Signature` header fields in a message's header section.
+fn dkim_signatures(data: &[u8]) -> usize {
+    let end = data
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .unwrap_or(data.len());
+    data[..end]
+        .split(|&b| b == b'\n')
+        .filter(|line| line.len() >= 15 && line[..15].eq_ignore_ascii_case(b"dkim-signature:"))
+        .count()
+}
+
 /// SPF, DKIM and DMARC for one message.
 async fn check(
     state: &AppState,
@@ -698,6 +747,15 @@ async fn check(
         verdict: "",
         refuse: None,
     };
+    if dkim_signatures(data) > MAX_DKIM_SIGNATURES {
+        return Checked {
+            header: String::new(),
+            verdict: "fail",
+            refuse: Some(format!(
+                "the message carries more than {MAX_DKIM_SIGNATURES} DKIM signatures"
+            )),
+        };
+    }
     let Some(resolver) = state.mail.resolver() else {
         return none();
     };
@@ -886,6 +944,14 @@ pub async fn allow_low_ports(user_id: i64, username: &str) -> Result<(), String>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dkim_signatures_are_counted_in_the_header_section_only() {
+        let message = b"DKIM-Signature: v=1; d=a.invalid;\r\n b=x\r\ndkim-signature: v=1\r\n\
+Subject: x\r\n\r\nDKIM-Signature: in the body\r\n";
+        assert_eq!(dkim_signatures(message), 2);
+        assert_eq!(dkim_signatures(b"Subject: none\r\n\r\n"), 0);
+    }
 
     #[test]
     fn paths_come_out_of_mail_and_rcpt() {

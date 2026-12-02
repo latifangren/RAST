@@ -327,6 +327,17 @@ pub async fn list_projects(pool: &SqlitePool, user: &AuthUser) -> AppResult<Vec<
     Ok(rows.iter().map(row_to_project).collect())
 }
 
+async fn list_projects_owned_by(
+    pool: &SqlitePool,
+    owner_id: i64,
+) -> AppResult<Vec<SandboxProject>> {
+    let rows = sqlx::query("SELECT * FROM sandbox_projects WHERE owner_id = ?")
+        .bind(owner_id)
+        .fetch_all(pool)
+        .await?;
+    Ok(rows.iter().map(row_to_project).collect())
+}
+
 pub async fn get_project(pool: &SqlitePool, id: &str) -> AppResult<Option<SandboxProject>> {
     let row = sqlx::query("SELECT * FROM sandbox_projects WHERE id = ?")
         .bind(id)
@@ -460,9 +471,54 @@ pub async fn resolve_project_dir(state: &AppState, project: &SandboxProject) -> 
     Ok(resolved.physical)
 }
 
+/// Whether a project of this owner may run, deploy and be served: Sandbox
+/// Studio is for active administrators only (see `access::app_admin_only`).
+pub async fn owner_may_run(pool: &SqlitePool, owner_id: i64) -> AppResult<bool> {
+    let found: Option<i64> =
+        sqlx::query_scalar("SELECT 1 FROM users WHERE id = ? AND active = 1 AND role = 'admin'")
+            .bind(owner_id)
+            .fetch_optional(pool)
+            .await?;
+    Ok(found.is_some())
+}
+
+/// Stop and undeploy every project of an account that is no longer an
+/// active administrator (demoted or deactivated).
+pub async fn end_projects_of(state: &AppState, owner_id: i64) {
+    let projects = match list_projects_owned_by(&state.db, owner_id).await {
+        Ok(projects) => projects,
+        Err(e) => {
+            tracing::warn!(owner_id, error = %e, "cannot list the Studio projects to end");
+            return;
+        }
+    };
+    for mut project in projects {
+        let running = state.studio.active_port(&project.id).is_some();
+        state.studio.stop(&project.id).await;
+        if project.deployed {
+            let now = crate::db::now_ms();
+            if let Err(e) =
+                sqlx::query("UPDATE sandbox_projects SET deployed = 0, updated_at = ? WHERE id = ?")
+                    .bind(now)
+                    .bind(&project.id)
+                    .execute(&state.db)
+                    .await
+            {
+                tracing::warn!(project = %project.id, error = %e, "cannot undeploy a Studio project");
+                continue;
+            }
+            project.deployed = false;
+            project.updated_at = now;
+            changed(state, &project, "undeployed");
+        } else if running {
+            changed(state, &project, "stopped");
+        }
+    }
+}
+
 async fn load_owner(pool: &SqlitePool, user_id: i64) -> AppResult<AuthUser> {
     let row = sqlx::query(
-        "SELECT id, username, display_name, role, quota_bytes, must_change_password FROM users WHERE id = ?",
+        "SELECT id, username, display_name, role, active, quota_bytes, must_change_password FROM users WHERE id = ?",
     )
     .bind(user_id)
     .fetch_optional(pool)
@@ -470,6 +526,11 @@ async fn load_owner(pool: &SqlitePool, user_id: i64) -> AppResult<AuthUser> {
     .ok_or(AppError::NotFound("project owner not found"))?;
     let role_str: String = row.get("role");
     let role = crate::auth::Role::parse(&role_str).unwrap_or(crate::auth::Role::User);
+    if role != crate::auth::Role::Admin || row.get::<i64, _>("active") == 0 {
+        return Err(AppError::Forbidden(
+            "the project's owner is no longer an active administrator",
+        ));
+    }
     Ok(AuthUser {
         id: row.get("id"),
         username: row.get("username"),
@@ -484,8 +545,13 @@ async fn load_owner(pool: &SqlitePool, user_id: i64) -> AppResult<AuthUser> {
 pub async fn build_view(state: &AppState, project: SandboxProject) -> ProjectView {
     let detected = match resolve_project_dir(state, &project).await {
         Ok(dir) => detect_project(&dir),
-        Err(_) => DetectedProject {
-            kind: "Missing Folder".into(),
+        Err(e) => DetectedProject {
+            kind: if matches!(e, AppError::Forbidden(_)) {
+                "Owner Not Administrator"
+            } else {
+                "Missing Folder"
+            }
+            .into(),
             mode: project.mode.clone(),
             runtime: project.runtime.clone(),
             command: project.command.clone(),

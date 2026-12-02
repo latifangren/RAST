@@ -41,6 +41,14 @@ pub fn routes() -> Router<AppState> {
             post(two_factor_regenerate_codes),
         )
         .route("/api/auth/2fa/disable", post(two_factor_disable))
+        .route(
+            "/api/auth/window-consents",
+            get(window_consents).post(allow_window),
+        )
+        .route(
+            "/api/auth/window-consents/{caller}/{app}",
+            delete(withdraw_window),
+        )
 }
 
 fn peer_ip(peer: PeerAddr) -> std::net::IpAddr {
@@ -108,10 +116,19 @@ pub async fn login(
         }
     }
 
-    // Persistent per-account lockout after repeated failures.
+    // Persistent lockout of this name from this address after repeated
+    // failures (auth::lockout). Names without an account lock the same way,
+    // so the answers never tell which names exist.
+    if let Some(retry_after_secs) = auth::lockout::locked(&state.db, &user_key, &ip_str).await? {
+        return Err(AppError::TooManyRequests {
+            retry_after_secs,
+            message: auth::lockout::LOCKED,
+        });
+    }
+
     let row = sqlx::query(
         "SELECT id, username, display_name, password_hash, role, active, quota_bytes,
-                must_change_password, failed_attempts, locked_until
+                must_change_password
          FROM users WHERE username = ?",
     )
     .bind(&username_raw)
@@ -122,6 +139,8 @@ pub async fn login(
         // Burn comparable CPU for unknown users.
         let _ =
             password::verify_password_async(body.password.clone(), dummy_hash().to_string()).await;
+        let lockout = crate::security::policy::current();
+        let locked = auth::lockout::failed(&state.db, &user_key, &ip_str, &lockout).await?;
         audit::record_with_events(
             &state.db,
             &state.events,
@@ -133,55 +152,22 @@ pub async fn login(
         )
         .await;
         crate::security::autoblock::failed_sign_in(&state, ip).await;
-        return Err(AppError::Unauthorized("invalid username or password"));
+        return Err(sign_in_failed(locked, &lockout));
     };
 
     let user_id: i64 = row.get("id");
     let username: String = row.get("username");
     let active: bool = row.get("active");
-    let locked_until: i64 = row.get("locked_until");
-    let failed_attempts: i64 = row.get("failed_attempts");
     let stored_hash: String = row.get("password_hash");
     let now = db::now_ms();
 
-    if !active {
-        audit::record_with_events(
-            &state.db,
-            &state.events,
-            AuditLog::new("auth.login")
-                .object("user", user_id.to_string())
-                .anonymous(&username)
-                .denied()
-                .detail("account disabled")
-                .ip(&ip_str),
-        )
-        .await;
-        return Err(AppError::Unauthorized("account is disabled"));
-    }
-    if locked_until > now {
-        let retry = ((locked_until - now) as u64).div_ceil(1000).max(1);
-        return Err(AppError::TooManyRequests {
-            retry_after_secs: retry,
-            message: "account temporarily locked after too many failed attempts",
-        });
-    }
-
+    // The password first, also for a disabled account: a wrong password
+    // gets the same answer (and takes the same time) whatever the account.
     let ok = password::verify_password_async(body.password.clone(), stored_hash.clone()).await?;
     if !ok {
         let lockout = crate::security::policy::current();
-        let attempts = failed_attempts + 1;
-        let lock_until = if lockout.lockout_enabled && attempts >= lockout.lockout_attempts {
-            now + lockout.lockout_minutes * 60_000
-        } else {
-            0
-        };
-        sqlx::query("UPDATE users SET failed_attempts = ?, locked_until = ? WHERE id = ?")
-            .bind(if lock_until > 0 { 0 } else { attempts })
-            .bind(lock_until)
-            .bind(user_id)
-            .execute(&state.db)
-            .await?;
-        if lock_until > 0 {
+        let locked = auth::lockout::failed(&state.db, &user_key, &ip_str, &lockout).await?;
+        if locked {
             account_noted(&state, user_id, "locked", false);
         }
         sqlx::query(
@@ -199,9 +185,9 @@ pub async fn login(
                 .object("user", user_id.to_string())
                 .anonymous(&username)
                 .failure()
-                .detail(if lock_until > 0 {
+                .detail(if locked {
                     format!(
-                        "invalid password; account locked for {} minutes",
+                        "invalid password; locked from this address for {} minutes",
                         lockout.lockout_minutes
                     )
                 } else {
@@ -211,14 +197,23 @@ pub async fn login(
         )
         .await;
         crate::security::autoblock::failed_sign_in(&state, ip).await;
-        if lock_until > 0 {
-            return Err(AppError::TooManyRequests {
-                retry_after_secs: (lockout.lockout_minutes * 60) as u64,
-                message: "account temporarily locked after too many failed attempts",
-            });
-        }
-        return Err(AppError::Unauthorized("invalid username or password"));
+        return Err(sign_in_failed(locked, &lockout));
     }
+    if !active {
+        audit::record_with_events(
+            &state.db,
+            &state.events,
+            AuditLog::new("auth.login")
+                .object("user", user_id.to_string())
+                .anonymous(&username)
+                .denied()
+                .detail("account disabled")
+                .ip(&ip_str),
+        )
+        .await;
+        return Err(AppError::Unauthorized("account is disabled"));
+    }
+    auth::lockout::clear(&state.db, &user_key, &ip_str).await?;
 
     // Password verified: reset password failure counters and transparently upgrade weak hashes.
     let new_hash = if password::needs_rehash(&stored_hash) {
@@ -274,8 +269,10 @@ pub async fn login(
     .execute(&state.db)
     .await?;
     state.login_user_limiter.reset(&user_key);
-    state.login_ip_limiter.reset(&ip_str);
-    crate::security::autoblock::signed_in(ip);
+    // The address's failures still count (someone with an account of their
+    // own could otherwise wipe them between guesses); only this sign-in
+    // does not.
+    state.login_ip_limiter.forget_one(&ip_str);
 
     issue_login_session(
         &state,
@@ -287,6 +284,19 @@ pub async fn login(
         None,
     )
     .await
+}
+
+/// The answer to a wrong password (or a name without an account): the same
+/// for every name, 429 when this failure locked the name from the address.
+fn sign_in_failed(locked: bool, lockout: &crate::security::policy::Policy) -> AppError {
+    if locked {
+        AppError::TooManyRequests {
+            retry_after_secs: (lockout.lockout_minutes * 60) as u64,
+            message: auth::lockout::LOCKED,
+        }
+    } else {
+        AppError::Unauthorized("invalid username or password")
+    }
 }
 
 async fn issue_login_session(
@@ -366,6 +376,9 @@ pub struct MeResponse {
     /// the page shows the one window its address names (`?window=<appId>`).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub window: bool,
+    /// The one app a window session opens (host API 8).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window_app: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -398,7 +411,12 @@ pub struct Features {
 }
 
 /// GET /api/auth/me
-pub async fn me(State(state): State<AppState>, user: AuthUser) -> AppResult<Json<MeResponse>> {
+pub async fn me(
+    State(state): State<AppState>,
+    user: AuthUser,
+    scope: Option<axum::Extension<auth::window::WindowScope>>,
+) -> AppResult<Json<MeResponse>> {
+    let scope = scope.map(|axum::Extension(scope)| scope);
     let record = users::find_by_id(&state.db, user.id)
         .await?
         .ok_or(AppError::Unauthorized("account no longer exists"))?;
@@ -417,10 +435,12 @@ pub async fn me(State(state): State<AppState>, user: AuthUser) -> AppResult<Json
     let mut apps = BTreeMap::new();
     for app_id in access::app_ids() {
         let grant = access::app_access(&state.db, &user, &app_id).await?;
+        // A window session (host API 8) opens its own app only.
+        let in_scope = scope.as_ref().is_none_or(|scope| scope.app == app_id);
         apps.insert(
             app_id.clone(),
             AppPermissionDto {
-                allowed: grant.allowed,
+                allowed: grant.allowed && in_scope,
                 read_only: grant.read_only,
                 label: app_label(&app_id),
                 installed: grant.fallback != "not-installed",
@@ -453,6 +473,7 @@ pub async fn me(State(state): State<AppState>, user: AuthUser) -> AppResult<Json
         },
         user: UserDto::from(record),
         window,
+        window_app: scope.map(|scope| scope.app),
     }))
 }
 
@@ -505,13 +526,29 @@ pub struct ChangePasswordRequest {
     pub new_password: String,
 }
 
+/// Check the signed-in account's own password (password change, recovery
+/// codes, turning 2FA off). Each try counts against the account's sign-in
+/// attempts, so a session cannot guess the password without limit.
+async fn current_password(state: &AppState, user: &AuthUser, password: &str) -> AppResult<bool> {
+    let key = user.username.to_ascii_lowercase();
+    if let auth::rate_limit::Decision::Limited { retry_after_secs } =
+        state.login_user_limiter.check(&key)
+    {
+        return Err(AppError::TooManyRequests {
+            retry_after_secs,
+            message: "too many password attempts for this account, try again later",
+        });
+    }
+    users::verify_password(&state.db, user.id, password).await
+}
+
 /// POST /api/auth/password
 pub async fn change_password(
     State(state): State<AppState>,
     user: AuthUser,
     Json(body): Json<ChangePasswordRequest>,
 ) -> AppResult<Json<serde_json::Value>> {
-    let ok = users::verify_password(&state.db, user.id, &body.current_password).await?;
+    let ok = current_password(&state, &user, &body.current_password).await?;
     if !ok {
         audit::record_with_events(
             &state.db,
@@ -839,8 +876,7 @@ pub async fn login_2fa(
             state
                 .login_user_limiter
                 .reset(&user.username.to_ascii_lowercase());
-            state.login_ip_limiter.reset(&ip_str);
-            crate::security::autoblock::signed_in(ip);
+            state.login_ip_limiter.forget_one(&ip_str);
             let ua = headers
                 .get(header::USER_AGENT)
                 .and_then(|v| v.to_str().ok())
@@ -954,14 +990,38 @@ pub async fn two_factor_setup(
 #[derive(Debug, Deserialize)]
 pub struct TwoFactorConfirmRequest {
     pub code: String,
+    /// The account's current password: a session alone (a stolen cookie)
+    /// cannot put its own authenticator on the account.
+    #[serde(default)]
+    pub password: String,
 }
 
-/// POST /api/auth/2fa/confirm — verify one 6-digit code, activate 2FA, and return recovery codes.
+/// POST /api/auth/2fa/confirm — check the current password, verify one
+/// 6-digit code, activate 2FA, and return recovery codes.
 pub async fn two_factor_confirm(
     State(state): State<AppState>,
     user: AuthUser,
     Json(body): Json<TwoFactorConfirmRequest>,
 ) -> AppResult<Json<serde_json::Value>> {
+    if body.password.is_empty() {
+        return Err(AppError::Forbidden(
+            "enter your current password to turn on two-factor authentication",
+        ));
+    }
+    // 403 rather than 401: the session itself is fine, and a typo must not
+    // sign the desktop out.
+    if !current_password(&state, &user, &body.password).await? {
+        audit::record_with_events(
+            &state.db,
+            &state.events,
+            AuditLog::new("auth.2fa_enable")
+                .actor(&user)
+                .denied()
+                .detail("current password is incorrect"),
+        )
+        .await;
+        return Err(AppError::Forbidden("current password is incorrect"));
+    }
     let recovery_codes =
         totp::confirm_enrollment(&state.db, &state.secrets, user.id, body.code.trim()).await?;
     account_noted(&state, user.id, "2fa_enabled", true);
@@ -978,23 +1038,52 @@ pub async fn two_factor_confirm(
 }
 
 #[derive(Debug, Deserialize)]
-pub struct PasswordOnlyRequest {
+pub struct RegenerateCodesRequest {
     pub password: String,
+    /// A current 6-digit code or one unused recovery code: new codes are a
+    /// second factor too, so making them takes the second factor.
+    #[serde(default)]
+    pub code: String,
 }
 
-/// POST /api/auth/2fa/recovery-codes — replace recovery codes after password check.
+/// POST /api/auth/2fa/recovery-codes — replace recovery codes after a
+/// password and second-factor check. The old codes stop working at once.
 pub async fn two_factor_regenerate_codes(
     State(state): State<AppState>,
     user: AuthUser,
-    Json(body): Json<PasswordOnlyRequest>,
+    Json(body): Json<RegenerateCodesRequest>,
 ) -> AppResult<Json<serde_json::Value>> {
     if !totp::is_enabled(&state.db, user.id).await? {
         return Err(AppError::bad_request(
             "two-factor authentication is not enabled",
         ));
     }
-    if !users::verify_password(&state.db, user.id, &body.password).await? {
+    let code = body.code.trim();
+    if code.is_empty() || code.len() > 32 {
+        return Err(AppError::Forbidden(
+            "enter a 6-digit code or a recovery code to make new recovery codes",
+        ));
+    }
+    if !current_password(&state, &user, &body.password).await? {
         return Err(AppError::Unauthorized("current password is incorrect"));
+    }
+    // 403 rather than 401: the session itself is valid, and the desktop
+    // signs out on any 401. Every try has already counted against the
+    // account's password attempts above.
+    if totp::verify_user_second_factor(&state.db, &state.secrets, user.id, code)
+        .await?
+        .is_none()
+    {
+        audit::record_with_events(
+            &state.db,
+            &state.events,
+            AuditLog::new("auth.2fa_recovery_regenerate")
+                .actor(&user)
+                .denied()
+                .detail("invalid 6-digit code or recovery code"),
+        )
+        .await;
+        return Err(AppError::Forbidden("invalid 6-digit code or recovery code"));
     }
     let codes = totp::replace_recovery_codes(&state.db, user.id).await?;
     audit::record_with_events(
@@ -1030,7 +1119,7 @@ pub async fn two_factor_disable(
             "two-factor authentication is required by server policy and cannot be disabled",
         ));
     }
-    if !users::verify_password(&state.db, user.id, &body.password).await? {
+    if !current_password(&state, &user, &body.password).await? {
         return Err(AppError::Unauthorized("current password is incorrect"));
     }
     if totp::verify_user_second_factor(&state.db, &state.secrets, user.id, body.code.trim())
@@ -1050,6 +1139,187 @@ pub async fn two_factor_disable(
     )
     .await;
     Ok(Json(serde_json::json!({ "enabled": false })))
+}
+
+// ------------------------------------------------- window consents (B4)
+
+/// What the account allowed: which app may open which app's windows on the
+/// server as it (`auth::window`), and what it could allow.
+async fn window_consent_view(state: &AppState, user: &AuthUser) -> AppResult<serde_json::Value> {
+    let rows: Vec<(String, String, i64)> = sqlx::query_as(
+        "SELECT caller, app_id, created_at FROM window_consents WHERE user_id = ? ORDER BY caller, app_id",
+    )
+    .bind(user.id)
+    .fetch_all(&state.db)
+    .await?;
+    let consents: Vec<serde_json::Value> = rows
+        .into_iter()
+        .map(|(caller, app, created_at)| {
+            serde_json::json!({
+                "caller": caller,
+                "callerName": app_label(&caller),
+                "app": app,
+                "appName": app_label(&app),
+                "createdAt": created_at,
+            })
+        })
+        .collect();
+    let mut callers = Vec::new();
+    // Apps with a server of their own (the host API is theirs): RAST AI.
+    for app in state.apps.list() {
+        if app.spec.server.is_some() && crate::apphost::proxy::may_open(state, user, &app).await? {
+            callers.push(serde_json::json!({"id": app.app_id, "name": app_label(&app.app_id)}));
+        }
+    }
+    let mut apps = Vec::new();
+    for app in auth::window::WINDOW_APPS {
+        if access::app_access(&state.db, user, app).await?.allowed {
+            apps.push(serde_json::json!({"id": app, "name": app_label(app)}));
+        }
+    }
+    Ok(serde_json::json!({ "consents": consents, "callers": callers, "apps": apps }))
+}
+
+/// GET /api/auth/window-consents
+async fn window_consents(
+    State(state): State<AppState>,
+    user: AuthUser,
+) -> AppResult<Json<serde_json::Value>> {
+    Ok(Json(window_consent_view(&state, &user).await?))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AllowWindowRequest {
+    pub caller: String,
+    pub app: String,
+    #[serde(default)]
+    pub password: String,
+    #[serde(default)]
+    pub code: String,
+}
+
+/// POST /api/auth/window-consents — let `caller` open `app` windows as this
+/// account. Asks for the password, and the 2FA code when 2FA is on: the
+/// consent lets an app act in that app as the account.
+async fn allow_window(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Json(body): Json<AllowWindowRequest>,
+) -> AppResult<Json<serde_json::Value>> {
+    if let Some(refusal) = auth::window::refusal(&body.app) {
+        return Err(AppError::BadRequest(refusal));
+    }
+    let caller = state
+        .apps
+        .get(&body.caller)
+        .ok_or_else(|| AppError::bad_request("no such app opens windows on this server"))?;
+    if !crate::apphost::proxy::may_open(&state, &user, &caller).await? {
+        return Err(AppError::Forbidden(
+            "you may not open the app that would open the windows",
+        ));
+    }
+    if !access::app_access(&state.db, &user, &body.app)
+        .await?
+        .allowed
+    {
+        return Err(AppError::Forbidden("you may not open that app"));
+    }
+    // 403 rather than 401 for a wrong answer: the session is valid, and the
+    // desktop signs out on any 401.
+    if body.password.is_empty() {
+        return Err(AppError::Forbidden("enter your current password"));
+    }
+    if !current_password(&state, &user, &body.password).await? {
+        audit::record_with_events(
+            &state.db,
+            &state.events,
+            AuditLog::new("auth.window_consent")
+                .actor(&user)
+                .denied()
+                .detail("current password is incorrect"),
+        )
+        .await;
+        return Err(AppError::Forbidden("current password is incorrect"));
+    }
+    if totp::is_enabled(&state.db, user.id).await? {
+        let code = body.code.trim();
+        if code.is_empty() || code.len() > 32 {
+            return Err(AppError::Forbidden(
+                "enter a 6-digit code or a recovery code",
+            ));
+        }
+        if totp::verify_user_second_factor(&state.db, &state.secrets, user.id, code)
+            .await?
+            .is_none()
+        {
+            audit::record_with_events(
+                &state.db,
+                &state.events,
+                AuditLog::new("auth.window_consent")
+                    .actor(&user)
+                    .denied()
+                    .detail("invalid 6-digit code or recovery code"),
+            )
+            .await;
+            return Err(AppError::Forbidden("invalid 6-digit code or recovery code"));
+        }
+    }
+    sqlx::query(
+        "INSERT OR IGNORE INTO window_consents (user_id, caller, app_id, created_at) VALUES (?, ?, ?, ?)",
+    )
+    .bind(user.id)
+    .bind(&caller.app_id)
+    .bind(&body.app)
+    .bind(db::now_ms())
+    .execute(&state.db)
+    .await?;
+    // Other open Profile pages of the account show it (session.changed).
+    sessions_changed(&state, user.id);
+    audit::record_with_events(
+        &state.db,
+        &state.events,
+        AuditLog::new("auth.window_consent")
+            .actor(&user)
+            .success()
+            .detail(format!(
+                "{} may open {} windows",
+                app_label(&caller.app_id),
+                app_label(&body.app)
+            )),
+    )
+    .await;
+    Ok(Json(window_consent_view(&state, &user).await?))
+}
+
+/// DELETE /api/auth/window-consents/{caller}/{app} — withdraw a consent;
+/// the windows it allowed end at once.
+async fn withdraw_window(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path((caller, app)): Path<(String, String)>,
+) -> AppResult<Json<serde_json::Value>> {
+    sqlx::query("DELETE FROM window_consents WHERE user_id = ? AND caller = ? AND app_id = ?")
+        .bind(user.id)
+        .bind(&caller)
+        .bind(&app)
+        .execute(&state.db)
+        .await?;
+    let ended = auth::window::end_sessions(&state.db, user.id, &caller, &app).await?;
+    sessions_changed(&state, user.id);
+    audit::record_with_events(
+        &state.db,
+        &state.events,
+        AuditLog::new("auth.window_consent_withdraw")
+            .actor(&user)
+            .success()
+            .detail(format!(
+                "{} may no longer open {} windows ({ended} ended)",
+                app_label(&caller),
+                app_label(&app)
+            )),
+    )
+    .await;
+    Ok(Json(window_consent_view(&state, &user).await?))
 }
 
 #[cfg(test)]
@@ -1179,7 +1449,7 @@ mod tests {
             &app,
             Method::POST,
             "/api/auth/2fa/confirm",
-            Some(serde_json::json!({"code": code})),
+            Some(serde_json::json!({"code": code, "password": "Sup3r-Secret-1!"})),
             Some(&cookie),
             Some(&csrf),
         )
@@ -1301,7 +1571,7 @@ mod tests {
             &app,
             Method::POST,
             "/api/auth/2fa/confirm",
-            Some(serde_json::json!({"code": code})),
+            Some(serde_json::json!({"code": code, "password": "Sup3r-Secret-1!"})),
             Some(&admin_cookie),
             Some(&admin_csrf),
         )
@@ -1389,7 +1659,7 @@ mod tests {
             &app,
             Method::POST,
             "/api/auth/2fa/confirm",
-            Some(serde_json::json!({"code": bcode})),
+            Some(serde_json::json!({"code": bcode, "password": "Sup3r-Secret-2!"})),
             Some(&bob_cookie),
             Some(&bob_csrf),
         )
@@ -1414,6 +1684,218 @@ mod tests {
             "/api/files",
             None,
             Some(&bob_cookie),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+    }
+
+    /// Alice's session cookie and CSRF token.
+    async fn alice_session(app: &axum::Router) -> (String, String) {
+        let (st, hdrs, body) = send_json(
+            app,
+            Method::POST,
+            "/api/auth/login",
+            Some(serde_json::json!({"username": "alice", "password": "Sup3r-Secret-1!"})),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        let csrf = body["csrfToken"].as_str().unwrap().to_string();
+        (extract_cookie(&hdrs), csrf)
+    }
+
+    async fn two_factor_enabled(app: &axum::Router, cookie: &str) -> bool {
+        let (st, _, status) =
+            send_json(app, Method::GET, "/api/auth/2fa", None, Some(cookie), None).await;
+        assert_eq!(st, StatusCode::OK);
+        status["enabled"].as_bool().unwrap()
+    }
+
+    /// Audit: src/api/auth.rs:two_factor_setup:session-only-enrollment (B2)
+    /// Turning on 2FA asks for the current password, so a stolen session
+    /// cannot put the thief's authenticator on the account.
+    #[tokio::test]
+    async fn enrolling_2fa_needs_the_current_password() {
+        let (_dir, app, _state) = test_app().await;
+        let (cookie, csrf) = alice_session(&app).await;
+        let (st, _, setup) = send_json(
+            &app,
+            Method::POST,
+            "/api/auth/2fa/setup",
+            None,
+            Some(&cookie),
+            Some(&csrf),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let secret = totp::base32_decode(setup["secret"].as_str().unwrap()).unwrap();
+        let code = totp::code_for_step(&secret, (db::now_secs() as u64) / 30);
+
+        // The session alone, then a wrong password: refused, nothing enabled.
+        for body in [
+            serde_json::json!({"code": code}),
+            serde_json::json!({"code": code, "password": ""}),
+            serde_json::json!({"code": code, "password": "not-the-password"}),
+        ] {
+            let (st, _, answer) = send_json(
+                &app,
+                Method::POST,
+                "/api/auth/2fa/confirm",
+                Some(body.clone()),
+                Some(&cookie),
+                Some(&csrf),
+            )
+            .await;
+            assert_eq!(st, StatusCode::FORBIDDEN, "{body} -> {answer}");
+            assert!(answer.get("recoveryCodes").is_none());
+            assert!(!two_factor_enabled(&app, &cookie).await, "{body}");
+        }
+
+        // With the password, the same code turns 2FA on.
+        let (st, _, answer) = send_json(
+            &app,
+            Method::POST,
+            "/api/auth/2fa/confirm",
+            Some(serde_json::json!({"code": code, "password": "Sup3r-Secret-1!"})),
+            Some(&cookie),
+            Some(&csrf),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{answer}");
+        assert_eq!(
+            answer["recoveryCodes"].as_array().unwrap().len(),
+            totp::RECOVERY_CODE_COUNT
+        );
+        assert!(two_factor_enabled(&app, &cookie).await);
+    }
+
+    /// Audit: src/api/auth.rs:two_factor_regenerate:password-only (B1)
+    /// New recovery codes take a second factor (a 6-digit code or an unused
+    /// recovery code), and the old codes stop working at once.
+    #[tokio::test]
+    async fn new_recovery_codes_need_the_second_factor() {
+        let (_dir, app, _state) = test_app().await;
+        let (cookie, csrf) = alice_session(&app).await;
+        let (_, _, setup) = send_json(
+            &app,
+            Method::POST,
+            "/api/auth/2fa/setup",
+            None,
+            Some(&cookie),
+            Some(&csrf),
+        )
+        .await;
+        let secret = totp::base32_decode(setup["secret"].as_str().unwrap()).unwrap();
+        let step = (db::now_secs() as u64) / 30;
+        let (st, _, confirm) = send_json(
+            &app,
+            Method::POST,
+            "/api/auth/2fa/confirm",
+            Some(serde_json::json!({
+                "code": totp::code_for_step(&secret, step),
+                "password": "Sup3r-Secret-1!",
+            })),
+            Some(&cookie),
+            Some(&csrf),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{confirm}");
+        let first: Vec<String> = serde_json::from_value(confirm["recoveryCodes"].clone()).unwrap();
+        let regenerate = |body: serde_json::Value| {
+            let (app, cookie, csrf) = (&app, &cookie, &csrf);
+            async move {
+                send_json(
+                    app,
+                    Method::POST,
+                    "/api/auth/2fa/recovery-codes",
+                    Some(body),
+                    Some(cookie),
+                    Some(csrf),
+                )
+                .await
+            }
+        };
+        let remaining = || async {
+            let (_, _, status) = send_json(
+                &app,
+                Method::GET,
+                "/api/auth/2fa",
+                None,
+                Some(&cookie),
+                None,
+            )
+            .await;
+            status["recoveryCodesRemaining"].as_u64().unwrap() as usize
+        };
+
+        // The password alone, or with a wrong code: 403, the codes stay.
+        for body in [
+            serde_json::json!({"password": "Sup3r-Secret-1!"}),
+            serde_json::json!({"password": "Sup3r-Secret-1!", "code": ""}),
+            serde_json::json!({"password": "Sup3r-Secret-1!", "code": "ZZZZ-ZZZZ"}),
+        ] {
+            let (st, _, answer) = regenerate(body.clone()).await;
+            assert_eq!(st, StatusCode::FORBIDDEN, "{body} -> {answer}");
+            assert!(answer.get("recoveryCodes").is_none());
+            assert_eq!(remaining().await, totp::RECOVERY_CODE_COUNT, "{body}");
+        }
+        // A wrong password with a good code: refused, and the code is
+        // still unused.
+        let (st, _, _) =
+            regenerate(serde_json::json!({"password": "nope", "code": first[0]})).await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+        assert_eq!(remaining().await, totp::RECOVERY_CODE_COUNT);
+
+        // With a 6-digit code: new codes.
+        let next = totp::code_for_step(&secret, (db::now_secs() as u64) / 30 + 1);
+        let (st, _, answer) =
+            regenerate(serde_json::json!({"password": "Sup3r-Secret-1!", "code": next})).await;
+        assert_eq!(st, StatusCode::OK, "{answer}");
+        let second: Vec<String> = serde_json::from_value(answer["recoveryCodes"].clone()).unwrap();
+        assert_eq!(second.len(), totp::RECOVERY_CODE_COUNT);
+
+        // An old code no longer makes new ones…
+        let (st, _, _) =
+            regenerate(serde_json::json!({"password": "Sup3r-Secret-1!", "code": first[0]})).await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        // …while a new recovery code does, and replaces the second set.
+        let (st, _, answer) =
+            regenerate(serde_json::json!({"password": "Sup3r-Secret-1!", "code": second[0]})).await;
+        assert_eq!(st, StatusCode::OK, "{answer}");
+        let third: Vec<String> = serde_json::from_value(answer["recoveryCodes"].clone()).unwrap();
+
+        // Signing in: old codes of either set answer 401, a current one 200.
+        let (st, _, chal) = send_json(
+            &app,
+            Method::POST,
+            "/api/auth/login",
+            Some(serde_json::json!({"username": "alice", "password": "Sup3r-Secret-1!"})),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let token = chal["challengeToken"].as_str().unwrap();
+        for old in [&first[1], &second[1]] {
+            let (st, _, _) = send_json(
+                &app,
+                Method::POST,
+                "/api/auth/login/2fa",
+                Some(serde_json::json!({"challengeToken": token, "code": old})),
+                None,
+                None,
+            )
+            .await;
+            assert_eq!(st, StatusCode::UNAUTHORIZED, "old code {old}");
+        }
+        let (st, _, _) = send_json(
+            &app,
+            Method::POST,
+            "/api/auth/login/2fa",
+            Some(serde_json::json!({"challengeToken": token, "code": third[0]})),
+            None,
             None,
         )
         .await;

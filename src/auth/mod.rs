@@ -2,11 +2,13 @@
 //! resolution, password hashing, sessions, CSRF tokens and rate limiting.
 
 pub mod csrf;
+pub mod lockout;
 pub mod middleware;
 pub mod password;
 pub mod rate_limit;
 pub mod session;
 pub mod totp;
+pub mod window;
 
 use std::net::IpAddr;
 

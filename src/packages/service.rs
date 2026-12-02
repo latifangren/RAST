@@ -383,9 +383,40 @@ impl PackageManager {
         })
     }
 
+    /// Shims of imported packages that an older RAST put among the official
+    /// ones (first on every login shell's PATH, root's included) move to
+    /// their own directory.
+    async fn separate_imported_shims(&self) {
+        let imported: Vec<String> = match store::packages(&self.db).await {
+            Ok(rows) => rows
+                .into_iter()
+                .filter(|r| r.source != "official")
+                .map(|r| r.id)
+                .collect(),
+            Err(e) => {
+                tracing::warn!(error = %e, "cannot list packages to separate imported shims");
+                return;
+            }
+        };
+        if imported.is_empty() {
+            return;
+        }
+        let layout = self.layout.clone();
+        if let Ok(moved) = tokio::task::spawn_blocking(move || {
+            install::separate_imported_shims(&layout, &imported)
+        })
+        .await
+        {
+            if !moved.is_empty() {
+                tracing::info!(commands = ?moved, "moved imported package commands out of the official shim directory");
+            }
+        }
+    }
+
     /// Restore the persisted check state and start the periodic checker.
     pub async fn start(self: &Arc<Self>) {
         self.recover_displaced().await;
+        self.separate_imported_shims().await;
         let me = self.clone();
         tokio::spawn(async move { me.refresh_system().await });
         if self.config.packages_links_enabled() {
@@ -1433,7 +1464,7 @@ impl PackageManager {
                 command: c.clone(),
                 source: "package-center".into(),
                 version: default_version.clone(),
-                path: self.layout.bin_dir().join(c).display().to_string(),
+                path: self.layout.shim_dir(official).join(c).display().to_string(),
             }),
             (_, Some(s)) => Some(TerminalView {
                 command: s.command.clone(),
@@ -2058,6 +2089,11 @@ impl PackageManager {
             .manifest
             .clone();
         let row = store::package(&self.db, id).await?;
+        // Imported packages' shims go where no shell finds them before the
+        // system's own commands (see shell::script).
+        let bin = self
+            .layout
+            .shim_dir(row.as_ref().is_some_and(|r| r.source == "official"));
         let previous = row.and_then(|r| r.default_version).and_then(|dv| {
             versions
                 .iter()
@@ -2066,7 +2102,7 @@ impl PackageManager {
         });
         let layout = self.layout.clone();
         let activation = tokio::task::spawn_blocking(move || {
-            install::activate(&layout, &target, previous.as_ref())
+            install::activate(&layout, &bin, &target, previous.as_ref())
         })
         .await
         .map_err(|e| AppError::internal(format!("activation task failed: {e}")))?
@@ -2187,9 +2223,10 @@ impl PackageManager {
             .find(|v| v.version == previous)
             .map(|v| v.manifest.clone());
         let layout = self.layout.clone();
+        let bin = layout.shim_dir(row.source == "official");
         tokio::task::spawn_blocking(move || {
             if let Some(m) = &manifest {
-                install::deactivate(&layout, m);
+                install::deactivate(&layout, &bin, m);
             }
         })
         .await
@@ -2282,11 +2319,12 @@ impl PackageManager {
             .find(|v| v.version == version)
             .map(|v| v.manifest.clone());
         let layout = self.layout.clone();
+        let bin = layout.shim_dir(row.source == "official");
         let (pid, ver) = (id.to_string(), version.to_string());
         tokio::task::spawn_blocking(move || {
             if is_default {
                 if let Some(m) = &manifest {
-                    install::deactivate(&layout, m);
+                    install::deactivate(&layout, &bin, m);
                 }
             }
             install::remove_version(&layout, &pid, &ver)
@@ -2359,10 +2397,11 @@ impl PackageManager {
             let is_default = default.as_deref() == Some(v.version.as_str());
             let manifest = v.manifest.clone();
             let layout = self.layout.clone();
+            let bin = layout.shim_dir(row.source == "official");
             let (pid, ver) = (id.to_string(), v.version.clone());
             let result = tokio::task::spawn_blocking(move || {
                 if is_default {
-                    install::deactivate(&layout, &manifest);
+                    install::deactivate(&layout, &bin, &manifest);
                 }
                 install::remove_version(&layout, &pid, &ver)
             })

@@ -25,16 +25,39 @@ pub const SYNC_COMMAND: &str = "sudo rast packages path sync";
 const MARKER: &str = "# Managed by RAST";
 
 /// The profile script for `bin_dir` (POSIX sh: dash reads profile.d too).
+///
+/// Official packages' shims (`bin_dir`, signed catalog) come first. Shims of
+/// imported (third-party) packages live beside it in
+/// [`super::install::IMPORTED_BIN`]: they are appended after the system's
+/// own directories, so they add commands but never replace `ls`, `sudo` or
+/// any other command the system has, and root's login shells leave them out
+/// entirely (an unknown or failing `id` counts as root).
 pub fn script(bin_dir: &Path) -> String {
     let bin = bin_dir.display().to_string().replace('\'', "");
+    let imported = bin_dir
+        .with_file_name(super::install::IMPORTED_BIN)
+        .display()
+        .to_string()
+        .replace('\'', "");
     format!(
         "{MARKER} (rast packages path sync); it is rewritten, do not edit.\n\
          # App Center: the version chosen with \"Make default\" comes first.\n\
+         # Commands of imported (third-party) packages come after the system's\n\
+         # own commands, and never on root's PATH.\n\
          # Turn off with packages_shell_path = false in /etc/rast/rast.toml,\n\
          # then run: {SYNC_COMMAND}\n\
          case \":${{PATH}}:\" in\n\
          \x20 *':{bin}:'*) ;;\n\
          \x20 *) PATH='{bin}'\":${{PATH}}\"; export PATH ;;\n\
+         esac\n\
+         case \"$(command -p id -u 2>/dev/null)\" in\n\
+         \x20 ''|0) ;;\n\
+         \x20 *)\n\
+         \x20   case \":${{PATH}}:\" in\n\
+         \x20     *':{imported}:'*) ;;\n\
+         \x20     *) PATH=\"${{PATH}}\":'{imported}'; export PATH ;;\n\
+         \x20   esac\n\
+         \x20   ;;\n\
          esac\n"
     )
 }
@@ -83,7 +106,11 @@ pub fn share(data_dir: &Path, layout: &Layout, shared: bool) -> io::Result<()> {
     }
     change_other(data_dir, |other| (other & 0o004) | 0o001)?;
     set_other(&layout.root, 0o001)?;
-    for dir in [layout.runtimes(), layout.bin_dir()] {
+    for dir in [
+        layout.runtimes(),
+        layout.bin_dir(),
+        layout.imported_bin_dir(),
+    ] {
         if dir.is_dir() {
             set_other(&dir, 0o005)?;
         }
@@ -221,6 +248,14 @@ mod tests {
         let bin = Path::new("/var/lib/rast/packages/bin");
         let text = script(bin);
         assert!(text.starts_with(MARKER));
+        // Imported packages' commands come last, and only for other users
+        // than root (see install::tests for both kinds of shell).
+        // SAFETY: geteuid has no preconditions.
+        let tail = if unsafe { libc::geteuid() } == 0 {
+            ""
+        } else {
+            ":/var/lib/rast/packages/imported-bin"
+        };
         for (start, want) in [
             (
                 "/usr/local/bin:/usr/bin",
@@ -244,7 +279,10 @@ mod tests {
                 "{}",
                 String::from_utf8_lossy(&out.stderr)
             );
-            assert_eq!(String::from_utf8_lossy(&out.stdout), want);
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout),
+                format!("{want}{tail}")
+            );
         }
     }
 

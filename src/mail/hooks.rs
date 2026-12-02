@@ -234,7 +234,12 @@ fn from_json(value: &Value) -> Posted {
     posted
 }
 
+/// Add a posted recipient: at most [`super::MAX_RECIPIENTS`] (each one
+/// costs a lookup).
 fn push(list: &mut Vec<String>, address: &str) {
+    if list.len() >= super::MAX_RECIPIENTS {
+        return;
+    }
     let address = address.trim().to_ascii_lowercase();
     if address.contains('@') && !list.contains(&address) {
         list.push(address);
@@ -289,6 +294,16 @@ pub async fn receive(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Audit: src/mail/hooks.rs:parse:unbounded-recipient-extraction
+    #[test]
+    fn posted_recipients_are_bounded() {
+        let mut list = Vec::new();
+        for n in 0..10_000 {
+            push(&mut list, &format!("u{n}@lufria.tech"));
+        }
+        assert_eq!(list.len(), crate::mail::MAX_RECIPIENTS);
+    }
 
     #[test]
     fn raw_bodies_take_recipients_from_the_query() {

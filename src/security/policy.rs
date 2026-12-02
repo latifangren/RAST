@@ -26,7 +26,8 @@ pub struct Policy {
     pub idle_logout_minutes: i64,
     /// Sign every account out when RAST starts.
     pub clear_sessions_on_start: bool,
-    /// Lock an account after `lockout_attempts` wrong passwords in a row.
+    /// Lock an account name from an address after `lockout_attempts` wrong
+    /// passwords in a row from there (`auth::lockout`).
     pub lockout_enabled: bool,
     pub lockout_attempts: i64,
     pub lockout_minutes: i64,

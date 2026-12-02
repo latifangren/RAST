@@ -111,7 +111,7 @@ and outcome.
 
 ## Database
 
-Migration `0032_host_storage.sql` (additive):
+Migration `0034_host_storage.sql` (additive):
 
 - `host_roots(id, label, path UNIQUE, mode, mount_point, filesystem_uuid, created_by, created_at, updated_at)`
 - `managed_mounts(id, filesystem_uuid, partition_uuid, device_wwn, last_device_path, mount_point UNIQUE, filesystem_type, mount_options, desired_state, created_by, created_at, updated_at, last_error)`

@@ -128,7 +128,7 @@ export function forceTwoFactorSetup(
     h(
       "p",
       { class: "muted small" },
-      "Your server administrator requires two-factor authentication before you can access RAST. Scan the QR code with Google Authenticator, Microsoft Authenticator, or another TOTP app, then enter the 6-digit code below.",
+      "Your server administrator requires two-factor authentication before you can access RAST. Scan the QR code with Google Authenticator, Microsoft Authenticator, or another TOTP app, then enter the 6-digit code and your current password below.",
     ),
     stage,
     alert,
@@ -145,6 +145,18 @@ export function forceTwoFactorSetup(
   const codeField = formField({
     label: "Enter 6-digit code to activate",
     control: codeInput,
+    required: true,
+  });
+  // The server asks for the password too: a session alone cannot turn 2FA on.
+  const passwordInput = h("input", {
+    class: "input",
+    type: "password",
+    autocomplete: "current-password",
+    ariaLabel: "Current password",
+  });
+  const passwordField = formField({
+    label: "Current password",
+    control: passwordInput,
     required: true,
   });
 
@@ -245,6 +257,7 @@ export function forceTwoFactorSetup(
         onClick: async (closeModal) => {
           if (!setupReady || completed) return;
           codeField.setError(null);
+          passwordField.setError(null);
           alert.hidden = true;
           const code = codeInput.value.trim();
           if (!code) {
@@ -252,10 +265,15 @@ export function forceTwoFactorSetup(
             codeInput.focus();
             return;
           }
+          if (!passwordInput.value) {
+            passwordField.setError("Enter your current password");
+            passwordInput.focus();
+            return;
+          }
           try {
             const res = await deps.api.post<{ enabled: boolean; recoveryCodes: string[] }>(
               "/api/auth/2fa/confirm",
-              { code },
+              { code, password: passwordInput.value },
             );
             completed = true;
             const me = await deps.api.get<MeResponse>("/api/auth/me");
@@ -270,9 +288,15 @@ export function forceTwoFactorSetup(
             closeModal();
             showRecoveryModal(me.user.username, res.recoveryCodes, me.user);
           } catch (error) {
-            codeField.setError(apiErrorMessage(error));
-            codeInput.select();
-            codeInput.focus();
+            if (/password/i.test(apiErrorMessage(error))) {
+              passwordField.setError(apiErrorMessage(error));
+              passwordInput.select();
+              passwordInput.focus();
+            } else {
+              codeField.setError(apiErrorMessage(error));
+              codeInput.select();
+              codeInput.focus();
+            }
           }
         },
       },
@@ -312,6 +336,7 @@ export function forceTwoFactorSetup(
           copyKeyBtn,
         ),
         codeField.el,
+        passwordField.el,
       );
       window.setTimeout(() => codeInput.focus(), 50);
     })

@@ -275,6 +275,10 @@ pub async fn update_user(
         // Sandbox shells are for everyone else (administrators get root).
         crate::sandbox::end_shells_of(&state.config, id).await;
     }
+    if !updated.active || updated.role != Role::Admin {
+        // Studio projects run only for active administrators.
+        crate::studio::end_projects_of(&state, id).await;
+    }
     state.events.publish_admin(
         "user.changed",
         serde_json::json!({"userId": id, "event": "updated"}),
@@ -318,6 +322,7 @@ pub async fn deactivate_user(
     users::deactivate(&state.db, id).await?;
     crate::terminal::end_shells_of(id).await;
     crate::sandbox::end_shells_of(&state.config, id).await;
+    crate::studio::end_projects_of(&state, id).await;
     state.events.publish_admin(
         "user.changed",
         serde_json::json!({"userId": id, "event": "deactivated"}),

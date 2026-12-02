@@ -81,7 +81,7 @@ Details:
 RAST signs in to mailboxes at other providers every two minutes and brings their new mail here. Nothing changes in DNS, so this works behind any NAT or firewall.
 
 - **Provider:** presets for Gmail / Google Workspace, Microsoft 365 / Outlook, Zoho, Yahoo and iCloud, or any IMAP server (cPanel and other hosting). Gmail, Yahoo and iCloud need an app password.
-- **Put the mail in:** one address, or *the address each message was sent to* (RAST reads `Delivered-To`, `X-Original-To`, then `To` and `Cc`), useful for a catch-all mailbox at the hosting provider.
+- **Put the mail in:** one address, or *the address each message was sent to* (RAST reads the topmost `Delivered-To` / `X-Original-To` header, the one the provider adds, and puts the message in that one address; a message without one stays on the provider, since `To`, `Cc` and headers further down are written by the sender), useful for a catch-all mailbox at the hosting provider.
 - **Leave the mail in that mailbox too:** on by default. Turned off, RAST deletes each message there after taking it.
 - **Also bring the mail already there:** off by default: only mail arriving after the mailbox is added comes in. At most 200 messages per check.
 - **Test sign-in** checks the details without saving; **Check now** fetches at once.

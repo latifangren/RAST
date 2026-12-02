@@ -329,9 +329,45 @@ async fn normalize_members(
     Ok(out)
 }
 
+/// The folder a new shared folder named `name` keeps its files in: the name
+/// itself, unless a live shared folder already keeps its files there (it was
+/// renamed away from this name), then `name~<8 hex>`. A folder no live
+/// share uses is adopted as before; a live share's folder never is.
+async fn free_container(pool: &SqlitePool, name: &str) -> AppResult<String> {
+    let in_use = |container: String| async move {
+        sqlx::query_scalar::<_, i64>("SELECT 1 FROM shares WHERE container_path = ?")
+            .bind(container)
+            .fetch_optional(pool)
+            .await
+            .map(|found| found.is_some())
+    };
+    if !in_use(name.to_string()).await? {
+        return Ok(name.to_string());
+    }
+    // Room for the suffix within a file name's bytes.
+    let mut base = name;
+    while base.len() > safe_path::MAX_NAME_BYTES - 9 {
+        let mut end = base.len() - 1;
+        while !base.is_char_boundary(end) {
+            end -= 1;
+        }
+        base = &base[..end];
+    }
+    for _ in 0..8 {
+        let suffix = Uuid::new_v4().simple().to_string();
+        let candidate = format!("{base}~{}", &suffix[..8]);
+        if !in_use(candidate.clone()).await? {
+            return Ok(candidate);
+        }
+    }
+    Err(AppError::conflict(
+        "cannot find a free folder for this shared folder",
+    ))
+}
+
 /// Create a shared folder. Returns the created definition and makes sure the
 /// physical container directory exists (existing data is adopted, never
-/// deleted).
+/// deleted, unless a live shared folder uses it: see [`free_container`]).
 pub async fn create(
     pool: &SqlitePool,
     storage: &Storage,
@@ -341,7 +377,7 @@ pub async fn create(
     let name = validate_share_name(&input.name)?;
     let description = normalize_description(input.description)?;
     let members = normalize_members(pool, input.members.as_deref().unwrap_or(&[])).await?;
-    let container = name.clone();
+    let container = free_container(pool, &name).await?;
     let container_dir = storage.shared_container_dir(&container);
     let existed = container_dir.exists();
     std::fs::create_dir_all(&container_dir)?;

@@ -128,9 +128,7 @@ pub async fn decrypt(
 ) -> AppResult<Json<Value>> {
     only_agent(&app)?;
     if handed_over(&state).await.is_some() {
-        return Err(AppError::conflict(
-            "RAST AI's data was handed over already",
-        ));
+        return Err(AppError::conflict("RAST AI's data was handed over already"));
     }
     let values: Vec<Value> = body
         .values

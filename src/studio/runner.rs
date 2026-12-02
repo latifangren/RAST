@@ -332,8 +332,15 @@ fn pick_free_port() -> AppResult<u16> {
         .port())
 }
 
+/// App Center's official defaults first, then the system's commands, then
+/// imported (third-party) packages' commands, which never replace one of the
+/// system's (see `packages::shell::script`).
 fn build_runtime_path(config: &Config) -> String {
-    let pkg_bin = config.packages_dir().join("bin");
+    let layout = crate::packages::install::Layout::new(config.packages_dir());
     let sys = std::env::var("PATH").unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin".into());
-    format!("{}:{sys}", pkg_bin.display())
+    format!(
+        "{}:{sys}:{}",
+        layout.bin_dir().display(),
+        layout.imported_bin_dir().display()
+    )
 }

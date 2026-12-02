@@ -70,6 +70,15 @@ impl RateLimiter {
         Decision::Allowed
     }
 
+    /// Take back the newest attempt of a key (a successful sign-in from an
+    /// address: it does not count, but the failures before it still do).
+    pub fn forget_one(&self, key: &str) {
+        let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(window) = map.get_mut(key) {
+            window.hits.pop_back();
+        }
+    }
+
     /// Forget the history for a key (e.g. after a successful login).
     pub fn reset(&self, key: &str) {
         let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());

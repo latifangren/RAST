@@ -234,6 +234,11 @@ pub async fn save_draft(state: &AppState, user: &AuthUser, compose: &Compose) ->
     };
     let mut draft = compose.clone();
     draft.draft_id = None;
+    // The compose editor puts a draft's HTML into RAST's own page: keep it
+    // only when it is plain formatting (the text stays either way).
+    if !super::safe_html::is_inert(&draft.html) {
+        draft.html.clear();
+    }
     let draft_json =
         serde_json::to_string(&draft).map_err(|e| AppError::internal(e.to_string()))?;
     let thread = match compose.reply_to.or(compose.forward_of) {

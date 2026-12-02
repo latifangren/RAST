@@ -199,6 +199,7 @@ pub async fn prune_old_rows(
         .bind(now)
         .execute(pool)
         .await?;
+    crate::auth::lockout::bound(pool, now).await?;
     Ok(())
 }
 

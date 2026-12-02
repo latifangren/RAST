@@ -26,7 +26,7 @@ Responses use this error shape and never leak internals:
 | 404 | object not found **or** not visible to this user |
 | 409 | conflict (name exists, job cancelled) |
 | 413 | upload too large |
-| 429 | rate limited / account locked (`Retry-After` header) |
+| 429 | rate limited / name locked from this address (`Retry-After` header) |
 | 503 | subsystem unavailable (e.g. Docker worker down) |
 
 Paged responses: `{"items": [...], "page": 1, "perPage": 25, "total": 137}`.
@@ -60,6 +60,16 @@ All list endpoints accept `page` and `perPage` (bounded server-side).
 | GET | `/api/auth/sessions` | own sessions `{id, ip, userAgent, createdAt, lastSeenAt, expiresAt, current}` |
 | DELETE | `/api/auth/sessions/{id}` | revoke one session |
 | DELETE | `/api/auth/sessions` | revoke all other sessions |
+| GET | `/api/auth/window-consents` | `{consents:[{caller, callerName, app, appName, createdAt}], callers, apps}`: which app (RAST AI is `agent`) may open which app's windows on the server as this account (host API 8) |
+| POST | `/api/auth/window-consents` | `{caller, app, password, code}`: allow it; `app` is `files`, `mail`, `monitor` or `logs` (others 400); needs the current password, and a 6-digit or recovery `code` when 2FA is on (403 otherwise, as for the 2FA step-ups) |
+| DELETE | `/api/auth/window-consents/{caller}/{app}` | withdraw it; the window sessions it allowed end at once |
+
+A window session (an app's window on the server, host API 8) reaches its
+own app's routes plus `GET /api/auth/me` (with `window: true` and
+`windowApp`), `/api/events` (that app's events only), `/api/appearance`
+and `/api/appfiles`; every other route answers `403 this window's session
+reaches only its own app`. It lasts 12 hours from its start and is never
+extended.
 
 While `mustChangePassword` is set (administrator reset or temporary password),
 every protected endpoint except `/api/auth/me`, `/api/auth/password`,

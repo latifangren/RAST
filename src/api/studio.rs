@@ -404,6 +404,17 @@ async fn deployed_sub(
     handle_deployed(&state, &slug, &path, request).await
 }
 
+fn not_deployed() -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+        "<!doctype html><meta charset=utf-8><title>Not deployed</title>\
+         <style>body{font:15px/1.6 system-ui;background:#0e1217;color:#e5ebf3;display:grid;place-items:center;min-height:100vh;margin:0}</style>\
+         <div><h2>404 — App not found</h2><p>No deployed app is published at this address.</p></div>",
+    )
+        .into_response()
+}
+
 async fn handle_deployed(
     state: &AppState,
     slug: &str,
@@ -412,18 +423,17 @@ async fn handle_deployed(
 ) -> Response {
     let project = match get_project_by_slug(&state.db, slug).await {
         Ok(Some(p)) if p.deployed => p,
-        Ok(_) => {
-            return (
-                StatusCode::NOT_FOUND,
-                [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
-                "<!doctype html><meta charset=utf-8><title>Not deployed</title>\
-                 <style>body{font:15px/1.6 system-ui;background:#0e1217;color:#e5ebf3;display:grid;place-items:center;min-height:100vh;margin:0}</style>\
-                 <div><h2>404 — App not found</h2><p>No deployed app is published at this address.</p></div>",
-            )
-                .into_response();
-        }
+        Ok(_) => return not_deployed(),
         Err(e) => return e.into_response(),
     };
+    // Served only while its owner is an active administrator (a demoted or
+    // deactivated owner's projects are stopped and undeployed; this covers
+    // rights lost any other way too).
+    match studio::owner_may_run(&state.db, project.owner_id).await {
+        Ok(true) => {}
+        Ok(false) => return not_deployed(),
+        Err(e) => return e.into_response(),
+    }
 
     if project.visibility != "public" {
         let session_user = current_session_user(state, request.headers()).await;
@@ -462,6 +472,10 @@ async fn current_session_user(
     let record = session::validate(&state.db, &token, state.config.session_ttl_hours)
         .await
         .ok()??;
+    // An app window's session reaches its own app's routes only.
+    if record.window.is_some() {
+        return None;
+    }
     let row = sqlx::query("SELECT id, role, active FROM users WHERE id = ?")
         .bind(record.user_id)
         .fetch_optional(&state.db)

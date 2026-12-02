@@ -522,6 +522,12 @@ mod other {
 /// Run a confined command with a wall-clock timeout. stdout and stderr go to
 /// files in `scratch` (at most `limit` bytes of each are read back) and the
 /// whole process group is killed when the leader exits or times out.
+///
+/// The command may write anywhere in `scratch`, so its output files are read
+/// back through RAST's own descriptors only: each is created there (never
+/// following a link), removed from the directory before the command starts,
+/// and read from the start of the same open file afterwards. A link, FIFO or
+/// other file the command leaves under that name is never opened.
 pub fn run(
     cmd: &mut Command,
     confinement: &Confinement,
@@ -529,34 +535,22 @@ pub fn run(
     timeout: Duration,
     limit: usize,
 ) -> Result<String, String> {
-    let id = uuid::Uuid::new_v4();
-    let out_path = scratch.join(format!(".rast-check-{id}.out"));
-    let err_path = scratch.join(format!(".rast-check-{id}.err"));
-    let create = |p: &Path| {
-        fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(p)
-            .map_err(|e| format!("cannot create check output file: {e}"))
-    };
-    let stdout = create(&out_path)?;
-    let stderr = create(&err_path)?;
+    let mut stdout = output_file(scratch, "out")?;
+    let mut stderr = output_file(scratch, "err")?;
+    let child_out = stdout
+        .try_clone()
+        .map_err(|e| format!("cannot share check output file: {e}"))?;
+    let child_err = stderr
+        .try_clone()
+        .map_err(|e| format!("cannot share check output file: {e}"))?;
     confinement.apply(cmd);
     cmd.stdin(Stdio::null())
-        .stdout(Stdio::from(stdout))
-        .stderr(Stdio::from(stderr));
+        .stdout(Stdio::from(child_out))
+        .stderr(Stdio::from(child_err));
     let result = run_group(cmd, timeout);
-    let read = |p: &Path| {
-        let mut buf = Vec::new();
-        if let Ok(f) = fs::File::open(p) {
-            let _ = f.take(limit as u64).read_to_end(&mut buf);
-        }
-        let _ = fs::remove_file(p);
-        buf
-    };
-    let mut output = read(&out_path);
+    let mut output = read_back(&mut stdout, limit);
     output.extend_from_slice(b"\n");
-    output.extend_from_slice(&read(&err_path));
+    output.extend_from_slice(&read_back(&mut stderr, limit));
     let output = String::from_utf8_lossy(&output).into_owned();
     match result? {
         status if status.success() => Ok(output),
@@ -565,6 +559,41 @@ pub fn run(
             failure_excerpt(&output)
         )),
     }
+}
+
+/// A new, nameless file in `dir` for a check's output: created without
+/// following links (`O_EXCL | O_NOFOLLOW`), checked to be a plain file, then
+/// unlinked so only the open descriptors reach it.
+fn output_file(dir: &Path, stream: &str) -> Result<fs::File, String> {
+    let path = dir.join(format!(".rast-check-{}.{stream}", uuid::Uuid::new_v4()));
+    let mut options = fs::OpenOptions::new();
+    options.read(true).write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = options
+        .open(&path)
+        .map_err(|e| format!("cannot create check output file: {e}"))?;
+    let _ = fs::remove_file(&path);
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("cannot check the check output file: {e}"))?;
+    if !meta.file_type().is_file() {
+        return Err("the check output file is not a plain file".to_string());
+    }
+    Ok(file)
+}
+
+/// Up to `limit` bytes of what was written to `file`, read from its start.
+fn read_back(file: &mut fs::File, limit: usize) -> Vec<u8> {
+    use std::io::{Seek, SeekFrom};
+    let mut buf = Vec::new();
+    if file.seek(SeekFrom::Start(0)).is_ok() {
+        let _ = file.take(limit as u64).read_to_end(&mut buf);
+    }
+    buf
 }
 
 /// What a failed check printed, for the job's error: the first few
@@ -699,6 +728,62 @@ mod tests {
         );
         // Output files are cleaned up.
         assert_eq!(fs::read_dir(&home).unwrap().count(), 0);
+    }
+
+    /// Audit: packages/sandbox.rs:run-output-reopen-follows-check-symlink
+    /// A check owns its scratch home, so it may replace the output file's
+    /// name with a link to a file RAST can read: RAST reads its own
+    /// descriptor, never the name.
+    #[test]
+    fn a_check_cannot_swap_its_output_for_a_link() {
+        let (tmp, root, home) = dirs();
+        let secret = tmp.path().join("secret.key");
+        fs::write(&secret, "TOP-SECRET-KEY").unwrap();
+        let prog = script(
+            &root,
+            "swap",
+            &format!(
+                "echo printed; echo printed-err >&2; cd '{home}' || exit 3; \
+                 for f in .rast-check-*; do rm -f \"$f\"; ln -s '{secret}' \"$f\" && echo swapped; done; \
+                 ln -s '{secret}' .rast-check-planted.out",
+                home = home.display(),
+                secret = secret.display()
+            ),
+        );
+        let out = exec(&prog, &root, &home, Duration::from_secs(10)).unwrap();
+        assert!(!out.contains("TOP-SECRET-KEY"), "{out}");
+        assert!(
+            out.contains("printed") && out.contains("printed-err"),
+            "{out}"
+        );
+        // The link the check left behind points at nothing RAST reads.
+        assert_eq!(fs::read_to_string(&secret).unwrap(), "TOP-SECRET-KEY");
+    }
+
+    /// Audit: packages/sandbox.rs:run-output-reopen-follows-check-symlink
+    /// A FIFO in the output file's place would hold RAST's job forever.
+    #[test]
+    fn a_check_cannot_hold_the_job_with_a_fifo() {
+        let (_tmp, root, home) = dirs();
+        let prog = script(
+            &root,
+            "fifo",
+            &format!(
+                "cd '{home}' || exit 3; echo before; \
+                 for f in .rast-check-*; do rm -f \"$f\"; mkfifo \"$f\" && echo made-fifo; done; \
+                 mkfifo .rast-check-planted.out && echo made-fifo",
+                home = home.display()
+            ),
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(exec(&prog, &root, &home, Duration::from_secs(10)));
+        });
+        let out = rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the job was held by a FIFO")
+            .unwrap();
+        assert!(out.contains("before") && out.contains("made-fifo"), "{out}");
     }
 
     #[test]

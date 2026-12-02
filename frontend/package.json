@@ -10,7 +10,8 @@
     "build:only": "vite build",
     "typecheck": "tsc --noEmit",
     "preview": "vite preview",
-    "test": "node tests/run.mjs"
+    "test": "node tests/run.mjs",
+    "test:browser": "node tests/browser/run.mjs"
   },
   "devDependencies": {
     "esbuild": "0.28.2",

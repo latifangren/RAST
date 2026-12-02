@@ -142,13 +142,23 @@ pub fn snippet(text: &str) -> String {
     out.chars().take(SNIPPET).collect()
 }
 
+/// The value of the topmost `name` header: the newest one, added by the
+/// last receiving server. (`Message::header_raw` gives the bottom-most,
+/// which the sender can write.)
+fn topmost_header<'a>(message: &'a mail_parser::Message<'a>, name: &str) -> Option<&'a str> {
+    message
+        .headers_raw()
+        .find(|(header, _)| header.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value)
+}
+
 /// The DMARC verdict of the newest Authentication-Results header (the one
 /// the last receiving server added): "pass", "fail" or "".
 pub fn top_auth_verdict(raw: &[u8]) -> String {
     let Some(message) = MessageParser::default().parse_headers(raw) else {
         return String::new();
     };
-    let Some(value) = message.header_raw("Authentication-Results") else {
+    let Some(value) = topmost_header(&message, "Authentication-Results") else {
         return String::new();
     };
     let value = value.to_ascii_lowercase();
@@ -320,8 +330,7 @@ pub fn parse(raw: &[u8]) -> Parsed {
             inline,
         });
     }
-    let auth = message
-        .header_raw("Authentication-Results")
+    let auth = topmost_header(&message, "Authentication-Results")
         .filter(|value| value.contains("mx.cloudflare.net"))
         .map(|value| {
             let value = value.to_ascii_lowercase();
@@ -423,6 +432,12 @@ impl Row {
         serde_json::from_str(&self.attachments_json).unwrap_or_default()
     }
 
+    /// Whether `user_id` may see this row (given they hold its address): a
+    /// draft is its author's alone.
+    pub fn visible_to(&self, user_id: i64) -> bool {
+        self.folder != "drafts" || self.sent_by == Some(user_id)
+    }
+
     /// The message as Mail shows it in a conversation.
     pub fn view(&self, viewer: i64, names: &std::collections::HashMap<i64, String>) -> Value {
         json!({
@@ -472,7 +487,8 @@ pub async fn row(pool: &SqlitePool, id: i64) -> AppResult<Option<Row>> {
     .await?)
 }
 
-/// A message of one of the account's addresses.
+/// A message of one of the account's addresses. A draft counts only for
+/// its author: other holders of a shared address never see, change or send it.
 pub async fn held_row(pool: &SqlitePool, user_id: i64, id: i64) -> AppResult<Row> {
     let row = row(pool, id)
         .await?
@@ -480,6 +496,9 @@ pub async fn held_row(pool: &SqlitePool, user_id: i64, id: i64) -> AppResult<Row
     super::held(pool, user_id, row.address_id)
         .await
         .map_err(|_| AppError::NotFound("message not found"))?;
+    if !row.visible_to(user_id) {
+        return Err(AppError::NotFound("message not found"));
+    }
     Ok(row)
 }
 
@@ -563,6 +582,11 @@ async fn thread_of(pool: &SqlitePool, address_id: i64, parsed: &Parsed) -> AppRe
 
 /// Write a raw message under `<data_dir>/mail/<address>/<yyyymm>/`.
 async fn write_file(state: &AppState, address_id: i64, raw: &[u8]) -> AppResult<String> {
+    if !super::has_room(state, raw.len() as u64) {
+        return Err(AppError::unavailable(
+            "the server is short of disk space: mail is not stored until there is room",
+        ));
+    }
     let month = chrono::Utc::now().format("%Y%m").to_string();
     let relative = format!("{address_id}/{month}/{}.eml", uuid::Uuid::new_v4().simple());
     let path = super::root(state).join(&relative);
@@ -716,6 +740,9 @@ fn scope(view: &str) -> &'static str {
         _ => "folder NOT IN ('trash', 'spam')",
     }
 }
+
+/// SQL: drafts only of the account bound next (`sent_by = ?`).
+const OWN_DRAFTS: &str = "(folder <> 'drafts' OR sent_by = ?)";
 
 /// What a search asks for: `from:`, `to:`, `subject:`, `has:attachment`,
 /// `is:unread|read|starred`, `before:`/`after:` (YYYY-MM-DD) and words.
@@ -884,6 +911,11 @@ pub async fn threads(
             "trash" => query.push(" AND folder = 'trash'"),
             _ => query.push(" AND folder NOT IN ('trash', 'spam', 'drafts')"),
         };
+        // A draft is its author's alone, also in a shared address.
+        query
+            .push(" AND (folder <> 'drafts' OR sent_by = ")
+            .push_bind(viewer)
+            .push(")");
         search.push(query);
     };
     let mut count = QueryBuilder::<Sqlite>::new("SELECT COUNT(DISTINCT thread_id)");
@@ -901,10 +933,13 @@ pub async fn threads(
     let mut out = Vec::new();
     for (thread_id, last) in picked {
         let rows = sqlx::query_as::<_, Row>(sqlx::AssertSqlSafe(format!(
-            "SELECT {COLUMNS} FROM mail_messages WHERE thread_id = ? AND {} ORDER BY date",
+            "SELECT {COLUMNS} FROM mail_messages WHERE thread_id = ? AND {} AND {OWN_DRAFTS}
+               AND address_id IN (SELECT value FROM json_each(?)) ORDER BY date",
             scope(view)
         )))
         .bind(thread_id)
+        .bind(viewer)
+        .bind(&boxes)
         .fetch_all(pool)
         .await?;
         let Some(latest) = rows
@@ -953,27 +988,42 @@ pub async fn threads(
     Ok(json!({ "threads": out, "total": total, "page": page, "pageSize": PAGE }))
 }
 
-/// A conversation's messages in a view (opening it reads them).
-pub async fn thread(pool: &SqlitePool, thread_id: i64, view: &str) -> AppResult<Vec<Row>> {
+/// A conversation's messages in a view (opening it reads them), with only
+/// `viewer`'s own drafts.
+/// A conversation's messages in `view`, of the `addresses` the viewer
+/// holds only (a conversation can reach other addresses, for example
+/// through a draft moved to another address).
+pub async fn thread(
+    pool: &SqlitePool,
+    thread_id: i64,
+    view: &str,
+    viewer: i64,
+    addresses: &[i64],
+) -> AppResult<Vec<Row>> {
     Ok(sqlx::query_as::<_, Row>(sqlx::AssertSqlSafe(format!(
-        "SELECT {COLUMNS} FROM mail_messages WHERE thread_id = ? AND {} ORDER BY date, id",
+        "SELECT {COLUMNS} FROM mail_messages WHERE thread_id = ? AND {} AND {OWN_DRAFTS}
+           AND address_id IN (SELECT value FROM json_each(?)) ORDER BY date, id",
         scope(view)
     )))
     .bind(thread_id)
+    .bind(viewer)
+    .bind(serde_json::to_string(addresses).unwrap_or_else(|_| "[]".into()))
     .fetch_all(pool)
     .await?)
 }
 
-/// Unread conversations per address and folder (the side bar's counts).
-pub async fn counts(pool: &SqlitePool, addresses: &[i64]) -> AppResult<Value> {
+/// Unread conversations per address and folder (the side bar's counts);
+/// drafts count only `viewer`'s own.
+pub async fn counts(pool: &SqlitePool, viewer: i64, addresses: &[i64]) -> AppResult<Value> {
     let boxes = serde_json::to_string(addresses).unwrap_or_else(|_| "[]".into());
     let rows: Vec<(i64, String, i64)> = sqlx::query_as(
         "SELECT address_id, folder, COUNT(DISTINCT thread_id) FROM mail_messages
          WHERE address_id IN (SELECT value FROM json_each(?))
-           AND ((folder IN ('inbox', 'spam') AND seen = 0) OR folder = 'drafts')
+           AND ((folder IN ('inbox', 'spam') AND seen = 0) OR (folder = 'drafts' AND sent_by = ?))
          GROUP BY address_id, folder",
     )
     .bind(boxes)
+    .bind(viewer)
     .fetch_all(pool)
     .await?;
     let mut out = serde_json::Map::new();
@@ -1080,6 +1130,20 @@ pub fn attachment(raw: &[u8], index: u32) -> Option<(String, String, Vec<u8>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Audit: mail.auth-results.bottom-most-header-wins
+    /// The receiving server's Authentication-Results (topmost) decides, not
+    /// one the sender wrote further down.
+    #[test]
+    fn the_newest_authentication_results_decides() {
+        let raw =
+            b"Authentication-Results: mx.cloudflare.net; dmarc=fail header.from=bank.example\r\n\
+Received: from evil.example\r\n\
+Authentication-Results: mx.cloudflare.net; dmarc=pass header.from=bank.example\r\n\
+From: <ceo@bank.example>\r\nSubject: x\r\n\r\nbody\r\n";
+        assert_eq!(top_auth_verdict(raw), "fail");
+        assert_eq!(parse(raw).auth, "fail");
+    }
 
     const SAMPLE: &str = "Message-ID: <abc@example.com>\r\n\
 In-Reply-To: <first@lufria.tech>\r\n\

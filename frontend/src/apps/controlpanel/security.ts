@@ -330,8 +330,8 @@ function renderAccountPanel(p: PanelContext): Promise<() => void> {
       ],
     });
     const lockout = checkOption({
-      label: "Lock an account after repeated failed sign-ins",
-      hint: "Wrong passwords in a row lock the account for a while, whatever address they come from.",
+      label: "Lock an account from an address after repeated failed sign-ins",
+      hint: "Wrong passwords in a row from one address lock the account there for a while; its owner still signs in from other addresses. All addresses together get 10 tries in 15 minutes.",
     });
     const attempts = numberField({ label: "Failed sign-ins in a row", value: first.policy.lockoutAttempts, min: 3, max: 50 });
     const minutes = numberField({ label: "Lock the account for", value: first.policy.lockoutMinutes, min: 1, max: 1440, unit: "minutes" });

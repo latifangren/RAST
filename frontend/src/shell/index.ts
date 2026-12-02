@@ -25,7 +25,10 @@ import type { DesktopController, SessionSnapshot, ShellDeps } from "./shared";
  */
 function soloApp(me: MeResponse): string | null {
   const id = new URLSearchParams(window.location.search).get("window");
-  return me.window === true && id && /^[a-z0-9-]{1,40}$/.test(id) ? id : null;
+  if (me.window !== true) return null;
+  // A window session (host API 8) opens its own app, whatever the address says.
+  if (me.windowApp) return me.windowApp;
+  return id && /^[a-z0-9-]{1,40}$/.test(id) ? id : null;
 }
 
 export async function boot(root: HTMLElement): Promise<void> {

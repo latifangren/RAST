@@ -471,6 +471,8 @@ pub async fn set_password(
     if res.rows_affected() == 0 {
         return Err(AppError::NotFound("user not found"));
     }
+    // A new password ends the account's sign-in lockouts, as it always has.
+    crate::auth::lockout::clear_account(pool, id).await?;
     crate::auth::session::revoke_all_for_user(pool, id, revoke_sessions_except).await?;
     Ok(())
 }
@@ -585,11 +587,13 @@ impl From<UserRecord> for UserDto {
 }
 
 /// Verify a password for a user id, used by long-lived CLI operations.
+/// Whether `candidate` is the account's password (verified on a blocking
+/// thread: Argon2 takes a while).
 pub async fn verify_password(pool: &SqlitePool, id: i64, candidate: &str) -> AppResult<bool> {
     let Some(hash) = password_hash(pool, id).await? else {
         return Ok(false);
     };
-    password::verify_password(candidate, &hash)
+    password::verify_password_async(candidate.to_string(), hash).await
 }
 
 #[cfg(test)]

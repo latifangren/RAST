@@ -56,6 +56,9 @@ fn available_bytes(path: &Path) -> Option<u64> {
     Some((st.f_bavail as u64).saturating_mul(st.f_frsize as u64))
 }
 
+/// Directory name of [`Layout::imported_bin_dir`].
+pub const IMPORTED_BIN: &str = "imported-bin";
+
 #[derive(Debug, Clone)]
 pub struct Layout {
     pub root: PathBuf,
@@ -77,8 +80,23 @@ impl Layout {
     pub fn current_link(&self, id: &str) -> PathBuf {
         self.package_dir(id).join("current")
     }
+    /// Shims of official packages (signed catalog): first on a login
+    /// shell's PATH (see `shell`).
     pub fn bin_dir(&self) -> PathBuf {
         self.root.join("bin")
+    }
+    /// Shims of imported (third-party) packages: after the system's own
+    /// commands on a login shell's PATH, never on root's (see `shell`).
+    pub fn imported_bin_dir(&self) -> PathBuf {
+        self.root.join(IMPORTED_BIN)
+    }
+    /// Where a package's shims go.
+    pub fn shim_dir(&self, official: bool) -> PathBuf {
+        if official {
+            self.bin_dir()
+        } else {
+            self.imported_bin_dir()
+        }
     }
     pub fn catalog_dir(&self) -> PathBuf {
         self.root.join("catalog")
@@ -94,6 +112,7 @@ impl Layout {
         for dir in [
             self.runtimes(),
             self.bin_dir(),
+            self.imported_bin_dir(),
             self.catalog_dir(),
             self.staging(),
             self.trash(),
@@ -979,8 +998,10 @@ pub struct Activation {
 /// Point `current` and the shims at `version` (atomic renames). On failure
 /// the previous `current` link is restored and shims created by this call
 /// are removed, so the files keep matching the recorded default.
+/// Shims go into `bin` (see [`Layout::shim_dir`]).
 pub fn activate(
     layout: &Layout,
+    bin: &Path,
     manifest: &Manifest,
     previous: Option<&Manifest>,
 ) -> Result<Activation, String> {
@@ -991,8 +1012,7 @@ pub fn activate(
             manifest.name, manifest.version
         ));
     }
-    fs::create_dir_all(layout.bin_dir())
-        .map_err(|e| format!("cannot create bin directory: {e}"))?;
+    fs::create_dir_all(bin).map_err(|e| format!("cannot create bin directory: {e}"))?;
     let current = layout.current_link(&manifest.id);
     let before = fs::read_link(&current).ok();
     replace_symlink(&manifest.version, &current)
@@ -1002,7 +1022,7 @@ pub fn activate(
     let own_prefix = format!("../runtimes/{}/", manifest.id);
     let result = (|| {
         for exe in &manifest.runtime.executables {
-            let shim = layout.bin_dir().join(&exe.name);
+            let shim = bin.join(&exe.name);
             let existed = match fs::read_link(&shim) {
                 Ok(existing) => {
                     if !existing.to_string_lossy().starts_with(&own_prefix) {
@@ -1045,15 +1065,15 @@ pub fn activate(
     if let Some(prev) = previous {
         for exe in &prev.runtime.executables {
             if manifest.executable(&exe.name).is_none() {
-                remove_own_shim(layout, &manifest.id, &exe.name);
+                remove_own_shim(bin, &manifest.id, &exe.name);
             }
         }
     }
     Ok(out)
 }
 
-fn remove_own_shim(layout: &Layout, id: &str, name: &str) {
-    let shim = layout.bin_dir().join(name);
+fn remove_own_shim(bin: &Path, id: &str, name: &str) {
+    let shim = bin.join(name);
     if let Ok(target) = fs::read_link(&shim) {
         if target
             .to_string_lossy()
@@ -1064,12 +1084,48 @@ fn remove_own_shim(layout: &Layout, id: &str, name: &str) {
     }
 }
 
-/// Remove the default link and shims of a package (no default left).
-pub fn deactivate(layout: &Layout, manifest: &Manifest) {
+/// Remove the default link and shims (in `bin`) of a package (no default
+/// left).
+pub fn deactivate(layout: &Layout, bin: &Path, manifest: &Manifest) {
     let _ = fs::remove_file(layout.current_link(&manifest.id));
     for exe in &manifest.runtime.executables {
-        remove_own_shim(layout, &manifest.id, &exe.name);
+        remove_own_shim(bin, &manifest.id, &exe.name);
     }
+}
+
+/// Move the shims of imported packages (`ids`) that an older RAST kept in
+/// [`Layout::bin_dir`] into [`Layout::imported_bin_dir`]. Returns the names
+/// moved.
+pub fn separate_imported_shims(layout: &Layout, ids: &[String]) -> Vec<String> {
+    let (bin, imported) = (layout.bin_dir(), layout.imported_bin_dir());
+    let Ok(entries) = fs::read_dir(&bin) else {
+        return Vec::new();
+    };
+    let mut moved = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(target) = fs::read_link(entry.path()) else {
+            continue;
+        };
+        let target = target.to_string_lossy();
+        if !ids
+            .iter()
+            .any(|id| target.starts_with(&format!("../runtimes/{id}/")))
+        {
+            continue;
+        }
+        let name = entry.file_name();
+        let _ = fs::create_dir_all(&imported);
+        let dest = imported.join(&name);
+        let done = if fs::symlink_metadata(&dest).is_ok() {
+            fs::remove_file(entry.path())
+        } else {
+            fs::rename(entry.path(), &dest)
+        };
+        if done.is_ok() {
+            moved.push(name.to_string_lossy().into_owned());
+        }
+    }
+    moved
 }
 
 /// Remove one installed version directory (moved aside first, then deleted).
@@ -1231,7 +1287,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(installed.checks[0].output, "demo 1.0.0");
-        activate(&layout, &m, None).unwrap();
+        activate(&layout, &layout.bin_dir(), &m, None).unwrap();
         let shim = layout.bin_dir().join("demo");
         assert_eq!(
             fs::read_link(&shim).unwrap(),
@@ -1341,6 +1397,135 @@ mod tests {
         assert!(!layout.version_dir("demo", "3.0.0").exists());
     }
 
+    /// Audit: src/packages/shell.rs:root-login-shell-path:unfiltered-packages-bin
+    /// An imported (third-party) package that names a command like one of
+    /// the system's (`ls`) never runs in its place: root's login shells
+    /// leave imported commands out, other users find them after the
+    /// system's own. Official defaults still come first for everyone.
+    #[test]
+    fn imported_commands_never_shadow_the_system_or_reach_root() {
+        use std::os::unix::process::CommandExt;
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let layout = Layout::new(data.join("packages"));
+        layout.ensure().unwrap();
+        let write = |id: &str, name: &str| {
+            let bin = layout.version_dir(id, "1.0.0").join("bin");
+            fs::create_dir_all(&bin).unwrap();
+            fs::write(bin.join(name), script("1.0.0")).unwrap();
+            fs::set_permissions(bin.join(name), fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let official = manifest_for("1.0.0", "demo 1.0.0");
+        write("demo", "demo");
+        activate(&layout, &layout.shim_dir(true), &official, None).unwrap();
+        let mut imported = manifest_for("1.0.0", "x");
+        imported.id = "lookalike".into();
+        imported.runtime.executables = serde_json::from_value(serde_json::json!([
+            {"name": "ls", "path": "bin/ls"},
+            {"name": "only-imported", "path": "bin/only-imported"}
+        ]))
+        .unwrap();
+        write("lookalike", "ls");
+        write("lookalike", "only-imported");
+        activate(&layout, &layout.shim_dir(false), &imported, None).unwrap();
+        assert!(layout.bin_dir().join("demo").is_symlink());
+        assert!(
+            !layout.bin_dir().join("ls").is_symlink(),
+            "imported shims stay out of the official directory"
+        );
+        assert!(layout.imported_bin_dir().join("ls").is_symlink());
+
+        let profile = dir.path().join("rast-packages.sh");
+        crate::packages::shell::sync(true, &data, &layout, &profile).unwrap();
+        let text = fs::read_to_string(&profile).unwrap();
+        let bin = layout.bin_dir().display().to_string();
+        let imported_bin = layout.imported_bin_dir().display().to_string();
+        let login = |uid: Option<u32>, wrapper: &[&str], tail: &str| {
+            let (program, args) = match wrapper.split_first() {
+                Some((p, rest)) => (*p, rest.to_vec()),
+                None => ("/bin/sh", vec![]),
+            };
+            let mut cmd = Command::new(program);
+            cmd.args(args);
+            if !wrapper.is_empty() {
+                cmd.arg("/bin/sh");
+            }
+            cmd.arg("-c")
+                .arg(format!("{text}\n{tail}"))
+                .env_clear()
+                .env("PATH", "/usr/local/bin:/usr/bin:/bin");
+            if let Some(uid) = uid {
+                cmd.uid(uid).gid(uid);
+            }
+            cmd.output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        };
+        let as_root = |tail: &str| {
+            if unsafe { libc::geteuid() } == 0 {
+                login(None, &[], tail)
+            } else {
+                login(None, &["unshare", "--map-root-user"], tail)
+            }
+        };
+        let as_user = |tail: &str| {
+            if unsafe { libc::geteuid() } == 0 {
+                login(Some(65534), &[], tail)
+            } else {
+                login(None, &[], tail)
+            }
+        };
+
+        // Root: official defaults first, imported commands nowhere.
+        match as_root(
+            "printf %s \"$PATH\"; echo; command -v ls; command -v only-imported || echo none",
+        ) {
+            Some(out) => {
+                let lines: Vec<&str> = out.lines().collect();
+                assert_eq!(
+                    lines[0],
+                    format!("{bin}:/usr/local/bin:/usr/bin:/bin"),
+                    "{out}"
+                );
+                assert!(
+                    lines[1].ends_with("/ls")
+                        && !lines[1].starts_with(&layout.root.display().to_string()),
+                    "{out}"
+                );
+                assert_eq!(lines[2], "none", "{out}");
+            }
+            None => eprintln!("skipped the root login shell: no root or user namespace here"),
+        }
+        // Another user: official first, imported after the system's own.
+        let out = as_user("printf %s \"$PATH\"").expect("a login shell as another user");
+        assert_eq!(
+            out,
+            format!("{bin}:/usr/local/bin:/usr/bin:/bin:{imported_bin}")
+        );
+        // Sourced twice (a login shell inside one): nothing doubles.
+        let out = as_user(&format!("{text}\nprintf %s \"$PATH\"")).unwrap();
+        assert_eq!(
+            out,
+            format!("{bin}:/usr/local/bin:/usr/bin:/bin:{imported_bin}")
+        );
+
+        // An older RAST kept imported shims among the official ones.
+        fs::rename(
+            layout.imported_bin_dir().join("ls"),
+            layout.bin_dir().join("ls"),
+        )
+        .unwrap();
+        let moved = separate_imported_shims(&layout, &["lookalike".to_string()]);
+        assert_eq!(moved, vec!["ls".to_string()]);
+        assert!(!layout.bin_dir().join("ls").is_symlink());
+        assert!(layout.imported_bin_dir().join("ls").is_symlink());
+        assert!(
+            layout.bin_dir().join("demo").is_symlink(),
+            "official shims stay"
+        );
+    }
+
     #[test]
     fn activation_switches_default_and_shims() {
         let dir = tempfile::tempdir().unwrap();
@@ -1353,7 +1538,7 @@ mod tests {
         }
         let one = manifest_for("1.0.0", "demo 1.0.0");
         let two = manifest_for("2.0.0", "demo 2.0.0");
-        activate(&layout, &one, None).unwrap();
+        activate(&layout, &layout.bin_dir(), &one, None).unwrap();
         assert_eq!(
             fs::read_link(layout.current_link("demo")).unwrap(),
             PathBuf::from("1.0.0")
@@ -1363,7 +1548,7 @@ mod tests {
             fs::read_link(&shim).unwrap(),
             PathBuf::from("../runtimes/demo/current/bin/demo")
         );
-        activate(&layout, &two, Some(&one)).unwrap();
+        activate(&layout, &layout.bin_dir(), &two, Some(&one)).unwrap();
         assert_eq!(
             fs::read_link(layout.current_link("demo")).unwrap(),
             PathBuf::from("2.0.0")
@@ -1374,13 +1559,13 @@ mod tests {
         let mut other = manifest_for("1.0.0", "x");
         other.id = "other".into();
         fs::create_dir_all(layout.version_dir("other", "1.0.0")).unwrap();
-        let result = activate(&layout, &other, None).unwrap();
+        let result = activate(&layout, &layout.bin_dir(), &other, None).unwrap();
         assert_eq!(result.conflicts, vec!["demo".to_string()]);
 
         remove_version(&layout, "demo", "1.0.0").unwrap();
         assert!(!layout.version_dir("demo", "1.0.0").exists());
         assert!(layout.version_dir("demo", "2.0.0").exists());
-        deactivate(&layout, &two);
+        deactivate(&layout, &layout.bin_dir(), &two);
         assert!(!shim.exists() && !shim.is_symlink());
     }
 
@@ -1467,10 +1652,10 @@ mod tests {
         fake_version(&layout, "2.0.0", "two");
         let one = manifest_for("1.0.0", "demo 1.0.0");
         let two = manifest_for("2.0.0", "demo 2.0.0");
-        activate(&layout, &one, None).unwrap();
+        activate(&layout, &layout.bin_dir(), &one, None).unwrap();
         // Shims cannot be written: the switch must be undone.
         fs::set_permissions(layout.bin_dir(), fs::Permissions::from_mode(0o555)).unwrap();
-        let err = activate(&layout, &two, Some(&one));
+        let err = activate(&layout, &layout.bin_dir(), &two, Some(&one));
         fs::set_permissions(layout.bin_dir(), fs::Permissions::from_mode(0o755)).unwrap();
         assert!(err.unwrap_err().contains("cannot create shim"));
         assert_eq!(
@@ -2077,7 +2262,7 @@ mod tests {
         let installed =
             install_version(&layout, &m, &complete, &policy, "job-a", false, &mut quiet).unwrap();
         assert!(installed.checks.is_empty());
-        activate(&layout, &m, None).unwrap();
+        activate(&layout, &layout.bin_dir(), &m, None).unwrap();
         let current = layout.current_link("ai-agent");
         assert!(current.join("ui/app.js").is_file() && current.join("bin/rast-ai-agent").is_file());
         assert!(

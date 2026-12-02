@@ -301,8 +301,11 @@ only).
     runtimes/<id>/<version>/         one directory per installed version (readable by all
                                      users with packages_shell_path; 0750 otherwise)
     runtimes/<id>/current            symlink to the RAST default version
-    bin/<executable>                 shims that follow `current`; first on every login
-                                     shell's PATH via /etc/profile.d/rast-packages.sh
+    bin/<executable>                 shims of official packages that follow `current`;
+                                     first on every login shell's PATH via
+                                     /etc/profile.d/rast-packages.sh
+    imported-bin/<executable>        shims of imported (third-party) packages: after the
+                                     system's own directories, never on root's PATH
     catalog/catalog.json(.sig)       last verified catalog (used when offline)
     .staging/  .trash/               install staging and removal, cleaned at start
                                      (a replaced version tree waits in .trash/displaced.*
@@ -330,9 +333,11 @@ reported by `rast status`/`rast doctor` and stored in `_sqlx_migrations`.
 
 | Table | Purpose |
 | --- | --- |
-| `users` | Accounts: Argon2id hash, role (`admin`/`user`), quota, lockout state |
-| `sessions` | Opaque session tokens (SHA-256 hashed), TTL, revocation |
+| `users` | Accounts: Argon2id hash, role (`admin`/`user`), quota |
+| `sessions` | Opaque session tokens (SHA-256 hashed), TTL, revocation; an app window's session also records its app, the app that opened it and the role then (`window_app`, `window_caller`, `window_role`) |
+| `window_consents` | Which app may open which app's windows on the server as an account (Control Panel → Profile) |
 | `login_attempts` | Rate-limit and audit history for logins |
+| `login_lockouts` | Failed sign-ins in a row per name and address, and the lockout they caused |
 | `audit_logs` | Who did what, to which object, result, IP, detail |
 | `settings` | UI-managed settings (registration flags, backup retention, …) |
 | `shares`, `share_members` | Shared folders and per-user ACL (`read`/`write`/`admin`) |

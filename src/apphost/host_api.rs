@@ -3,7 +3,7 @@
 //! `Authorization: Bearer <RAST_APP_TOKEN>`. Routes are under `/v1/…`;
 //! `hostApi` in `/v1/info` says which (2 adds the rows marked *2*, 3 those
 //! marked *3*, 4 those marked *4*, 5 those marked *5*, 6 those marked *6*, 7 those
-//! marked *7*):
+//! marked *7*, 8 those marked *8*):
 //!
 //! | Method | Path | Answer |
 //! | --- | --- | --- |
@@ -13,7 +13,7 @@
 //! | GET | `/v1/groups` | `{groups:[{id, name, workspace}]}` (`workspace` *7*: the group's shared workspace folder, like `/shared/DEVELOPER`, or null: see `docs/APP-PACKAGES.md`) |
 //! | GET | `/v1/users/{id}/apps/{appId}` | `{allowed, readOnly, installed, web}`: may the account open that RAST app; `web` *2*: when allowed and its window is a web page, the page's path on `localUrl` (`/api/appweb/{key}/{page}?control`, served by the key alone, with RAST's scripts in the page; `?control` turns on the page command API of the Craft apps that wait for it) |
 //! | GET | `/v1/users/{id}/apps` | `{apps:[{id, name, description, opens, commands, window}]}`: the apps the account may open now (built in and installed), in the desktop's order; `opens` as in an app window's manifest; `commands`: its window may answer other apps' requests (a web page window: one that follows the Craft web host contract does); `window` *3*: `web` (a web page window) or `desktop` (RAST's own window code) |
-//! | POST | `/v1/users/{id}/window-sessions` | *3* `{cookie, token, sessionId, expiresAt}`: a session of the account for its window of an app on the server, 12 hours at most (the account's Sessions list shows it as "RAST app window on the server", and the audit log as `auth.window_session`); with the cookie `cookie=token` on `localUrl`, `/?window=<appId>` shows that app's window alone (`window.__rastWindow`: `open(params)`, `request(method, params)`, `answers()`, `state()`, `text()`) |
+//! | POST | `/v1/users/{id}/window-sessions` | *3*, bound since *8*: `{app}` → `{cookie, token, sessionId, expiresAt, app}`: a session for the account's window of `app` on the server. *8*: `app` is required (400 without it) and is one of `files`, `mail`, `monitor`, `logs` that the account may open now; Control Panel, Terminal, Sandbox Studio, Backup, App Center and Docker are refused (403); the account must have allowed the calling app to open that app's windows (Control Panel → Profile; otherwise 403 with code `consent_required`). The session reaches only that app's routes plus `GET /api/auth/me`, `/api/events` (that app's events only), `/api/appearance` and `/api/appfiles`, signs in requests from this server only, lasts 12 hours from its start (never extended), and ends when the consent, the account's role or its access to the app changes (the account's Sessions list shows it as "RAST app window on the server", and the audit log as `auth.window_session`); with the cookie `cookie=token` on `localUrl`, `/?window=<app>` shows that app's window alone (`window.__rastWindow`: `open(params)`, `request(method, params)`, `answers()`, `state()`, `text()`) |
 //! | DELETE | `/v1/users/{id}/window-sessions/{sessionId}` | *3* `{closed}`: ends such a session |
 //! | POST | `/v1/events` | `{kind, scope, data}` or `{events:[{kind, scope, data}, …]}` (published in order) → `{delivered}`; each `kind` starts with the app's `eventPrefix`; `scope` is `{to:"all"\|"admins"}`, `{to:"user", userId}`, `{to:"userAndAdmins", userId}` or `{to:"users", userIds}` |
 //! | POST | `/v1/audit` | `{action, userId?, username?, objectType?, objectId?, objectPath?, result?, detail?, ip?}`; `action` starts with the app's `eventPrefix` |
@@ -155,7 +155,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 async fn info(State(state): State<AppState>, Extension(app): Extension<Arc<App>>) -> Json<Value> {
     let config = &state.config;
     Json(json!({
-        "hostApi": 7,
+        "hostApi": 8,
         "rastVersion": crate::VERSION,
         "appId": app.app_id,
         "version": app.version,
@@ -547,32 +547,76 @@ async fn notifications_push(
 
 // ------------------------------------------------------ window sessions
 
-/// A session for an account's window of an app on the server (*3*): its
-/// page at `localUrl` + `/?window=<appId>` shows that window alone.
+/// A session for an account's window of one app on the server (*3*, bound
+/// and scoped since *8*; see `auth::window`): its page at `localUrl` +
+/// `/?window=<app>` shows that window alone. The request names the window's
+/// app (`{"app": "files"}`): one of File Station, Mail, Resource Monitor and
+/// Activity Logs, which the account may open now, and which the account
+/// allowed the calling app to open as it. The session reaches only that
+/// app's routes, from this server, for `WINDOW_SESSION_HOURS`.
 async fn window_session_open(
     State(state): State<AppState>,
-    app: Option<Extension<Arc<App>>>,
+    Extension(app): Extension<Arc<App>>,
     Path(id): Path<i64>,
-) -> AppResult<Json<Value>> {
-    use crate::auth::session;
+    body: Bytes,
+) -> AppResult<Response> {
+    use crate::auth::{session, window};
+    let target = serde_json::from_slice::<Value>(&body)
+        .ok()
+        .and_then(|v| v.get("app").and_then(Value::as_str).map(str::to_string))
+        .unwrap_or_default();
+    if target.is_empty() {
+        return Err(AppError::bad_request(
+            "name the window's app: {\"app\": \"files\"} (host API 8)",
+        ));
+    }
     let user = acting_user(&state, id).await?;
-    let made = session::create(
-        &state.db,
-        user.id,
-        session::WINDOW_SESSION_HOURS,
-        "127.0.0.1",
-        session::WINDOW_SESSION_AGENT,
-    )
-    .await?;
+    if let Some(refusal) = window::refusal(&target) {
+        return Ok((
+            axum::http::StatusCode::FORBIDDEN,
+            Json(json!({"error": {"code": "forbidden", "message": refusal}})),
+        )
+            .into_response());
+    }
+    if !super::proxy::may_open(&state, &user, &app).await? {
+        return Err(AppError::Forbidden(
+            "this account may not open the app that asks for its window",
+        ));
+    }
+    if !access::app_access(&state.db, &user, &target).await?.allowed {
+        return Err(AppError::Forbidden(
+            "this account may not open the app whose window is asked for",
+        ));
+    }
+    if !window::consented(&state.db, user.id, &app.app_id, &target).await? {
+        let message = format!(
+            "{} opens {} windows as {} once allowed in Control Panel → Profile → Apps that open windows as you",
+            access::app_label(&app.app_id),
+            access::app_label(&target),
+            user.username,
+        );
+        return Ok((
+            axum::http::StatusCode::FORBIDDEN,
+            Json(json!({"error": {"code": "consent_required", "message": message}})),
+        )
+            .into_response());
+    }
+    let scope = window::WindowScope {
+        app: target.clone(),
+        caller: app.app_id.clone(),
+        role: user.role.as_str().to_string(),
+    };
+    let made = session::create_window(&state.db, user.id, &scope).await?;
     let mut log = AuditLog::new("auth.window_session");
     log.user_id = Some(user.id);
     log.username = user.username.clone();
     log.object_type = "session".into();
     log.object_id = made.session_id.clone();
-    log.detail = match app {
-        Some(Extension(app)) => format!("an app window on the server, for {}", app.spec.id),
-        None => "an app window on the server".into(),
-    };
+    log.detail = format!(
+        "a {} window on the server, opened by {}",
+        access::app_label(&target),
+        access::app_label(&app.app_id)
+    );
     log.ip = "127.0.0.1".into();
     audit::record_with_events(&state.db, &state.events, log).await;
     Ok(Json(json!({
@@ -580,7 +624,9 @@ async fn window_session_open(
         "token": made.token,
         "sessionId": made.session_id,
         "expiresAt": made.expires_at,
-    })))
+        "app": target,
+    }))
+    .into_response())
 }
 
 /// End a window session ([`window_session_open`]) of the account.
@@ -921,17 +967,29 @@ async fn files_bytes(
     State(state): State<AppState>,
     Json(body): Json<FileBody>,
 ) -> AppResult<Response> {
-    use crate::storage::{ops, safe_path::Access};
+    use crate::storage::{ops, safe_path, safe_path::Access};
+    use tokio::io::AsyncReadExt;
+    let too_large =
+        || AppError::PayloadTooLarge("files apps read through the host are at most 64 MiB");
     let user = acting_user(&state, body.user_id).await?;
     let resolved =
         ops::require_file(&state.db, &state.storage, &user, &body.path, Access::Read).await?;
-    let size = tokio::fs::metadata(&resolved.physical).await?.len();
-    if size > MAX_BYTES as u64 {
-        return Err(AppError::PayloadTooLarge(
-            "files apps read through the host are at most 64 MiB",
-        ));
+    // Read the file that was checked, as File Station does: one descriptor
+    // that follows no link, on the same inode (the account may swap the
+    // name for a link in the meantime).
+    let checked = tokio::fs::symlink_metadata(&resolved.physical).await?;
+    if checked.len() > MAX_BYTES as u64 {
+        return Err(too_large());
     }
-    let bytes = tokio::fs::read(&resolved.physical).await?;
+    let file = safe_path::open_read_no_follow_async(&resolved.physical).await?;
+    safe_path::verify_same_inode(&file.metadata().await?, &checked)?;
+    let mut bytes = Vec::with_capacity(checked.len() as usize);
+    file.take(MAX_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .await?;
+    if bytes.len() > MAX_BYTES {
+        return Err(too_large());
+    }
     let mut response = bytes.into_response();
     response.headers_mut().insert(
         header::CONTENT_TYPE,

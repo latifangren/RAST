@@ -19,7 +19,7 @@ use std::convert::Infallible;
 use std::time::Duration;
 
 use axum::{
-    extract::State,
+    extract::{Extension, State},
     http::HeaderMap,
     response::sse::{Event, KeepAlive, Sse},
 };
@@ -29,7 +29,7 @@ use tokio::sync::broadcast::error::RecvError;
 
 use crate::{
     access,
-    auth::{self, session, AuthUser},
+    auth::{self, session, window::WindowScope, AuthUser},
     db,
     state::AppState,
 };
@@ -53,14 +53,27 @@ struct StreamState {
     last_seq: u64,
     ping: tokio::time::Interval,
     session_check: tokio::time::Interval,
+    /// `session.revoked` went out: the stream ends (the browser reconnects
+    /// with whatever session and rights it has now).
+    ended: bool,
+    /// An app window's session (host API 8): only that app's events, and
+    /// the session's binding is checked with the session.
+    window: Option<WindowScope>,
+    state: AppState,
 }
+
+/// Events after which the session is checked at once rather than at the
+/// next interval: the account, its rights or its sessions changed.
+const RECHECK_KINDS: &[&str] = &["session.changed", "user.changed", "access.changed"];
 
 /// GET /api/events
 pub async fn stream(
     State(state): State<AppState>,
     user: AuthUser,
+    window: Option<Extension<WindowScope>>,
     headers: HeaderMap,
 ) -> Sse<impl futures::Stream<Item = Result<Event, Infallible>>> {
+    let window = window.map(|Extension(scope)| scope);
     let token = auth::cookie_value(&headers, session::SESSION_COOKIE).unwrap_or_default();
     let role = user.role.as_str().to_string();
     // Read the cursor *before* subscribing: an event published in between is
@@ -69,7 +82,8 @@ pub async fn stream(
     let hello_seq = state.events.sequence();
     let rx = state.events.subscribe();
 
-    let monitor_allowed = access::event_allowed(&state.db, &user, "monitor", &json!({})).await;
+    let monitor_allowed = access::event_allowed(&state.db, &user, "monitor", &json!({})).await
+        && window.as_ref().is_none_or(|scope| scope.app == "monitor");
     let initial = {
         let snapshot = state.monitor.latest().unwrap_or_else(
             || json!({"ts": db::now_ms(), "unavailable": true, "reason": "no sample yet"}),
@@ -125,16 +139,24 @@ pub async fn stream(
         last_seq: hello_seq,
         ping,
         session_check,
+        ended: false,
+        window,
+        state: state.clone(),
     };
 
     let live = futures::stream::unfold(state_data, move |mut st| {
         async move {
-            if st.shutdown.has_changed().unwrap_or(true) || *st.shutdown.borrow_and_update() {
+            if st.ended
+                || st.shutdown.has_changed().unwrap_or(true)
+                || *st.shutdown.borrow_and_update()
+            {
                 return None;
             }
             loop {
                 if let Some(event) = st.pending.take() {
-                    if let Some(frame) = deliverable(&st.db, &st.user, event).await {
+                    if let Some(frame) =
+                        deliverable(&st.db, &st.user, st.window.as_ref(), event).await
+                    {
                         return Some((Ok(frame), st));
                     }
                     continue;
@@ -165,7 +187,20 @@ pub async fn stream(
                                     st.pending = Some(event);
                                     return Some((Ok(resync), st));
                                 }
-                                if let Some(frame) = deliverable(&st.db, &st.user, event).await {
+                                // The account, its rights or its sessions
+                                // changed: check the session now.
+                                if RECHECK_KINDS.contains(&event.kind.as_str())
+                                    && event.scope.allows(st.user.id, st.user.is_admin())
+                                {
+                                    if let SessionState::Revoked(reason) = check_session(&st).await {
+                                        let sse = Event::default()
+                                            .event("session.revoked")
+                                            .data(json!({"reason": reason}).to_string());
+                                        st.ended = true;
+                                        return Some((Ok(sse), st));
+                                    }
+                                }
+                                if let Some(frame) = deliverable(&st.db, &st.user, st.window.as_ref(), event).await {
                                     return Some((Ok(frame), st));
                                 }
                             }
@@ -193,6 +228,7 @@ pub async fn stream(
                                 let sse = Event::default()
                                     .event("session.revoked")
                                     .data(json!({"reason": reason}).to_string());
+                                st.ended = true;
                                 return Some((Ok(sse), st));
                             }
                         }
@@ -213,8 +249,16 @@ pub async fn stream(
 async fn deliverable(
     db: &sqlx::SqlitePool,
     user: &AuthUser,
+    window: Option<&WindowScope>,
     event: crate::events::Event,
 ) -> Option<Event> {
+    // An app window's session hears its own app's events and nothing else
+    // of the account's.
+    if let Some(scope) = window {
+        if access::event_app(&event.kind, &event.data) != Some(scope.app.as_str()) {
+            return None;
+        }
+    }
     let in_scope = match event.scope.share_id() {
         // Shared-folder events reach whoever may read the folder *now*
         // (administrators included), decided by the same cached,
@@ -282,6 +326,15 @@ async fn check_session(st: &StreamState) -> SessionState {
                 SessionState::Revoked("account disabled")
             } else if role != st.role {
                 SessionState::Revoked("permissions changed")
+            } else if let Some(scope) = &st.window {
+                match auth::window::still_open(&st.state, &st.user, scope).await {
+                    Ok(Ok(())) => SessionState::Valid,
+                    Ok(Err(reason)) => {
+                        let _ = session::revoke(&st.db, &st.session_id).await;
+                        SessionState::Revoked(reason)
+                    }
+                    Err(_) => SessionState::Valid,
+                }
             } else {
                 SessionState::Valid
             }

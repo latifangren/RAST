@@ -1859,8 +1859,8 @@ async fn migration_0004_applies_additively_and_preserves_legacy_access() {
             .expect("versions");
     assert_eq!(
         applied,
-        (1..=31).collect::<Vec<i64>>(),
-        "0004 to 0031 are the new migrations"
+        (1..=33).collect::<Vec<i64>>(),
+        "0004 to 0033 are the new migrations"
     );
     // Migration 0005 runs on the same upgrade and records rule-mapping stats.
     for (key, expected) in [
@@ -3688,11 +3688,15 @@ async fn window_sessions_show_one_window_and_end() {
     server.create_user("alice", USER_PASSWORD, Role::User).await;
     let id = server.user_id("alice").await;
     let host = rast::apphost::host_api::routes().with_state(server.state.clone());
+    let app = agent_app(&server).await;
+    allow_agent(&server, id).await;
+    force_consent(&server, id, "agent", "files").await;
     let call = |method: &str, uri: String| {
         let host = host.clone();
         let request = Request::builder()
             .method(method)
             .uri(uri)
+            .extension(app.clone())
             .body(Body::empty())
             .expect("request");
         async move {
@@ -3710,7 +3714,7 @@ async fn window_sessions_show_one_window_and_end() {
             )
         }
     };
-    let (status, made) = call("POST", format!("/v1/users/{id}/window-sessions")).await;
+    let (status, made) = open_window(&server, &app, id, Some("files")).await;
     assert_eq!(status, StatusCode::OK, "{made}");
     let session_id = made["sessionId"].as_str().expect("session id").to_string();
     let cookie = format!(
@@ -3783,7 +3787,7 @@ async fn window_sessions_show_one_window_and_end() {
         .execute(&server.state.db)
         .await
         .unwrap();
-    let (status, _) = call("POST", format!("/v1/users/{id}/window-sessions")).await;
+    let (status, _) = open_window(&server, &app, id, Some("files")).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
 }
 
@@ -5402,5 +5406,2290 @@ async fn control_panel_is_always_available_to_users_with_restricted_endpoints() 
             StatusCode::FORBIDDEN,
             "non-admin must stay forbidden from {method} {path}"
         );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Security audit regressions (security-audit-skill/RAST/run-1)
+// ---------------------------------------------------------------------------
+
+/// Mail on `lufria.tech` with `dev@` shared by `holders` (through a group).
+/// Returns the shared address's id.
+async fn mail_with_shared_address(server: &TestServer, admin: &Session, holders: &[i64]) -> i64 {
+    let (status, _, body) = server
+        .request(
+            "PUT",
+            "/api/mail/admin/domain",
+            Some(json!({"domain": "lufria.tech"})),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let group: i64 = sqlx::query_scalar(
+        "INSERT INTO groups (name, description, created_at, updated_at) VALUES ('DEV', '', 0, 0) RETURNING id",
+    )
+    .fetch_one(&server.state.db)
+    .await
+    .unwrap();
+    for holder in holders {
+        sqlx::query("INSERT INTO group_members (group_id, user_id, added_at) VALUES (?, ?, 0)")
+            .bind(group)
+            .bind(holder)
+            .execute(&server.state.db)
+            .await
+            .unwrap();
+    }
+    let (status, _, body) = server
+        .request(
+            "POST",
+            "/api/mail/admin/addresses",
+            Some(json!({"localPart": "dev", "members": [{"kind": "group", "id": group}]})),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    sqlx::query_scalar("SELECT id FROM mail_addresses WHERE address = 'dev@lufria.tech'")
+        .fetch_one(&server.state.db)
+        .await
+        .unwrap()
+}
+
+/// frontend/src/apps/mail/compose.ts:editor-innerHTML:draft-html-from-shared-address
+/// — a draft is its author's alone, also in a shared mailbox.
+#[tokio::test]
+async fn shared_mailbox_drafts_stay_with_their_author() {
+    let server = TestServer::start().await;
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    server.create_user("alice", USER_PASSWORD, Role::User).await;
+    server.create_user("bob", USER_PASSWORD, Role::User).await;
+    let admin = server.login("admin", ADMIN_PASSWORD).await;
+    let alice = server.login("alice", USER_PASSWORD).await;
+    let bob = server.login("bob", USER_PASSWORD).await;
+    let dev = mail_with_shared_address(&server, &admin, &[alice.user_id, bob.user_id]).await;
+
+    let (status, _, body) = server
+        .request(
+            "POST",
+            "/api/mail/drafts",
+            Some(json!({"from": dev, "to": ["x@example.com"], "subject": "Plan", "text": "half", "html": "<p>half</p>"})),
+            alice.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let draft = body["id"].as_i64().unwrap();
+    let thread: i64 = sqlx::query_scalar("SELECT thread_id FROM mail_messages WHERE id = ?")
+        .bind(draft)
+        .fetch_one(&server.state.db)
+        .await
+        .unwrap();
+
+    // The author sees it.
+    let (_, _, body) = server
+        .request(
+            "GET",
+            &format!("/api/mail/threads?box={dev}&folder=drafts"),
+            None,
+            alice.headers(),
+        )
+        .await;
+    assert_eq!(body["total"], 1, "{body}");
+
+    // The other holder of dev@ never does: not listed, counted, opened,
+    // changed, thrown away or moved.
+    let (_, _, body) = server
+        .request(
+            "GET",
+            &format!("/api/mail/threads?box={dev}&folder=drafts"),
+            None,
+            bob.headers(),
+        )
+        .await;
+    assert_eq!(body["total"], 0, "{body}");
+    let (_, _, body) = server
+        .request("GET", "/api/mail", None, bob.headers())
+        .await;
+    let counted = body["addresses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["id"] == dev)
+        .map(|a| a["counts"]["drafts"].clone())
+        .unwrap_or(Value::Null);
+    assert!(counted.is_null() || counted == 0, "{body}");
+    let (status, _, body) = server
+        .request(
+            "GET",
+            &format!("/api/mail/threads/{thread}?folder=drafts"),
+            None,
+            bob.headers(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    let (status, _, _) = server
+        .request(
+            "GET",
+            &format!("/api/mail/messages/{draft}"),
+            None,
+            bob.headers(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _, _) = server
+        .request(
+            "POST",
+            "/api/mail/drafts",
+            Some(json!({"from": dev, "draftId": draft, "subject": "Plan", "text": "bob was here"})),
+            bob.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _, _) = server
+        .request(
+            "DELETE",
+            &format!("/api/mail/drafts/{draft}"),
+            None,
+            bob.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    for body in [
+        json!({"ids": [draft], "action": "trash"}),
+        json!({"threadIds": [thread], "folder": "drafts", "action": "trash"}),
+    ] {
+        let (status, _, _) = server
+            .request(
+                "POST",
+                "/api/mail/messages/action",
+                Some(body),
+                bob.headers_with_csrf(),
+            )
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    // The draft is untouched.
+    let (status, _, body) = server
+        .request(
+            "GET",
+            &format!("/api/mail/threads/{thread}?folder=drafts"),
+            None,
+            alice.headers(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["messages"][0]["folder"], "drafts");
+    assert_eq!(body["messages"][0]["draft"]["text"], "half");
+}
+
+/// Audit: frontend/src/apps/mail/compose.ts:editor-innerHTML:draft-html-from-shared-address
+/// A draft keeps its HTML only when it is plain formatting the compose editor
+/// can show inertly; anything else is kept as text alone.
+#[tokio::test]
+async fn mail_drafts_keep_only_inert_html() {
+    let server = TestServer::start().await;
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    server.create_user("alice", USER_PASSWORD, Role::User).await;
+    let admin = server.login("admin", ADMIN_PASSWORD).await;
+    let alice = server.login("alice", USER_PASSWORD).await;
+    let dev = mail_with_shared_address(&server, &admin, &[alice.user_id]).await;
+
+    let save = |html: &'static str, draft: Option<i64>| {
+        let mut body = json!({"from": dev, "to": ["x@example.com"], "subject": "Plan", "text": "half", "html": html});
+        if let Some(id) = draft {
+            body["draftId"] = json!(id);
+        }
+        body
+    };
+    let stored = |id: i64| {
+        let pool = server.state.db.clone();
+        async move {
+            sqlx::query_scalar::<_, String>("SELECT draft_json FROM mail_messages WHERE id = ?")
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        }
+    };
+
+    // The audit's chain: a srcdoc frame that loads a same-origin script.
+    let planted = "<p>half</p><iframe srcdoc=\"<script src=/api/mail/messages/1/attachments/0></script>\"></iframe>";
+    let (status, _, body) = server
+        .request(
+            "POST",
+            "/api/mail/drafts",
+            Some(save(planted, None)),
+            alice.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let draft = body["id"].as_i64().unwrap();
+    let thread: i64 = sqlx::query_scalar("SELECT thread_id FROM mail_messages WHERE id = ?")
+        .bind(draft)
+        .fetch_one(&server.state.db)
+        .await
+        .unwrap();
+    let opened = || async {
+        let (status, _, body) = server
+            .request(
+                "GET",
+                &format!("/api/mail/threads/{thread}?folder=drafts"),
+                None,
+                alice.headers(),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        body["messages"][0]["draft"].clone()
+    };
+    let body = opened().await;
+    assert!(body.is_object(), "{body}");
+    let html = body["html"].as_str().unwrap_or_default();
+    assert!(
+        !html.contains("iframe") && !html.contains("srcdoc"),
+        "{body}"
+    );
+    assert_eq!(body["text"], "half", "{body}");
+    assert!(!stored(draft).await.contains("srcdoc"));
+
+    // Updating a draft is checked the same way.
+    for planted in [
+        "<img src=x onerror=alert(1)>",
+        "<a href=\"jav&#x61;script:alert(1)\">x</a>",
+        "<span style=\"position:fixed;inset:0\">cover</span>",
+    ] {
+        let (status, _, body) = server
+            .request(
+                "POST",
+                "/api/mail/drafts",
+                Some(save(planted, Some(draft))),
+                alice.headers_with_csrf(),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let body = opened().await;
+        assert_eq!(
+            body["html"].as_str().unwrap_or_default(),
+            "",
+            "{planted}: {body}"
+        );
+    }
+
+    // The editor's own formatting stays.
+    let own = "<div>half <b>bold</b> <a href=\"https://example.com\">link</a></div>";
+    server
+        .request(
+            "POST",
+            "/api/mail/drafts",
+            Some(save(own, Some(draft))),
+            alice.headers_with_csrf(),
+        )
+        .await;
+    let body = opened().await;
+    assert_eq!(body["html"], own, "{body}");
+}
+
+/// Audit: frontend/src/apps/mail/compose.ts:editor-innerHTML:draft-html-from-shared-address
+/// (second half of the chain: a same-origin `<script src>` pointing at an
+/// attachment). Attachments are downloads: always sent as
+/// `application/octet-stream`, which a browser with `nosniff` never runs as a
+/// script, style or page, whatever type the sender wrote.
+#[tokio::test]
+async fn mail_attachments_are_sent_as_plain_bytes() {
+    let server = TestServer::start().await;
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    server.create_user("alice", USER_PASSWORD, Role::User).await;
+    let admin = server.login("admin", ADMIN_PASSWORD).await;
+    let alice = server.login("alice", USER_PASSWORD).await;
+    mail_with_shared_address(&server, &admin, &[alice.user_id]).await;
+    let (status, _, body) = server
+        .request(
+            "POST",
+            "/api/mail/admin/inbound/secret",
+            None,
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let secret = body["secret"].as_str().unwrap().to_string();
+    let raw = "From: Sari <sari@example.com>\r\n\
+To: dev@lufria.tech\r\n\
+Subject: Files\r\n\
+Message-ID: <files-1@example.com>\r\n\
+MIME-Version: 1.0\r\n\
+Content-Type: multipart/mixed; boundary=\"b1\"\r\n\
+\r\n\
+--b1\r\n\
+Content-Type: text/plain\r\n\
+\r\n\
+see attached\r\n\
+--b1\r\n\
+Content-Type: text/javascript; name=\"x.js\"\r\n\
+Content-Disposition: attachment; filename=\"x.js\"\r\n\
+\r\n\
+parent.hits.push(document.cookie)\r\n\
+--b1\r\n\
+Content-Type: text/html; name=\"x.html\"\r\n\
+Content-Disposition: attachment; filename=\"x.html\"\r\n\
+\r\n\
+<script>alert(1)</script>\r\n\
+--b1\r\n\
+Content-Type: text/css; name=\"x.css\"\r\n\
+Content-Disposition: attachment; filename=\"x.css\"\r\n\
+\r\n\
+body{background:red}\r\n\
+--b1--\r\n";
+    let (status, body) = post_inbound(
+        &server,
+        &secret,
+        "sari@example.com",
+        "dev@lufria.tech",
+        raw.as_bytes(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let id = body["id"].as_i64().unwrap();
+    for (index, content) in [
+        (0, "parent.hits.push(document.cookie)"),
+        (1, "<script>alert(1)</script>"),
+        (2, "body{background:red}"),
+    ] {
+        let (status, headers, body) = server
+            .request(
+                "GET",
+                &format!("/api/mail/messages/{id}/attachments/{index}"),
+                None,
+                alice.headers(),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{index}: {body}");
+        assert_eq!(
+            headers.get("content-type").unwrap(),
+            "application/octet-stream",
+            "{index}"
+        );
+        assert_eq!(headers.get("x-content-type-options").unwrap(), "nosniff");
+        assert!(headers
+            .get("content-disposition")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("attachment;"));
+        assert_eq!(
+            body.as_str().unwrap_or_default().trim_end(),
+            content,
+            "{index}"
+        );
+    }
+}
+
+/// Audit: studio-runner-spawn-inherits-service-uid-data-dir-secrets
+/// Studio runs project code as RAST's own service account, so only
+/// administrators use it: a direct or group allow rule gives a
+/// non-administrator nothing.
+#[tokio::test]
+async fn studio_is_for_administrators_whatever_a_rule_says() {
+    let server = TestServer::start().await;
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    server.create_user("alice", USER_PASSWORD, Role::User).await;
+    server.create_user("bob", USER_PASSWORD, Role::User).await;
+    let admin = server.login("admin", ADMIN_PASSWORD).await;
+    let alice = server.login("alice", USER_PASSWORD).await;
+    let bob = server.login("bob", USER_PASSWORD).await;
+
+    // alice: a direct allow; bob: a group allow.
+    let (status, _, body) = server
+        .request(
+            "PUT",
+            &format!("/api/users/{}/access-rules", alice.user_id),
+            Some(json!({"folderRules": [], "appRules": [{"appId": "studio", "rule": "allow"}]})),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let now = rast::db::now_ms();
+    let group: i64 = sqlx::query_scalar(
+        "INSERT INTO groups (name, description, created_at, updated_at) VALUES ('Builders', '', ?, ?) RETURNING id",
+    )
+    .bind(now)
+    .bind(now)
+    .fetch_one(&server.state.db)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO group_members (group_id, user_id, added_at) VALUES (?, ?, ?)")
+        .bind(group)
+        .bind(bob.user_id)
+        .bind(now)
+        .execute(&server.state.db)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO group_app_rules (group_id, app_id, rule) VALUES (?, 'studio', 'allow')",
+    )
+    .bind(group)
+    .execute(&server.state.db)
+    .await
+    .unwrap();
+
+    for user in [&alice, &bob] {
+        let (status, _, body) = server
+            .request("GET", "/api/studio/projects", None, user.headers())
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        let (status, _, body) = server
+            .request(
+                "POST",
+                "/api/studio/projects",
+                Some(json!({"name": "x", "folder": "/home/x", "mode": "web"})),
+                user.headers_with_csrf(),
+            )
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    }
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sandbox_projects")
+        .fetch_one(&server.state.db)
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+
+    // Administrators keep it.
+    let (status, _, body) = server
+        .request("GET", "/api/studio/projects", None, admin.headers())
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+// ---------------------------------------------------------------------------
+// Scoped app window sessions (host API 8): Audit apphost/window-session-unbound-user
+// ---------------------------------------------------------------------------
+
+const SENSITIVE: [&str; 6] = [
+    "controlpanel",
+    "terminal",
+    "studio",
+    "backup",
+    "packages",
+    "applications",
+];
+
+/// RAST AI (`agent`) installed and running, as the host API's token check
+/// leaves it for its requests.
+async fn agent_app(server: &TestServer) -> std::sync::Arc<rast::apphost::App> {
+    rast::access::set_app_installed(&server.state.db, "agent", true)
+        .await
+        .expect("install agent");
+    let spec =
+        serde_json::from_value(json!({"id": "agent", "window": {"entry": "index.js", "sdk": 1}}))
+            .unwrap();
+    let app = rast::apphost::App::for_tests(
+        "agent",
+        spec,
+        server.state.config.data_dir.join("apps/agent"),
+    );
+    server.state.apps.insert_for_tests(app.clone());
+    app
+}
+
+/// Let a non-administrator open RAST AI (an explicit allow, as Control
+/// Panel gives it).
+async fn allow_agent(server: &TestServer, user: i64) {
+    sqlx::query(
+        "INSERT OR REPLACE INTO user_app_rules (user_id, app_id, rule, updated_at) VALUES (?, 'agent', 'allow', 0)",
+    )
+    .bind(user)
+    .execute(&server.state.db)
+    .await
+    .unwrap();
+    rast::access::bump_generation();
+}
+
+/// `POST /v1/users/{user}/window-sessions` from `caller`, naming `target`.
+async fn open_window(
+    server: &TestServer,
+    caller: &std::sync::Arc<rast::apphost::App>,
+    user: i64,
+    target: Option<&str>,
+) -> (StatusCode, Value) {
+    let host = rast::apphost::host_api::routes().with_state(server.state.clone());
+    let body = match target {
+        Some(app) => Body::from(json!({ "app": app }).to_string()),
+        None => Body::empty(),
+    };
+    let request = Request::builder()
+        .method("POST")
+        .uri(format!("/v1/users/{user}/window-sessions"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .extension(caller.clone())
+        .body(body)
+        .expect("request");
+    let response = host.oneshot(request).await.expect("response");
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    (
+        status,
+        serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+/// The window session a host API answer made, with the CSRF token its
+/// `/api/auth/me` gives.
+async fn window_session(server: &TestServer, made: &Value, user_id: i64) -> Session {
+    let cookie = format!(
+        "{}={}",
+        made["cookie"].as_str().expect("cookie name"),
+        made["token"].as_str().expect("token")
+    );
+    let mut headers = HeaderMap::new();
+    headers.insert(header::COOKIE, cookie.parse().unwrap());
+    let (status, _, me) = server.request("GET", "/api/auth/me", None, headers).await;
+    assert_eq!(status, StatusCode::OK, "{me}");
+    Session {
+        cookie,
+        csrf: me["csrfToken"].as_str().expect("csrf").to_string(),
+        user_id,
+    }
+}
+
+/// `POST /api/auth/window-consents` from the account's own session.
+async fn allow_window(
+    server: &TestServer,
+    session: &Session,
+    caller: &str,
+    app: &str,
+    password: &str,
+    code: &str,
+) -> (StatusCode, Value) {
+    let (status, _, body) = server
+        .request(
+            "POST",
+            "/api/auth/window-consents",
+            Some(json!({"caller": caller, "app": app, "password": password, "code": code})),
+            session.headers_with_csrf(),
+        )
+        .await;
+    (status, body)
+}
+
+async fn window_session_count(server: &TestServer) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM sessions WHERE window_app IS NOT NULL")
+        .fetch_one(&server.state.db)
+        .await
+        .unwrap()
+}
+
+/// A consent row written straight to the database, as if the account had
+/// given it: the host API must refuse what it may never open anyway.
+async fn force_consent(server: &TestServer, user: i64, caller: &str, app: &str) {
+    sqlx::query(
+        "INSERT OR IGNORE INTO window_consents (user_id, caller, app_id, created_at) VALUES (?, ?, ?, 0)",
+    )
+    .bind(user)
+    .bind(caller)
+    .bind(app)
+    .execute(&server.state.db)
+    .await
+    .unwrap();
+}
+
+/// The calling app as the host API's token check leaves it: here Files'
+/// id, which every account may open unless a rule denies it.
+fn files_app(server: &TestServer) -> std::sync::Arc<rast::apphost::App> {
+    let spec =
+        serde_json::from_value(json!({"id": "files", "window": {"entry": "index.js", "sdk": 1}}))
+            .unwrap();
+    rast::apphost::App::for_tests(
+        "files",
+        spec,
+        server.state.config.data_dir.join("apps/files"),
+    )
+}
+
+/// Audit: apphost/window-session-unbound-user
+/// No consent, no window session; a consent needs the password; consent
+/// for (RAST AI, File Station) opens nothing else; the sensitive apps never
+/// get a window session, even with a consent row in the database.
+#[tokio::test]
+async fn window_sessions_open_only_with_consent_for_that_app() {
+    let server = TestServer::start().await;
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    server.create_user("alice", USER_PASSWORD, Role::User).await;
+    server.create_user("bob", USER_PASSWORD, Role::User).await;
+    let admin = server.login("admin", ADMIN_PASSWORD).await;
+    let alice = server.login("alice", USER_PASSWORD).await;
+    let bob = server.login("bob", USER_PASSWORD).await;
+    let agent = agent_app(&server).await;
+    allow_agent(&server, alice.user_id).await;
+    allow_agent(&server, bob.user_id).await;
+
+    // The window's app must be named (host API 8).
+    let (status, body) = open_window(&server, &agent, alice.user_id, None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+    // No consent: no session.
+    let (status, body) = open_window(&server, &agent, alice.user_id, Some("files")).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"]["code"], "consent_required", "{body}");
+
+    // Without the right password: no consent.
+    for password in ["", "Not-Her-Password-1!"] {
+        let (status, body) = allow_window(&server, &alice, "agent", "files", password, "").await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{password:?}: {body}");
+    }
+    let consents: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM window_consents")
+        .fetch_one(&server.state.db)
+        .await
+        .unwrap();
+    assert_eq!(consents, 0);
+    let (status, body) = open_window(&server, &agent, alice.user_id, Some("files")).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+
+    // The sensitive apps: no consent to give, and refused at creation even
+    // with a consent row; RAST AI itself and unknown apps too.
+    for app in SENSITIVE
+        .iter()
+        .copied()
+        .chain(["agent", "some-package-app"])
+    {
+        let (status, body) = allow_window(&server, &alice, "agent", app, USER_PASSWORD, "").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{app}: {body}");
+        force_consent(&server, alice.user_id, "agent", app).await;
+        force_consent(&server, admin.user_id, "agent", app).await;
+        for user in [alice.user_id, admin.user_id] {
+            let (status, body) = open_window(&server, &agent, user, Some(app)).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{app} for {user}: {body}");
+        }
+    }
+    assert_eq!(window_session_count(&server).await, 0);
+
+    // Consent for (RAST AI, File Station) ...
+    let (status, body) = allow_window(&server, &alice, "agent", "files", USER_PASSWORD, "").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["consents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c["caller"] == "agent" && c["app"] == "files"));
+    let (status, made) = open_window(&server, &agent, alice.user_id, Some("files")).await;
+    assert_eq!(status, StatusCode::OK, "{made}");
+    assert_eq!(made["app"], "files");
+    // ... opens no Mail window ...
+    let (status, body) = open_window(&server, &agent, alice.user_id, Some("mail")).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"]["code"], "consent_required", "{body}");
+    // ... and lets no other calling app open File Station.
+    let other_caller = files_app(&server);
+    let (status, body) = open_window(&server, &other_caller, alice.user_id, Some("files")).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"]["code"], "consent_required", "{body}");
+    assert_eq!(window_session_count(&server).await, 1);
+
+    // An account that may not open File Station gives no consent for it and
+    // gets no window of it, whatever the database says.
+    let (status, _, body) = server
+        .request(
+            "PUT",
+            &format!("/api/users/{}/access-rules", bob.user_id),
+            Some(json!({"folderRules": [], "appRules": [
+                {"appId": "files", "rule": "none"},
+                {"appId": "agent", "rule": "allow"},
+            ]})),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = allow_window(&server, &bob, "agent", "files", USER_PASSWORD, "").await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    force_consent(&server, bob.user_id, "agent", "files").await;
+    let (status, body) = open_window(&server, &agent, bob.user_id, Some("files")).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(window_session_count(&server).await, 1);
+}
+
+/// Audit: apphost/window-session-unbound-user
+/// A File Station window session reaches File Station and the few reads its
+/// window frame needs: every account, password, 2FA, session, terminal,
+/// update and package route answers 403. `/api/auth/me` gives it a CSRF
+/// token, which works on its allowed routes only, and CSRF and Origin still
+/// hold there. It signs in from this server only.
+#[tokio::test]
+async fn a_window_session_reaches_only_its_own_app() {
+    let server = TestServer::start().await;
+    server.create_user("alice", USER_PASSWORD, Role::User).await;
+    let alice = server.login("alice", USER_PASSWORD).await;
+    let agent = agent_app(&server).await;
+    allow_agent(&server, alice.user_id).await;
+    let (status, body) = allow_window(&server, &alice, "agent", "files", USER_PASSWORD, "").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, made) = open_window(&server, &agent, alice.user_id, Some("files")).await;
+    assert_eq!(status, StatusCode::OK, "{made}");
+    let window = window_session(&server, &made, alice.user_id).await;
+
+    let (status, _, me) = server
+        .request("GET", "/api/auth/me", None, window.headers())
+        .await;
+    assert_eq!(status, StatusCode::OK, "{me}");
+    assert_eq!(me["window"], true);
+    assert_eq!(me["windowApp"], "files");
+    assert_eq!(me["permissions"]["apps"]["files"]["allowed"], true);
+    assert_eq!(me["permissions"]["apps"]["mail"]["allowed"], false);
+
+    // Its own app, with the CSRF token /api/auth/me gave.
+    let (status, _, body) = server
+        .request("GET", "/api/files/roots", None, window.headers())
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, _, body) = server
+        .request(
+            "POST",
+            "/api/files/mkdir",
+            Some(json!({"path": "/from-the-window"})),
+            window.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // CSRF and Origin still hold on its own routes.
+    let (status, _, body) = server
+        .request(
+            "POST",
+            "/api/files/mkdir",
+            Some(json!({"path": "/no-token"})),
+            window.headers(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let mut cross = window.headers_with_csrf();
+    cross.insert(header::ORIGIN, "https://evil.example".parse().unwrap());
+    let (status, _, body) = server
+        .request(
+            "POST",
+            "/api/files/mkdir",
+            Some(json!({"path": "/cross-site"})),
+            cross,
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+
+    // Other apps' routes and everything about the account: 403, with the
+    // valid CSRF token.
+    for (method, path, body) in [
+        ("GET", "/api/mail", None),
+        ("GET", "/api/mail/threads", None),
+        ("GET", "/api/monitor/snapshot", None),
+        ("GET", "/api/logs", None),
+        ("GET", "/api/users", None),
+        (
+            "POST",
+            "/api/users",
+            Some(json!({"username": "eve", "password": USER_PASSWORD})),
+        ),
+        ("GET", &format!("/api/users/{}", alice.user_id), None),
+        (
+            "POST",
+            "/api/auth/password",
+            Some(json!({"currentPassword": USER_PASSWORD, "newPassword": "Taken-Over-123!"})),
+        ),
+        ("GET", "/api/auth/2fa", None),
+        ("POST", "/api/auth/2fa/setup", None),
+        (
+            "POST",
+            "/api/auth/2fa/confirm",
+            Some(json!({"code": "000000"})),
+        ),
+        (
+            "POST",
+            "/api/auth/2fa/disable",
+            Some(json!({"password": USER_PASSWORD})),
+        ),
+        (
+            "POST",
+            "/api/auth/2fa/recovery-codes",
+            Some(json!({"password": USER_PASSWORD})),
+        ),
+        ("GET", "/api/auth/sessions", None),
+        ("DELETE", "/api/auth/sessions", None),
+        ("DELETE", "/api/auth/sessions/some-id", None),
+        ("GET", "/api/auth/window-consents", None),
+        (
+            "POST",
+            "/api/auth/window-consents",
+            Some(json!({"caller": "agent", "app": "mail", "password": USER_PASSWORD})),
+        ),
+        ("POST", "/api/auth/logout", None),
+        ("GET", "/api/terminal", None),
+        ("POST", "/api/terminal/setup", None),
+        ("GET", "/api/terminal/ws", None),
+        ("GET", "/api/system/update", None),
+        ("POST", "/api/system/update", None),
+        ("GET", "/api/packages", None),
+        ("POST", "/api/packages/check", None),
+        ("GET", "/api/settings", None),
+        ("GET", "/api/studio/projects", None),
+        ("PUT", "/api/appearance", Some(json!({"theme": "dark"}))),
+        ("GET", "/api/ai/chats", None),
+    ] {
+        let (status, _, answer) = server
+            .request(method, path, body, window.headers_with_csrf())
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}: {answer}");
+    }
+    // ... and her password is unchanged.
+    server.login("alice", USER_PASSWORD).await;
+
+    // From anywhere but this server it signs nothing in.
+    let mut outside = window.headers();
+    outside.insert("x-forwarded-for", "203.0.113.9".parse().unwrap());
+    let (status, _, body) = server.request("GET", "/api/auth/me", None, outside).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    // The person's own sessions work from anywhere, as before.
+    let mut theirs = alice.headers();
+    theirs.insert("x-forwarded-for", "203.0.113.9".parse().unwrap());
+    let (status, _, body) = server.request("GET", "/api/auth/me", None, theirs).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+/// Audit: apphost/window-session-unbound-user
+/// An administrator with 2FA gives a consent with the password and a 2FA
+/// code; the window session it opens still reaches no administration.
+#[tokio::test]
+async fn an_administrators_window_reaches_no_administration() {
+    let server = TestServer::start().await;
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    let admin = server.login("admin", ADMIN_PASSWORD).await;
+    let agent = agent_app(&server).await;
+    let (status, _, setup) = server
+        .request(
+            "POST",
+            "/api/auth/2fa/setup",
+            None,
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{setup}");
+    let secret = rast::auth::totp::base32_decode(setup["secret"].as_str().unwrap()).unwrap();
+    let code = rast::auth::totp::code_for_step(&secret, (rast::db::now_secs() as u64) / 30);
+    let (status, _, confirmed) = server
+        .request(
+            "POST",
+            "/api/auth/2fa/confirm",
+            Some(json!({"code": code, "password": ADMIN_PASSWORD})),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{confirmed}");
+    let recovery: Vec<String> = confirmed["recoveryCodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c.as_str().unwrap().to_string())
+        .collect();
+
+    // Password alone, or with a wrong code: no consent.
+    for code in ["", "000000", "not-a-recovery-code"] {
+        let (status, body) =
+            allow_window(&server, &admin, "agent", "files", ADMIN_PASSWORD, code).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{code:?}: {body}");
+    }
+    let (status, body) = open_window(&server, &agent, admin.user_id, Some("files")).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    // Password and a 2FA code: consent.
+    let (status, body) = allow_window(
+        &server,
+        &admin,
+        "agent",
+        "files",
+        ADMIN_PASSWORD,
+        &recovery[0],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, made) = open_window(&server, &agent, admin.user_id, Some("files")).await;
+    assert_eq!(status, StatusCode::OK, "{made}");
+    let window = window_session(&server, &made, admin.user_id).await;
+
+    let (status, _, body) = server
+        .request("GET", "/api/files/roots", None, window.headers())
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    for (method, path) in [
+        ("GET", "/api/users"),
+        ("POST", "/api/users"),
+        ("GET", "/api/settings"),
+        ("GET", "/api/groups"),
+        ("GET", "/api/shares"),
+        ("GET", "/api/backups"),
+        ("GET", "/api/apps"),
+        ("GET", "/api/mail/admin"),
+        ("GET", "/api/terminal"),
+        ("GET", "/api/packages"),
+        ("GET", "/api/system/update"),
+        ("GET", "/api/auth/sessions"),
+    ] {
+        let (status, _, answer) = server
+            .request(method, path, Some(json!({})), window.headers_with_csrf())
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}: {answer}");
+    }
+    // Nor does any consent row open an administration window for them.
+    for app in SENSITIVE {
+        force_consent(&server, admin.user_id, "agent", app).await;
+        let (status, body) = open_window(&server, &agent, admin.user_id, Some(app)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{app}: {body}");
+    }
+}
+
+/// Read an SSE body until `want` shows up; `None` when the stream ended.
+async fn read_sse_until(
+    body: &mut Body,
+    want: &str,
+    within: std::time::Duration,
+) -> Option<String> {
+    let mut text = String::new();
+    let deadline = tokio::time::Instant::now() + within;
+    while !text.contains(want) {
+        match tokio::time::timeout_at(deadline, body.frame()).await {
+            Ok(Some(Ok(frame))) => {
+                if let Ok(data) = frame.into_data() {
+                    text.push_str(&String::from_utf8_lossy(&data));
+                }
+            }
+            Ok(Some(Err(_))) | Ok(None) => return None,
+            Err(_) => panic!("no {want:?} within {within:?}: {text}"),
+        }
+    }
+    Some(text)
+}
+
+/// Audit: apphost/window-session-unbound-user
+/// A File Station window's event stream carries File Station's events of
+/// its account and nothing else: no other app's, no other account's.
+#[tokio::test]
+async fn a_window_event_stream_carries_its_own_app_only() {
+    let server = TestServer::start().await;
+    server.create_user("alice", USER_PASSWORD, Role::User).await;
+    server.create_user("bob", USER_PASSWORD, Role::User).await;
+    let alice = server.login("alice", USER_PASSWORD).await;
+    let bob = server.user_id("bob").await;
+    let agent = agent_app(&server).await;
+    allow_agent(&server, alice.user_id).await;
+    let (status, body) = allow_window(&server, &alice, "agent", "files", USER_PASSWORD, "").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, made) = open_window(&server, &agent, alice.user_id, Some("files")).await;
+    assert_eq!(status, StatusCode::OK, "{made}");
+    let window = window_session(&server, &made, alice.user_id).await;
+
+    let mut window_stream = open_sse(&server, &window).await;
+    let mut own_stream = open_sse(&server, &alice).await;
+    let second = std::time::Duration::from_secs(5);
+    read_sse_until(&mut window_stream, "event: hello", second)
+        .await
+        .expect("hello");
+    read_sse_until(&mut own_stream, "event: hello", second)
+        .await
+        .expect("hello");
+
+    let events = &server.state.events;
+    events.publish_user("mail.changed", alice.user_id, json!({"mark": "alice-mail"}));
+    events.publish_user(
+        "notification",
+        alice.user_id,
+        json!({"mark": "alice-notice"}),
+    );
+    events.publish_user(
+        "desktop.session",
+        alice.user_id,
+        json!({"mark": "alice-desktop"}),
+    );
+    events.publish_user("ai.chat", alice.user_id, json!({"mark": "alice-agent"}));
+    events.publish_user("file.changed", bob, json!({"mark": "bob-file"}));
+    events.publish("notice", json!({"mark": "everyone-notice"}));
+    events.publish_user("file.changed", alice.user_id, json!({"mark": "alice-file"}));
+
+    let window_text = read_sse_until(&mut window_stream, "alice-file", second)
+        .await
+        .expect("the window's own app event");
+    for other in [
+        "alice-mail",
+        "alice-notice",
+        "alice-desktop",
+        "alice-agent",
+        "bob-file",
+        "everyone-notice",
+    ] {
+        assert!(
+            !window_text.contains(other),
+            "{other} reached the window: {window_text}"
+        );
+    }
+    // Her own session hears them (the filter is the window's).
+    let own_text = read_sse_until(&mut own_stream, "alice-file", second)
+        .await
+        .expect("own stream");
+    assert!(own_text.contains("alice-mail"), "{own_text}");
+    assert!(own_text.contains("alice-desktop"), "{own_text}");
+}
+
+/// Audit: apphost/window-session-unbound-user
+/// Withdrawing the consent, a change of the account's role or its access to
+/// the app, or turning the account off ends the window session at once
+/// (its event stream too, without waiting for the 20-second check).
+#[tokio::test]
+async fn window_sessions_end_when_consent_role_access_or_account_change() {
+    let server = TestServer::start().await;
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    server.create_user("alice", USER_PASSWORD, Role::User).await;
+    let admin = server.login("admin", ADMIN_PASSWORD).await;
+    let alice = server.login("alice", USER_PASSWORD).await;
+    let id = alice.user_id;
+    let agent = agent_app(&server).await;
+    allow_agent(&server, id).await;
+    let second = std::time::Duration::from_secs(5);
+    let open = || async {
+        let (status, made) = open_window(&server, &agent, id, Some("files")).await;
+        assert_eq!(status, StatusCode::OK, "{made}");
+        window_session(&server, &made, id).await
+    };
+    let works = |window: &Session| {
+        let headers = window.headers();
+        let server = &server;
+        async move {
+            server
+                .request("GET", "/api/files/roots", None, headers)
+                .await
+                .0
+        }
+    };
+
+    // Withdrawing the consent.
+    let (status, body) = allow_window(&server, &alice, "agent", "files", USER_PASSWORD, "").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let window = open().await;
+    assert_eq!(works(&window).await, StatusCode::OK);
+    let mut stream = open_sse(&server, &window).await;
+    read_sse_until(&mut stream, "event: hello", second)
+        .await
+        .expect("hello");
+    let (status, _, body) = server
+        .request(
+            "DELETE",
+            "/api/auth/window-consents/agent/files",
+            None,
+            alice.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(works(&window).await, StatusCode::UNAUTHORIZED);
+    read_sse_until(&mut stream, "event: session.revoked", second)
+        .await
+        .expect("the stream hears it at once");
+    let (status, body) = open_window(&server, &agent, id, Some("files")).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+
+    // A change of her access to the app.
+    let (status, body) = allow_window(&server, &alice, "agent", "files", USER_PASSWORD, "").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let window = open().await;
+    let mut stream = open_sse(&server, &window).await;
+    read_sse_until(&mut stream, "event: hello", second)
+        .await
+        .expect("hello");
+    let rules = |rule: &str| {
+        json!({"folderRules": [], "appRules": [
+            {"appId": "files", "rule": rule},
+            {"appId": "agent", "rule": "allow"},
+        ]})
+    };
+    let (status, _, body) = server
+        .request(
+            "PUT",
+            &format!("/api/users/{id}/access-rules"),
+            Some(rules("none")),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(works(&window).await, StatusCode::UNAUTHORIZED);
+    read_sse_until(&mut stream, "event: session.revoked", second)
+        .await
+        .expect("the stream hears it at once");
+    let (status, _, body) = server
+        .request(
+            "PUT",
+            &format!("/api/users/{id}/access-rules"),
+            Some(json!({"folderRules": [], "appRules": [{"appId": "agent", "rule": "allow"}]})),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // A change of her role.
+    let window = open().await;
+    assert_eq!(works(&window).await, StatusCode::OK);
+    let (status, _, body) = server
+        .request(
+            "PATCH",
+            &format!("/api/users/{id}"),
+            Some(json!({"role": "admin"})),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(works(&window).await, StatusCode::UNAUTHORIZED);
+    let (status, _, body) = server
+        .request(
+            "PATCH",
+            &format!("/api/users/{id}"),
+            Some(json!({"role": "user"})),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // Turning the account off.
+    let window = open().await;
+    assert_eq!(works(&window).await, StatusCode::OK);
+    let (status, _, body) = server
+        .request(
+            "PATCH",
+            &format!("/api/users/{id}"),
+            Some(json!({"active": false})),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(works(&window).await, StatusCode::UNAUTHORIZED);
+
+    let open_windows: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sessions WHERE window_app IS NOT NULL AND revoked_at IS NULL",
+    )
+    .fetch_one(&server.state.db)
+    .await
+    .unwrap();
+    assert_eq!(open_windows, 0);
+}
+
+/// Audit: apphost/window-session-ttl-not-capped
+/// A window session ends 12 hours after it opened, however it is used.
+#[tokio::test]
+async fn window_sessions_last_twelve_hours_from_their_start() {
+    let server = TestServer::start().await;
+    server.create_user("alice", USER_PASSWORD, Role::User).await;
+    let alice = server.login("alice", USER_PASSWORD).await;
+    let agent = agent_app(&server).await;
+    allow_agent(&server, alice.user_id).await;
+    let (status, body) = allow_window(&server, &alice, "agent", "files", USER_PASSWORD, "").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let before = rast::db::now_ms();
+    let (status, made) = open_window(&server, &agent, alice.user_id, Some("files")).await;
+    assert_eq!(status, StatusCode::OK, "{made}");
+    let hour = 3_600_000;
+    let expires = made["expiresAt"].as_i64().unwrap();
+    assert!(
+        expires >= before + 12 * hour && expires <= rast::db::now_ms() + 12 * hour,
+        "{} h",
+        (expires - before) as f64 / hour as f64
+    );
+    let window = window_session(&server, &made, alice.user_id).await;
+    let session_id = made["sessionId"].as_str().unwrap().to_string();
+
+    // Used again an hour on, eleven hours later: the end stays where it was.
+    for hours_ago in [1, 11] {
+        sqlx::query(
+            "UPDATE sessions SET created_at = ?, last_seen_at = ?, expires_at = ? WHERE id = ?",
+        )
+        .bind(rast::db::now_ms() - hours_ago * hour)
+        .bind(rast::db::now_ms() - hours_ago * hour)
+        .bind(rast::db::now_ms() - hours_ago * hour + 12 * hour)
+        .bind(&session_id)
+        .execute(&server.state.db)
+        .await
+        .unwrap();
+        let stored: i64 = sqlx::query_scalar("SELECT expires_at FROM sessions WHERE id = ?")
+            .bind(&session_id)
+            .fetch_one(&server.state.db)
+            .await
+            .unwrap();
+        let (status, _, me) = server
+            .request("GET", "/api/auth/me", None, window.headers())
+            .await;
+        assert_eq!(status, StatusCode::OK, "{me}");
+        assert_eq!(me["sessionExpiresAt"].as_i64(), Some(stored));
+        let after: i64 = sqlx::query_scalar("SELECT expires_at FROM sessions WHERE id = ?")
+            .bind(&session_id)
+            .fetch_one(&server.state.db)
+            .await
+            .unwrap();
+        assert_eq!(after, stored, "use moved the end of a window session");
+    }
+
+    // Twelve hours after it opened it is over, whatever expires_at says.
+    sqlx::query(
+        "UPDATE sessions SET created_at = ?, last_seen_at = ?, expires_at = ? WHERE id = ?",
+    )
+    .bind(rast::db::now_ms() - 12 * hour - 1000)
+    .bind(rast::db::now_ms() - 1000)
+    .bind(rast::db::now_ms() + 24 * hour)
+    .bind(&session_id)
+    .execute(&server.state.db)
+    .await
+    .unwrap();
+    let (status, _, body) = server
+        .request("GET", "/api/auth/me", None, window.headers())
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+}
+
+/// One SMTP client connection, read a reply at a time.
+struct SmtpClient {
+    lines: tokio::io::Lines<tokio::io::BufReader<tokio::net::tcp::OwnedReadHalf>>,
+    write: tokio::net::tcp::OwnedWriteHalf,
+}
+
+impl SmtpClient {
+    async fn open(port: u16) -> (Self, String) {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        let stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let (read, write) = stream.into_split();
+        let mut client = Self {
+            lines: BufReader::new(read).lines(),
+            write,
+        };
+        let greeting = client.reply().await;
+        (client, greeting)
+    }
+
+    async fn reply(&mut self) -> String {
+        let mut text = String::new();
+        loop {
+            let Ok(Some(line)) = self.lines.next_line().await else {
+                return text;
+            };
+            text.push_str(&line);
+            text.push('\n');
+            if line.as_bytes().get(3) != Some(&b'-') {
+                return text;
+            }
+        }
+    }
+
+    async fn send(&mut self, text: &str) {
+        use tokio::io::AsyncWriteExt;
+        self.write.write_all(text.as_bytes()).await.unwrap();
+    }
+
+    async fn say(&mut self, command: &str) -> String {
+        self.send(&format!("{command}\r\n")).await;
+        self.reply().await
+    }
+
+    /// EHLO, MAIL and RCPT to dana@, then DATA: its reply.
+    async fn start_data(&mut self) -> String {
+        assert!(self.say("EHLO sender.invalid").await.starts_with("250"));
+        assert!(self
+            .say("MAIL FROM:<sari@sender.invalid>")
+            .await
+            .starts_with("250"));
+        assert!(self
+            .say("RCPT TO:<dana@lufria.tech>")
+            .await
+            .starts_with("250"));
+        self.say("DATA").await
+    }
+}
+
+/// Audit: src/mail/smtpd.rs:serve:data-buffer-aggregate-exhaustion
+/// Anonymous SMTP clients cannot hold 25 MiB message buffers in every one
+/// of the listener's sessions: only a few messages arrive at once, the
+/// others are asked to try again later (4xx) before they send anything.
+#[tokio::test]
+async fn smtp_messages_arriving_at_once_are_bounded() {
+    // smtpd::MAX_DATA_AT_ONCE
+    const AT_ONCE: usize = 4;
+    let server = TestServer::start().await;
+    let admin = mail_setup(&server).await;
+    let (status, _, body) = server
+        .request(
+            "PUT",
+            "/api/mail/admin/server",
+            Some(json!({"receive": true, "port": 0, "bind": "127.0.0.1", "hostname": "mail.lufria.tech"})),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let port = body["server"]["status"]["port"].as_u64().unwrap() as u16;
+
+    let mut held = Vec::new();
+    for n in 0..AT_ONCE {
+        let (mut client, _) = SmtpClient::open(port).await;
+        let reply = client.start_data().await;
+        assert!(reply.starts_with("354"), "{n}: {reply}");
+        client.send("Subject: held\r\n").await;
+        held.push(client);
+    }
+    let (mut extra, _) = SmtpClient::open(port).await;
+    let reply = extra.start_data().await;
+    assert!(reply.starts_with("452"), "{reply}");
+
+    // A finished message makes room again.
+    let mut first = held.remove(0);
+    first
+        .send("Message-ID: <held-0@sender.invalid>\r\n\r\nbody\r\n")
+        .await;
+    assert!(first.say(".").await.starts_with("250"));
+    let reply = extra.say("DATA").await;
+    assert!(reply.starts_with("354"), "{reply}");
+    extra
+        .send("Subject: next\r\nMessage-ID: <next@sender.invalid>\r\n\r\nbody\r\n")
+        .await;
+    assert!(extra.say(".").await.starts_with("250"));
+}
+
+/// Audit: src/mail/smtpd.rs:serve:data-buffer-aggregate-exhaustion
+/// (storage half). Anonymous mail never fills the data directory's disk:
+/// short of the reserve, SMTP says "try again later" before DATA and the
+/// other ways in store nothing.
+#[tokio::test]
+async fn mail_is_not_stored_when_the_disk_is_short_of_room() {
+    let server = TestServer::start().await;
+    let admin = mail_setup(&server).await;
+    let (status, _, body) = server
+        .request(
+            "PUT",
+            "/api/mail/admin/server",
+            Some(json!({"receive": true, "port": 0, "bind": "127.0.0.1", "hostname": "mail.lufria.tech"})),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let port = body["server"]["status"]["port"].as_u64().unwrap() as u16;
+    let (status, _, body) = server
+        .request(
+            "POST",
+            "/api/mail/admin/inbound/secret",
+            None,
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let secret = body["secret"].as_str().unwrap().to_string();
+    let stored = || async {
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM mail_messages")
+            .fetch_one(&server.state.db)
+            .await
+            .unwrap()
+    };
+    let before = stored().await;
+
+    // No file system has this much free.
+    server.state.mail.set_storage_reserve(Some(u64::MAX / 4));
+    let (mut client, _) = SmtpClient::open(port).await;
+    let reply = client.start_data().await;
+    assert!(reply.starts_with("452 4.3.1"), "{reply}");
+    let raw = b"From: Sari <sari@example.com>\r\nTo: dana@lufria.tech\r\nSubject: Full\r\nMessage-ID: <full-1@example.com>\r\n\r\nhi\r\n";
+    let (status, body) = post_inbound(
+        &server,
+        &secret,
+        "sari@example.com",
+        "dana@lufria.tech",
+        raw,
+    )
+    .await;
+    assert!(status.is_server_error(), "{status}: {body}");
+    assert_eq!(stored().await, before);
+
+    // With room again, mail comes in.
+    server.state.mail.set_storage_reserve(None);
+    let reply = client.say("DATA").await;
+    assert!(reply.starts_with("354"), "{reply}");
+    client
+        .send("Subject: room\r\nMessage-ID: <room@sender.invalid>\r\n\r\nbody\r\n")
+        .await;
+    assert!(client.say(".").await.starts_with("250"));
+    let (status, body) = post_inbound(
+        &server,
+        &secret,
+        "sari@example.com",
+        "dana@lufria.tech",
+        raw,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(stored().await, before + 2);
+}
+
+/// Audit: mail.thread.read.single-address-check
+/// A conversation shows only the messages of addresses the reader holds:
+/// a draft moved to the reader's own address does not keep a shared
+/// conversation open after the reader leaves that address.
+#[tokio::test]
+async fn conversations_show_only_held_addresses() {
+    let server = TestServer::start().await;
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    server.create_user("alice", USER_PASSWORD, Role::User).await;
+    server.create_user("bob", USER_PASSWORD, Role::User).await;
+    let admin = server.login("admin", ADMIN_PASSWORD).await;
+    let alice = server.login("alice", USER_PASSWORD).await;
+    let bob = server.login("bob", USER_PASSWORD).await;
+    let dev = mail_with_shared_address(&server, &admin, &[alice.user_id, bob.user_id]).await;
+    let bob_own: i64 =
+        sqlx::query_scalar("SELECT id FROM mail_addresses WHERE kind = 'personal' AND user_id = ?")
+            .bind(bob.user_id)
+            .fetch_one(&server.state.db)
+            .await
+            .unwrap();
+    let (status, _, body) = server
+        .request(
+            "POST",
+            "/api/mail/admin/inbound/secret",
+            None,
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let secret = body["secret"].as_str().unwrap().to_string();
+    // Dated ahead, so a draft made now sorts before it.
+    let date = (chrono::Utc::now() + chrono::Duration::hours(20)).to_rfc2822();
+    let raw = format!(
+        "From: Sari <sari@example.com>\r\nTo: dev@lufria.tech\r\nSubject: Salaries 2027\r\n\
+         Date: {date}\r\nMessage-ID: <salaries@example.com>\r\n\r\nCONFIDENTIAL-FIGURES\r\n"
+    );
+    let (status, body) = post_inbound(
+        &server,
+        &secret,
+        "sari@example.com",
+        "dev@lufria.tech",
+        raw.as_bytes(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let inbound = body["id"].as_i64().unwrap();
+
+    // bob drafts a reply from dev@, then moves the draft to his own address.
+    let (status, _, body) = server
+        .request(
+            "POST",
+            "/api/mail/drafts",
+            Some(json!({"from": dev, "to": ["sari@example.com"], "subject": "Re", "text": "x", "html": "", "replyTo": inbound})),
+            bob.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let draft = body["id"].as_i64().unwrap();
+    let (status, _, body) = server
+        .request(
+            "POST",
+            "/api/mail/drafts",
+            Some(json!({"draftId": draft, "from": bob_own, "to": ["sari@example.com"], "subject": "Re", "text": "x", "html": "", "replyTo": inbound})),
+            bob.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let thread: i64 = sqlx::query_scalar("SELECT thread_id FROM mail_messages WHERE id = ?")
+        .bind(inbound)
+        .fetch_one(&server.state.db)
+        .await
+        .unwrap();
+
+    // bob leaves dev@.
+    sqlx::query("DELETE FROM group_members WHERE user_id = ?")
+        .bind(bob.user_id)
+        .execute(&server.state.db)
+        .await
+        .unwrap();
+
+    let (status, _, body) = server
+        .request(
+            "GET",
+            &format!("/api/mail/threads/{thread}?folder=inbox"),
+            None,
+            bob.headers(),
+        )
+        .await;
+    assert!(
+        !body.to_string().contains("CONFIDENTIAL-FIGURES")
+            && !body.to_string().contains("Salaries 2027"),
+        "{status}: {body}"
+    );
+    let (_, _, body) = server
+        .request("GET", "/api/mail/threads?folder=inbox", None, bob.headers())
+        .await;
+    assert!(!body.to_string().contains("Salaries 2027"), "{body}");
+    // ... and leaves it unread for those who hold it.
+    let seen: bool = sqlx::query_scalar("SELECT seen FROM mail_messages WHERE id = ?")
+        .bind(inbound)
+        .fetch_one(&server.state.db)
+        .await
+        .unwrap();
+    assert!(!seen);
+
+    // alice still reads it.
+    let (status, _, body) = server
+        .request(
+            "GET",
+            &format!("/api/mail/threads/{thread}?folder=inbox"),
+            None,
+            alice.headers(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.to_string().contains("CONFIDENTIAL-FIGURES"), "{body}");
+}
+
+/// Audit: src/mail/smtpd.rs:check:dmarc-timeout-fail-open
+/// A sender cannot slip past DMARC by making its checks slow: many DKIM
+/// signatures are refused before any lookup, and checks that do not
+/// finish defer the message (451) instead of taking it unchecked.
+#[tokio::test]
+async fn smtp_checks_that_cannot_finish_never_let_mail_in_unchecked() {
+    let server = TestServer::start().await;
+    let admin = mail_setup(&server).await;
+    let (status, _, body) = server
+        .request(
+            "PUT",
+            "/api/mail/admin/server",
+            Some(json!({"receive": true, "port": 0, "bind": "127.0.0.1", "hostname": "mail.lufria.tech"})),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let port = body["server"]["status"]["port"].as_u64().unwrap() as u16;
+    let stored = || async {
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM mail_messages")
+            .fetch_one(&server.state.db)
+            .await
+            .unwrap()
+    };
+    let before = stored().await;
+
+    // Twenty signatures, each a lookup in the sender's DNS.
+    let (mut client, _) = SmtpClient::open(port).await;
+    assert!(client.start_data().await.starts_with("354"));
+    let mut message = String::new();
+    for n in 0..20 {
+        message.push_str(&format!(
+            "DKIM-Signature: v=1; a=rsa-sha256; d=sender.invalid; s=s{n}; h=from; bh=AAAA; b=AAAA\r\n"
+        ));
+    }
+    message.push_str("From: <ceo@sender.invalid>\r\nSubject: wire\r\nMessage-ID: <dkim@sender.invalid>\r\n\r\npay\r\n");
+    client.send(&message).await;
+    let reply = client.say(".").await;
+    assert!(reply.starts_with("550 5.7.1"), "{reply}");
+
+    // Checks that run out of time defer the message.
+    server
+        .state
+        .mail
+        .set_check_timeout(Some(std::time::Duration::ZERO));
+    let (mut client, _) = SmtpClient::open(port).await;
+    assert!(client.start_data().await.starts_with("354"));
+    client
+        .send("From: <ceo@sender.invalid>\r\nSubject: slow\r\nMessage-ID: <slow@sender.invalid>\r\n\r\nhi\r\n")
+        .await;
+    let reply = client.say(".").await;
+    assert!(reply.starts_with("451"), "{reply}");
+    assert_eq!(stored().await, before);
+}
+
+/// Audit: src/api/auth.rs:change-password:unthrottled-current-password-check
+/// A signed-in session cannot guess the account's password without limit
+/// through the password change: the guesses count against the account's
+/// sign-in attempts.
+#[tokio::test]
+async fn password_change_guesses_are_limited() {
+    let server = TestServer::start().await;
+    server.create_user("alice", USER_PASSWORD, Role::User).await;
+    let alice = server.login("alice", USER_PASSWORD).await;
+    let change =
+        |current: &str| json!({"currentPassword": current, "newPassword": "a-new-long-password-1"});
+    for n in 0..10 {
+        let (status, _, body) = server
+            .request(
+                "POST",
+                "/api/auth/password",
+                Some(change(&format!("guess-{n}"))),
+                alice.headers_with_csrf(),
+            )
+            .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{n}: {body}");
+    }
+    // Even the right password waits now.
+    let (status, _, body) = server
+        .request(
+            "POST",
+            "/api/auth/password",
+            Some(change(USER_PASSWORD)),
+            alice.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+}
+
+/// Audit: src/api/studio.rs:handle_deployed:owner-deactivation-not-revoked
+/// A Studio project runs and is served only while its owner is an active
+/// administrator: demoting or deactivating the owner stops and undeploys
+/// it, and a project whose owner lost those rights any other way is not
+/// served.
+#[tokio::test]
+async fn studio_apps_end_with_their_owners_rights() {
+    let server = TestServer::start().await;
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    server.create_user("ops", ADMIN_PASSWORD, Role::Admin).await;
+    server.create_user("dev", ADMIN_PASSWORD, Role::Admin).await;
+    let admin = server.login("admin", ADMIN_PASSWORD).await;
+    let deploy = |owner: &'static str| {
+        let server = &server;
+        async move {
+            let session = server.login(owner, ADMIN_PASSWORD).await;
+            let site = server.state.storage.homes_root.join(owner).join("site");
+            std::fs::create_dir_all(&site).unwrap();
+            std::fs::write(site.join("index.html"), format!("<p>{owner} app</p>")).unwrap();
+            let (status, _, body) = server
+                .request(
+                    "POST",
+                    "/api/studio/projects",
+                    Some(json!({"name": owner, "folder": "/site", "mode": "static"})),
+                    session.headers_with_csrf(),
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let id = body["project"]["id"].as_str().unwrap().to_string();
+            let (status, _, body) = server
+                .request(
+                    "PATCH",
+                    &format!("/api/studio/projects/{id}"),
+                    Some(json!({"visibility": "public"})),
+                    session.headers_with_csrf(),
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let (status, _, body) = server
+                .request(
+                    "POST",
+                    &format!("/api/studio/projects/{id}/deploy"),
+                    None,
+                    session.headers_with_csrf(),
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let slug: String = sqlx::query_scalar("SELECT slug FROM sandbox_projects WHERE id = ?")
+                .bind(&id)
+                .fetch_one(&server.state.db)
+                .await
+                .unwrap();
+            let (status, _, body) = server
+                .request("GET", &format!("/app/{slug}/"), None, HeaderMap::new())
+                .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            (id, slug)
+        }
+    };
+    let (ops_project, ops_slug) = deploy("ops").await;
+    let (_, dev_slug) = deploy("dev").await;
+
+    // Demoted in Control Panel: stopped and undeployed.
+    let ops = server.user_id("ops").await;
+    let (status, _, body) = server
+        .request(
+            "PATCH",
+            &format!("/api/users/{ops}"),
+            Some(json!({"role": "user"})),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, _, _) = server
+        .request("GET", &format!("/app/{ops_slug}/"), None, HeaderMap::new())
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let deployed: bool = sqlx::query_scalar("SELECT deployed FROM sandbox_projects WHERE id = ?")
+        .bind(&ops_project)
+        .fetch_one(&server.state.db)
+        .await
+        .unwrap();
+    assert!(!deployed);
+
+    // Rights lost another way (an older RAST, the CLI): not served either.
+    sqlx::query("UPDATE users SET active = 0 WHERE username = 'dev'")
+        .execute(&server.state.db)
+        .await
+        .unwrap();
+    let (status, _, _) = server
+        .request("GET", &format!("/app/{dev_slug}/"), None, HeaderMap::new())
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+/// Audit: src/apphost/host_api.rs:files-bytes-resolved-path-reopen
+/// An account that swaps a file of its own for a link while an app reads
+/// it through the host never gets the link's target: the host reads the
+/// file it checked, through one descriptor that follows no link.
+#[tokio::test]
+async fn host_api_bytes_never_follow_a_swapped_link() {
+    let server = TestServer::start().await;
+    server.create_user("alice", USER_PASSWORD, Role::User).await;
+    let id = server.user_id("alice").await;
+    let host = rast::apphost::host_api::routes().with_state(server.state.clone());
+    let home = server.state.storage.homes_root.join("alice");
+    std::fs::create_dir_all(home.join("docs")).unwrap();
+    let secret = server
+        .state
+        .storage
+        .homes_root
+        .parent()
+        .unwrap()
+        .join("not-alices.txt");
+    std::fs::write(&secret, b"SECRET OUTSIDE ALICE'S FILES").unwrap();
+    let target = home.join("docs/swap.txt");
+    std::fs::write(&target, b"alice's own text").unwrap();
+
+    // Alice (say, in a sandbox shell) flips the name between her file and
+    // a link to the secret, as fast as she can.
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flipper = {
+        let stop = stop.clone();
+        let (target, secret) = (target.clone(), secret.clone());
+        let docs = home.join("docs");
+        std::thread::spawn(move || {
+            let (file, link) = (docs.join(".file"), docs.join(".link"));
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                let _ = std::fs::write(&file, b"alice's own text");
+                let _ = std::fs::rename(&file, &target);
+                let _ = std::os::unix::fs::symlink(&secret, &link);
+                let _ = std::fs::rename(&link, &target);
+            }
+            let _ = std::fs::remove_file(&link);
+        })
+    };
+    let read = |host: axum::Router| async move {
+        let request = Request::builder()
+            .method("POST")
+            .uri("/v1/files/bytes")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({"userId": id, "path": "/docs/swap.txt"}).to_string(),
+            ))
+            .unwrap();
+        let response = host.oneshot(request).await.unwrap();
+        let status = response.status();
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        (status, body.to_vec())
+    };
+    let mut leaked = 0;
+    for _ in 0..3000 {
+        let (_, body) = read(host.clone()).await;
+        if body.windows(6).any(|w| w == b"SECRET") {
+            leaked += 1;
+        }
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    flipper.join().unwrap();
+    assert_eq!(leaked, 0, "the link's target came back {leaked} times");
+    // Once the name holds her file again, it reads as before.
+    std::fs::remove_file(&target).unwrap();
+    std::fs::write(&target, b"alice's own text").unwrap();
+    let (status, body) = read(host.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, b"alice's own text");
+}
+
+/// Audit: storage/shares/create-reuses-live-container
+/// A new shared folder never takes the folder of a live one: renaming
+/// "Team" to "Old Team" and creating a new "Team" gives the new share its
+/// own, empty folder, so the new members never see the old share's files.
+#[tokio::test]
+async fn a_new_share_never_takes_a_live_shares_folder() {
+    let server = TestServer::start().await;
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    let admin = server.login("admin", ADMIN_PASSWORD).await;
+    let team = create_share(&server, &admin, "Team").await;
+    let team_id = team["id"].as_str().unwrap().to_string();
+    let container = |id: String| {
+        let server = &server;
+        async move {
+            let path: String = sqlx::query_scalar("SELECT container_path FROM shares WHERE id = ?")
+                .bind(id)
+                .fetch_one(&server.state.db)
+                .await
+                .unwrap();
+            server.state.storage.shared_container_dir(&path)
+        }
+    };
+    let old_dir = container(team_id.clone()).await;
+    std::fs::write(old_dir.join("salaries.txt"), b"private").unwrap();
+    let (status, _, body) = server
+        .request(
+            "PATCH",
+            &format!("/api/shares/{team_id}"),
+            Some(json!({"name": "Old Team"})),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let new_team = create_share(&server, &admin, "Team").await;
+    let new_dir = container(new_team["id"].as_str().unwrap().to_string()).await;
+    assert_ne!(new_dir, old_dir);
+    assert!(!new_dir.join("salaries.txt").exists());
+    assert!(old_dir.join("salaries.txt").exists());
+    assert_eq!(new_team["name"], "Team");
+}
+
+/// Audit: src/api/events.rs:session-revoked-stream-not-closed
+/// Once the event stream tells a browser its session ended, the stream
+/// ends too: nothing published for the account afterwards reaches it.
+#[tokio::test]
+async fn the_event_stream_ends_with_its_session() {
+    use http_body_util::BodyExt;
+    let server = TestServer::start().await;
+    server.create_user("alice", USER_PASSWORD, Role::User).await;
+    let alice = server.login("alice", USER_PASSWORD).await;
+    let request = Request::builder()
+        .method("GET")
+        .uri("/api/events")
+        .header(
+            header::COOKIE,
+            alice.cookie.parse::<axum::http::HeaderValue>().unwrap(),
+        )
+        .body(Body::empty())
+        .unwrap();
+    let response = server.app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body();
+    // Read until `want` shows up; `None` when the stream ended first.
+    async fn read_until(
+        body: &mut Body,
+        want: &str,
+        within: std::time::Duration,
+    ) -> Option<String> {
+        let mut text = String::new();
+        let deadline = tokio::time::Instant::now() + within;
+        while !text.contains(want) {
+            match tokio::time::timeout_at(deadline, body.frame()).await {
+                Ok(Some(Ok(frame))) => {
+                    if let Ok(data) = frame.into_data() {
+                        text.push_str(&String::from_utf8_lossy(&data));
+                    }
+                }
+                Ok(Some(Err(_))) | Ok(None) => return None,
+                Err(_) => panic!("no {want:?} within {within:?}: {text}"),
+            }
+        }
+        Some(text)
+    }
+    read_until(&mut body, "event: hello", std::time::Duration::from_secs(5))
+        .await
+        .expect("hello");
+
+    let (status, _, _) = server
+        .request("POST", "/api/auth/logout", None, alice.headers_with_csrf())
+        .await;
+    assert!(status.is_success());
+    // The stream looks at its session every 20 s.
+    read_until(
+        &mut body,
+        "event: session.revoked",
+        std::time::Duration::from_secs(30),
+    )
+    .await
+    .expect("session.revoked");
+
+    server.state.events.publish_user(
+        "user.changed",
+        alice.user_id,
+        json!({"userId": alice.user_id, "event": "after-revocation"}),
+    );
+    let mut rest = String::new();
+    let ended = loop {
+        match tokio::time::timeout(std::time::Duration::from_secs(3), body.frame()).await {
+            Ok(Some(Ok(frame))) => {
+                if let Ok(data) = frame.into_data() {
+                    rest.push_str(&String::from_utf8_lossy(&data));
+                }
+            }
+            Ok(Some(Err(_))) | Ok(None) => break true,
+            Err(_) => break false,
+        }
+    };
+    assert!(!rest.contains("after-revocation"), "{rest}");
+    assert!(ended, "the stream stayed open: {rest}");
+}
+
+/// Audit: src/api/auth.rs:login:success-resets-ip-limiter
+/// Audit: src/security/autoblock.rs:signed_in-address-failure-budget-reset
+/// Someone with an account of their own cannot wipe their address's failed
+/// sign-ins by signing in between guesses: neither the per-address limit
+/// nor Auto Block forgets the failures.
+#[tokio::test]
+async fn signing_in_never_forgives_an_addresss_failures() {
+    let server = TestServer::start().await;
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    server
+        .create_user("mallory", USER_PASSWORD, Role::User)
+        .await;
+    let admin = server.login("admin", ADMIN_PASSWORD).await;
+    let sign_in = |from: &'static str, username: String, password: &'static str| {
+        let server = &server;
+        async move {
+            let mut headers = HeaderMap::new();
+            headers.insert("x-forwarded-for", from.parse().unwrap());
+            let (status, _, _) = server
+                .request(
+                    "POST",
+                    "/api/auth/login",
+                    Some(json!({"username": username, "password": password})),
+                    headers,
+                )
+                .await;
+            status
+        }
+    };
+
+    // The per-address limit (10 tries in 5 minutes).
+    let a = "198.51.100.20";
+    for n in 0..9 {
+        let status = sign_in(a, format!("ghost{n}"), "guess").await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{n}");
+    }
+    assert_eq!(
+        sign_in(a, "mallory".into(), USER_PASSWORD).await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        sign_in(a, "ghost9".into(), "guess").await,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        sign_in(a, "ghost10".into(), "guess").await,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+
+    // Auto Block after 3 failures.
+    let (status, _, body) = server
+        .request(
+            "PUT",
+            "/api/security/policy",
+            Some(json!({"autoBlock": true, "blockAttempts": 3})),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let b = "198.51.100.21";
+    for n in 0..2 {
+        assert_eq!(
+            sign_in(b, format!("ghost{n}"), "guess").await,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    assert_eq!(
+        sign_in(b, "mallory".into(), USER_PASSWORD).await,
+        StatusCode::OK
+    );
+    sign_in(b, "ghost2".into(), "guess").await;
+    // (The block itself is answered by a layer that reads the connection's
+    // address, which these in-process requests do not carry.)
+    let blocked = rast::security::autoblock::is_blocked(b.parse().unwrap());
+    let (status, _, body) = server
+        .request(
+            "PUT",
+            "/api/security/policy",
+            Some(json!({"autoBlock": false})),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(blocked, "three failures from {b} must block it");
+}
+
+/// Audit: src/api/mail.rs:thread:state-changing-get-bypasses-csrf
+/// Another site that sends the reader to a conversation (a link, a new
+/// window) does not mark it read; RAST's own page and API clients do.
+#[tokio::test]
+async fn only_rast_itself_marks_a_conversation_read() {
+    let server = TestServer::start().await;
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    server.create_user("alice", USER_PASSWORD, Role::User).await;
+    let admin = server.login("admin", ADMIN_PASSWORD).await;
+    let alice = server.login("alice", USER_PASSWORD).await;
+    mail_with_shared_address(&server, &admin, &[alice.user_id]).await;
+    let (status, _, body) = server
+        .request(
+            "POST",
+            "/api/mail/admin/inbound/secret",
+            None,
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let secret = body["secret"].as_str().unwrap().to_string();
+    let raw = "From: Sari <sari@example.com>\r\nTo: dev@lufria.tech\r\nSubject: Hello\r\n\
+               Message-ID: <hello@example.com>\r\n\r\nhi\r\n";
+    let (status, body) = post_inbound(
+        &server,
+        &secret,
+        "sari@example.com",
+        "dev@lufria.tech",
+        raw.as_bytes(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let message = body["id"].as_i64().unwrap();
+    let (thread, seen): (i64, bool) =
+        sqlx::query_as("SELECT thread_id, seen FROM mail_messages WHERE id = ?")
+            .bind(message)
+            .fetch_one(&server.state.db)
+            .await
+            .unwrap();
+    assert!(!seen);
+    let open = |site: Option<&'static str>| {
+        let server = &server;
+        let mut headers = alice.headers();
+        if let Some(site) = site {
+            headers.insert("sec-fetch-site", site.parse().unwrap());
+        }
+        async move {
+            let (status, _, body) = server
+                .request(
+                    "GET",
+                    &format!("/api/mail/threads/{thread}?folder=inbox"),
+                    None,
+                    headers,
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            sqlx::query_scalar::<_, bool>("SELECT seen FROM mail_messages WHERE id = ?")
+                .bind(message)
+                .fetch_one(&server.state.db)
+                .await
+                .unwrap()
+        }
+    };
+    assert!(
+        !open(Some("cross-site")).await,
+        "a cross-site visit marked it read"
+    );
+    assert!(
+        !open(Some("same-site")).await,
+        "a sibling site marked it read"
+    );
+    assert!(
+        open(Some("same-origin")).await,
+        "RAST's own page marks it read"
+    );
+    sqlx::query("UPDATE mail_messages SET seen = 0 WHERE id = ?")
+        .bind(message)
+        .execute(&server.state.db)
+        .await
+        .unwrap();
+    assert!(open(None).await, "an API client marks it read");
+}
+
+/// Audit: src/api/auth.rs:login:account-wide-lockout (#13, owner decision B3)
+/// Wrong passwords lock a name from the address they came from, not
+/// everywhere: five failures from someone else's address never lock the
+/// owner out. Only failures count; guessing from many addresses still meets
+/// the per-account limit; and every answer is the same whether or not the
+/// name has an account (or the account is disabled).
+#[tokio::test]
+async fn failed_sign_ins_lock_only_their_own_address() {
+    let server = TestServer::start().await;
+    server.create_user("sari", USER_PASSWORD, Role::User).await;
+    server.create_user("budi", USER_PASSWORD, Role::User).await;
+    sqlx::query("UPDATE users SET active = 0 WHERE username = 'budi'")
+        .execute(&server.state.db)
+        .await
+        .unwrap();
+    let sign_in = |from: String, username: &'static str, password: &'static str| {
+        let server = &server;
+        async move {
+            let mut headers = HeaderMap::new();
+            headers.insert("x-forwarded-for", from.parse().unwrap());
+            let (status, _, body) = server
+                .request(
+                    "POST",
+                    "/api/auth/login",
+                    Some(json!({"username": username, "password": password})),
+                    headers,
+                )
+                .await;
+            (status, body["error"]["message"].clone())
+        }
+    };
+    let answers = |from: &'static str, username: &'static str, password: &'static str| {
+        let sign_in = &sign_in;
+        async move {
+            let mut out = Vec::new();
+            for _ in 0..6 {
+                out.push(sign_in(from.into(), username, password).await);
+            }
+            out
+        }
+    };
+
+    // Five wrong passwords from the attacker's address lock "sari" there:
+    // the fifth answers 429, and so does the next try, even a right one.
+    let attacker = answers("198.51.100.40", "sari", "guess").await;
+    let statuses: Vec<StatusCode> = attacker.iter().map(|(s, _)| *s).collect();
+    assert_eq!(
+        statuses,
+        [
+            StatusCode::UNAUTHORIZED,
+            StatusCode::UNAUTHORIZED,
+            StatusCode::UNAUTHORIZED,
+            StatusCode::UNAUTHORIZED,
+            StatusCode::TOO_MANY_REQUESTS,
+            StatusCode::TOO_MANY_REQUESTS,
+        ],
+        "{attacker:?}"
+    );
+    assert_eq!(
+        sign_in("198.51.100.40".into(), "sari", USER_PASSWORD)
+            .await
+            .0,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    // The owner, from her own address, signs in with her password.
+    let (status, message) = sign_in("198.51.100.41".into(), "sari", USER_PASSWORD).await;
+    assert_eq!(status, StatusCode::OK, "{message}");
+
+    // A name without an account, and a disabled account, answer exactly
+    // the same way to the same wrong passwords.
+    assert_eq!(answers("198.51.100.42", "nobody", "guess").await, attacker);
+    assert_eq!(answers("198.51.100.43", "budi", "guess").await, attacker);
+    // (Only the right password learns that an account is disabled.)
+    let (status, message) = sign_in("198.51.100.44".into(), "budi", USER_PASSWORD).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(message, "account is disabled");
+
+    // Guessing from many addresses: one try each never locks an address,
+    // but the per-account limit (10 tries in 15 minutes) answers 429 from
+    // the eleventh, for a real account and an unknown name alike.
+    for username in ["sari", "nobody-else"] {
+        for n in 0..10 {
+            let (status, _) = sign_in(format!("203.0.113.{n}"), username, "guess").await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{username} {n}");
+        }
+        let (status, message) = sign_in("203.0.113.99".into(), username, USER_PASSWORD).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{username}");
+        assert_eq!(
+            message, "too many login attempts for this account, try again later",
+            "{username}"
+        );
+    }
+}
+
+/// Audit: studio/serve.rs:public_dir_symlink_escape (#38)
+/// A project's public folder is served only when it resolves inside the
+/// project: a `publicDir` that is a link to somewhere else publishes nothing
+/// from there on the anonymous /app route.
+#[tokio::test]
+async fn a_studio_public_folder_stays_inside_its_project() {
+    let server = TestServer::start().await;
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    let session = server.login("admin", ADMIN_PASSWORD).await;
+    let home = server.state.storage.homes_root.join("admin");
+    let site = home.join("site");
+    let private = home.join("private");
+    std::fs::create_dir_all(site.join("www")).unwrap();
+    std::fs::create_dir_all(&private).unwrap();
+    std::fs::write(site.join("www/index.html"), "<p>public</p>").unwrap();
+    std::fs::write(private.join("index.html"), "<p>private page</p>").unwrap();
+    std::fs::write(private.join("secret.txt"), "private bytes").unwrap();
+    std::os::unix::fs::symlink(&private, site.join("dist")).unwrap();
+
+    let publish = |name: &'static str, public_dir: &'static str| {
+        let (server, session) = (&server, &session);
+        async move {
+            let (status, _, body) = server
+                .request(
+                    "POST",
+                    "/api/studio/projects",
+                    Some(json!({
+                        "name": name,
+                        "folder": "/site",
+                        "mode": "static",
+                        "publicDir": public_dir,
+                        "visibility": "public",
+                    })),
+                    session.headers_with_csrf(),
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let id = body["project"]["id"].as_str().unwrap().to_string();
+            let (status, _, body) = server
+                .request(
+                    "POST",
+                    &format!("/api/studio/projects/{id}/deploy"),
+                    None,
+                    session.headers_with_csrf(),
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let slug: String = sqlx::query_scalar("SELECT slug FROM sandbox_projects WHERE id = ?")
+                .bind(&id)
+                .fetch_one(&server.state.db)
+                .await
+                .unwrap();
+            slug
+        }
+    };
+
+    // A real folder inside the project: served.
+    let www = publish("www", "www").await;
+    let (status, _, body) = server
+        .request("GET", &format!("/app/{www}/"), None, HeaderMap::new())
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // A link out of the project: nothing from its target.
+    let dist = publish("dist", "dist").await;
+    for path in ["", "index.html", "secret.txt"] {
+        let (status, _, body) = server
+            .request(
+                "GET",
+                &format!("/app/{dist}/{path}"),
+                None,
+                HeaderMap::new(),
+            )
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}: {body}");
+        assert!(!body.to_string().contains("private"), "{path}: {body}");
+    }
+
+    // Inside the project, an index.html that links out: neither the page
+    // nor the fallback for app routes serves its target.
+    std::fs::create_dir_all(site.join("spa")).unwrap();
+    std::os::unix::fs::symlink(private.join("secret.txt"), site.join("spa/index.html")).unwrap();
+    let spa = publish("spa", "spa").await;
+    for path in ["", "index.html", "some/app/route"] {
+        let (status, _, body) = server
+            .request("GET", &format!("/app/{spa}/{path}"), None, HeaderMap::new())
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}: {body}");
+        assert!(!body.to_string().contains("private"), "{path}: {body}");
     }
 }

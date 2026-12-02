@@ -251,12 +251,22 @@ impl SandboxLauncher {
         (bin.is_dir() && runtimes.is_dir()).then_some((bin, runtimes))
     }
 
+    /// Imported (third-party) packages' shims: appended to the sandbox's
+    /// PATH, after the image's own commands (see `packages::shell::script`).
+    fn imported_bin(&self) -> Option<PathBuf> {
+        let dir = self
+            .packages_dir
+            .join(crate::packages::install::IMPORTED_BIN);
+        (self.runtimes().is_some() && dir.is_dir()).then_some(dir)
+    }
+
     /// Make sure the account's container runs, made as it should be now.
     async fn ensure_container(&self, owner: i64, home: &Home) -> Result<String, Refusal> {
         let _one_at_a_time = self.starting.lock().await;
         let name = format!("{CONTAINER_PREFIX}{owner}");
         let identity = self.write_identity(owner, home)?;
         let runtimes = self.runtimes();
+        let imported = self.imported_bin();
         let mut spec = Sha256::new();
         for part in [
             self.image.clone(),
@@ -264,7 +274,7 @@ impl SandboxLauncher {
             format!("{}:{}:{}", home.name, home.uid, home.gid),
             format!("{MEMORY_MB}/{CPUS}/{PIDS}/{TMP_MB}/tmp-exec"),
             identity.display().to_string(),
-            format!("{runtimes:?}"),
+            format!("{runtimes:?}/{imported:?}"),
         ] {
             spec.update(part.as_bytes());
             spec.update([0]);
@@ -354,6 +364,9 @@ impl SandboxLauncher {
             mounts.push(mount(bin, bin, true));
             mounts.push(mount(runtimes, runtimes, true));
         }
+        if let Some(imported) = &imported {
+            mounts.push(mount(imported, imported, true));
+        }
         for spec in mounts {
             run.push("--mount".into());
             run.push(spec);
@@ -432,6 +445,11 @@ impl SandboxLauncher {
         if let Some((bin, _)) = self.runtimes() {
             let mut env = OsString::from("RAST_PACKAGES_BIN=");
             env.push(bin);
+            command.arg("-e").arg(env);
+        }
+        if let Some(imported) = self.imported_bin() {
+            let mut env = OsString::from("RAST_PACKAGES_IMPORTED_BIN=");
+            env.push(imported);
             command.arg("-e").arg(env);
         }
         Ok((command, container))

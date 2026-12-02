@@ -78,6 +78,28 @@ pub struct App {
 }
 
 impl App {
+    /// An installed app as the host API sees it, with no server started:
+    /// for tests that call host API routes directly.
+    #[doc(hidden)]
+    pub fn for_tests(app_id: &str, spec: AppSpec, dir: PathBuf) -> Arc<App> {
+        let (stop, _) = watch::channel(false);
+        Arc::new(App {
+            dir,
+            app_id: app_id.to_string(),
+            package_id: app_id.to_string(),
+            name: app_id.to_string(),
+            description: String::new(),
+            icon: None,
+            version: "1.0.0".into(),
+            revision: 1,
+            root: PathBuf::new(),
+            spec,
+            token: new_token(),
+            stop,
+            status: Mutex::new(ServerStatus::default()),
+        })
+    }
+
     pub fn app_socket(&self) -> PathBuf {
         self.dir.join("app.sock")
     }
@@ -149,6 +171,15 @@ impl AppHost {
             .values()
             .cloned()
             .collect()
+    }
+
+    /// Run `app` as if installed (no server started): for tests.
+    #[doc(hidden)]
+    pub fn insert_for_tests(&self, app: Arc<App>) {
+        self.apps
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(app.app_id.clone(), app);
     }
 
     pub fn get(&self, app_id: &str) -> Option<Arc<App>> {

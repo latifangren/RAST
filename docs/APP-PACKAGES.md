@@ -134,8 +134,8 @@ account's storage of a web page app (`/v1/users/{id}/webstorage/{appId}/…`,
 the same as the account's own `/api/webstorage/{appId}/…`).
 
 `hostApi` 3 adds windows of RAST's own window code on the server (RAST AI
-works in Code Editor, File Station and every other app there): a session
-of an account for such a window (`POST /v1/users/{id}/window-sessions`, 12
+works in File Station and the other apps there; `hostApi` 8 limits which):
+a session of an account for such a window (`POST /v1/users/{id}/window-sessions`, 12
 hours at most, shown in the account's Sessions as "RAST app window on the
 server" and in the audit log as `auth.window_session`; `DELETE
 /v1/users/{id}/window-sessions/{sessionId}` ends it), and each app's
@@ -179,6 +179,22 @@ administrator turns it on in Control Panel → Groups: the group gets a
 shared folder every member reads and writes, first in their File Station.
 RAST AI gives such a group a space of its own whose chats every member
 shares.
+
+`hostApi` 8 binds and scopes the window sessions of `hostApi` 3. The
+request names the window's app (`{"app": "files"}`; 400 without it): File
+Station, Mail, Resource Monitor or Activity Logs, which the account may
+open now. Control Panel, Terminal, Sandbox Studio, Backup, App Center and
+Docker never get one (403). The account must first allow the calling app
+to open that app's windows, from its own signed-in session with its
+password (and its 2FA code when 2FA is on): Control Panel → Profile → Apps
+that open windows as you; until then the answer is 403 with code
+`consent_required`. Consent for one app opens no other app. The session
+reaches only that app's routes, plus `GET /api/auth/me`, `/api/events`
+(that app's events only), `/api/appearance` and `/api/appfiles`; every
+other route answers 403. It lasts 12 hours from its start and is never
+extended; withdrawing the consent, a change of the account's role, its
+access to the app or the calling app ends it at once. Window sessions
+opened before `hostApi` 8 end with the upgrade.
 
 ## Window SDK v1
 

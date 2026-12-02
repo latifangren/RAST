@@ -205,7 +205,7 @@ async fn overview(State(state): State<AppState>, user: AuthUser) -> AppResult<Js
     }
     let addresses = mail::holdings(&state.db, user.id).await?;
     let ids: Vec<i64> = addresses.iter().map(|a| a.id).collect();
-    let counts = store::counts(&state.db, &ids).await?;
+    let counts = store::counts(&state.db, user.id, &ids).await?;
     let mut list = Vec::new();
     for address in &addresses {
         list.push(json!({
@@ -297,22 +297,31 @@ struct ThreadQuery {
 }
 
 /// GET /api/mail/threads/{id}?folder= — a conversation (now read).
+/// Whether a GET came from RAST's own page, a typed address or an API
+/// client, not from another site (a link or a window it opened): only those
+/// change state such as the read mark. Browsers say so in `Sec-Fetch-Site`.
+fn from_rast_itself(headers: &HeaderMap) -> bool {
+    match headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
+        None => true,
+        Some(site) => site.eq_ignore_ascii_case("same-origin") || site.eq_ignore_ascii_case("none"),
+    }
+}
+
 async fn thread(
     State(state): State<AppState>,
     user: AuthUser,
+    headers: HeaderMap,
     Path(id): Path<i64>,
     Query(query): Query<ThreadQuery>,
 ) -> AppResult<Json<Value>> {
     let view = view_of(query.folder.as_deref())?;
-    let rows = store::thread(&state.db, id, view).await?;
+    let held = boxes(&state, &user, None).await?;
+    let rows = store::thread(&state.db, id, view, user.id, &held).await?;
     let first = rows
         .first()
         .ok_or(AppError::NotFound("conversation not found"))?;
-    mail::held(&state.db, user.id, first.address_id)
-        .await
-        .map_err(|_| AppError::NotFound("conversation not found"))?;
     let unread: Vec<i64> = rows.iter().filter(|r| !r.seen).map(|r| r.id).collect();
-    if !unread.is_empty() {
+    if !unread.is_empty() && from_rast_itself(&headers) {
         sqlx::query(
             "UPDATE mail_messages SET seen = 1 WHERE id IN (SELECT value FROM json_each(?))",
         )
@@ -353,21 +362,17 @@ async fn action(
     Json(body): Json<ActionBody>,
 ) -> AppResult<Json<Value>> {
     let view = view_of(body.folder.as_deref())?;
+    let held = boxes(&state, &user, None).await?;
     let mut rows = Vec::new();
     for id in body.thread_ids.iter().take(500) {
-        rows.extend(store::thread(&state.db, *id, view).await?);
+        rows.extend(store::thread(&state.db, *id, view, user.id, &held).await?);
     }
     for id in body.ids.iter().take(500) {
         if let Some(row) = store::row(&state.db, *id).await? {
             rows.push(row);
         }
     }
-    let held: Vec<i64> = mail::holdings(&state.db, user.id)
-        .await?
-        .into_iter()
-        .map(|a| a.id)
-        .collect();
-    rows.retain(|row| held.contains(&row.address_id));
+    rows.retain(|row| held.contains(&row.address_id) && row.visible_to(user.id));
     rows.sort_by_key(|row| row.id);
     rows.dedup_by_key(|row| row.id);
     if rows.is_empty() {
@@ -621,9 +626,12 @@ async fn attachment(
 ) -> AppResult<Response> {
     let row = store::held_row(&state.db, user.id, id).await?;
     let raw = store::read_raw(&state, &row).await?;
-    let (name, media_type, bytes) =
+    // The sender's type is left out: as `application/octet-stream` (with
+    // `nosniff`) an attachment is only ever a download, never a script,
+    // style or page that runs on RAST's origin.
+    let (name, _sender_type, bytes) =
         store::attachment(&raw, index).ok_or(AppError::NotFound("attachment not found"))?;
-    Ok(download(&name, &media_type, bytes))
+    Ok(download(&name, "application/octet-stream", bytes))
 }
 
 /// POST /api/mail/messages/{id}/retry — send a message that failed again.

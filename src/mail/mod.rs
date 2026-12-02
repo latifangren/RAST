@@ -27,6 +27,7 @@ pub mod fetch;
 pub mod hooks;
 pub mod inbound;
 pub mod outbox;
+pub mod safe_html;
 pub mod send;
 pub mod smtpd;
 pub mod store;
@@ -83,6 +84,8 @@ struct RuntimeInner {
     smtpd: Mutex<smtpd::Listener>,
     resolver: OnceLock<Option<mail_auth::MessageAuthenticator>>,
     direct_override: Mutex<Option<(String, u16)>>,
+    storage_reserve: Mutex<Option<u64>>,
+    check_timeout: Mutex<Option<std::time::Duration>>,
 }
 
 impl Runtime {
@@ -142,6 +145,69 @@ impl Runtime {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
     }
+
+    /// Tests: the free space Mail leaves ([`STORAGE_RESERVE`] otherwise).
+    pub fn set_storage_reserve(&self, bytes: Option<u64>) {
+        *self
+            .inner
+            .storage_reserve
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = bytes;
+    }
+
+    /// Tests: how long the SMTP server's sender checks may take
+    /// (`smtpd::CHECK_TIMEOUT` otherwise).
+    pub fn set_check_timeout(&self, timeout: Option<std::time::Duration>) {
+        *self
+            .inner
+            .check_timeout
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = timeout;
+    }
+
+    pub(crate) fn check_timeout(&self) -> Option<std::time::Duration> {
+        *self
+            .inner
+            .check_timeout
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn storage_reserve(&self) -> u64 {
+        self.inner
+            .storage_reserve
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or(STORAGE_RESERVE)
+    }
+}
+
+/// Free space Mail leaves on the data directory's file system: a message is
+/// stored only when at least this much stays free after it (the database,
+/// sessions, backups and the rest of RAST need room too). Inbound mail is
+/// anonymous, so without it anyone could fill the disk.
+pub const STORAGE_RESERVE: u64 = 512 * 1024 * 1024;
+
+/// Whether `bytes` more of mail fit on the data directory's file system,
+/// leaving [`STORAGE_RESERVE`]. An unknown amount of free space counts as
+/// room.
+pub fn has_room(state: &AppState, bytes: u64) -> bool {
+    match available_space(&state.config.data_dir) {
+        Some(free) => free >= bytes.saturating_add(state.mail.storage_reserve()),
+        None => true,
+    }
+}
+
+/// Bytes available to RAST on the file system holding `path`.
+fn available_space(path: &std::path::Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    // SAFETY: a valid NUL-terminated path and a zeroed out-parameter.
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
+        return None;
+    }
+    Some((st.f_bavail as u64).saturating_mul(st.f_frsize as u64))
 }
 
 /// Start what Mail runs in the background (after the database is ready).

@@ -43,6 +43,8 @@ export interface MeResponse {
   permissions?: Permissions;
   /** A session of an app's window on the server (host API 3). */
   window?: boolean;
+  /** The one app a window session opens (host API 8). */
+  windowApp?: string;
   /** Sign out after this many minutes without input; 0 = never (Control Panel → Security). */
   idleLogoutMinutes?: number;
 }
@@ -371,6 +373,24 @@ export interface SessionInfo {
   lastSeenAt: number;
   expiresAt: number;
   current?: boolean;
+}
+
+/** An app the account let open another app's windows as it (host API 8). */
+export interface WindowConsent {
+  caller: string;
+  callerName: string;
+  app: string;
+  appName: string;
+  createdAt: number;
+}
+
+/** Control Panel → Profile → Apps that open windows as you. */
+export interface WindowConsentView {
+  consents: WindowConsent[];
+  /** Apps the account may open that could open windows (RAST AI). */
+  callers: { id: string; name: string }[];
+  /** Apps whose windows they could open: File Station, Mail, Resource Monitor, Activity Logs. */
+  apps: { id: string; name: string }[];
 }
 
 /** A RAST release on GitHub (Control Panel → Update). */

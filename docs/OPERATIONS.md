@@ -451,7 +451,11 @@ sudo rast packages path links    # re-link /usr/local/bin now (the watcher does 
 else wrote is never replaced or removed), and sets the permissions that let
 other users run the installed runtimes. The installer and `rast update` run it.
 New login shells pick it up; an open shell can run
-`. /etc/profile.d/rast-packages.sh`.
+`. /etc/profile.d/rast-packages.sh`. Commands of imported (third-party)
+packages live in `<data_dir>/packages/imported-bin` and come after the
+system's own commands; root's login shells leave them out. After updating
+from a RAST that kept them in `packages/bin`, RAST moves them when it starts;
+run `sudo rast packages path sync` so the profile script matches.
 
 With `packages_system_wide = true`, `sync` also installs and starts
 `rast-packages-links.path`: a root systemd path unit that watches
@@ -514,7 +518,7 @@ existing encrypted app secrets unreadable. Procedure if rotation is required:
 | `/healthz` returns `degraded` | Database path/permissions or disk full; run `rast doctor`; check `journalctl` for SQLite errors |
 | Web UI loads but API calls fail | Proxy path rules, `/api` routing, CSP/CORS misconfiguration; check browser console and proxy logs |
 | SSE (live monitor/jobs) frozen | Proxy buffering (`proxy_buffering off`, `X-Accel-Buffering: no`, Caddy `flush_interval -1`) |
-| Login blocked | Rate limiting or per-account lockout (15 min after repeated failures); check `login_attempts`, wait or reset the password |
+| Login blocked | Rate limiting, or a lockout of the name from that address (15 min after repeated failures; other addresses still sign in); check `login_attempts`, wait, sign in from another address, or reset the password (which ends the lockouts) |
 | Uploads rejected (413) | Proxy body limit vs `RAST_MAX_UPLOAD_BYTES`; Cloudflare plan limits |
 | Docker apps unavailable | `systemctl status rast-worker`, `/var/run/docker.sock`, `rast-worker` in `docker` group, `docker_enabled=true`, restart worker |
 | SQLite `database is locked` | Data dir on NFS/SMB (unsupported) or an external process holding the DB; move to local storage |

@@ -7,6 +7,7 @@ import { h } from "../../core/dom";
 import { formatBytes, formatDateTime } from "../../core/format";
 import { iconSvg } from "../../core/icons";
 import { promptDialog } from "../../core/ui";
+import { sanitizeDraft, sanitizeDraftHtml } from "./sanitize";
 import type { ComposeData, MailAddress, MailMessage, Upload } from "./types";
 
 /** How long typing rests before the draft is kept. */
@@ -155,7 +156,10 @@ export async function compose(host: ComposeHost, start: Partial<ComposeData> = {
   const subjectInput = h("input", { class: "mail-compose-input", type: "text", value: data.subject, onInput: () => { title.textContent = subjectInput.value || "New message"; touch(); } }) as HTMLInputElement;
   const editor = h("div", { class: "mail-editor", role: "textbox", ariaLabel: "Message" });
   editor.contentEditable = "true";
-  editor.innerHTML = data.html || textToHtml(data.text);
+  // A draft's HTML may come from another session (or an older RAST): the
+  // editor takes only its plain formatting, as nodes of this page.
+  if (data.html) editor.replaceChildren(sanitizeDraft(data.html));
+  else editor.innerHTML = textToHtml(data.text);
   editor.addEventListener("input", () => touch());
 
   const ccRow = field("Cc", ccInput);
@@ -292,7 +296,7 @@ export async function compose(host: ComposeHost, start: Partial<ComposeData> = {
     data.cc = splitRecipients(ccInput.value);
     data.bcc = splitRecipients(bccInput.value);
     data.subject = subjectInput.value;
-    data.html = editor.innerHTML;
+    data.html = sanitizeDraftHtml(editor.innerHTML);
     data.text = plainText().replace(/\u00a0/g, " ");
     return { ...data };
   }

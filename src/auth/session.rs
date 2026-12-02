@@ -90,6 +90,44 @@ pub struct SessionRecord {
     pub last_seen_at: i64,
     pub ip: String,
     pub user_agent: String,
+    /// For an app window's session (host API 8): what it is bound to.
+    pub window: Option<super::window::WindowScope>,
+}
+
+/// Create a window session of `user_id` for `app`'s window, opened by
+/// `caller` (see [`super::window`]): it lasts [`WINDOW_SESSION_HOURS`] from
+/// now and is never extended.
+pub async fn create_window(
+    pool: &SqlitePool,
+    user_id: i64,
+    scope: &super::window::WindowScope,
+) -> AppResult<NewSession> {
+    let token = random_token();
+    let session_id = new_session_id();
+    let now = db::now_ms();
+    let expires_at = now + WINDOW_SESSION_HOURS * 3_600_000;
+    sqlx::query(
+        "INSERT INTO sessions (id, user_id, token_hash, created_at, expires_at, last_seen_at, ip,
+                               user_agent, window_app, window_caller, window_role)
+         VALUES (?, ?, ?, ?, ?, ?, '127.0.0.1', ?, ?, ?, ?)",
+    )
+    .bind(&session_id)
+    .bind(user_id)
+    .bind(hash_token(&token))
+    .bind(now)
+    .bind(expires_at)
+    .bind(now)
+    .bind(WINDOW_SESSION_AGENT)
+    .bind(&scope.app)
+    .bind(&scope.caller)
+    .bind(&scope.role)
+    .execute(pool)
+    .await?;
+    Ok(NewSession {
+        token,
+        session_id,
+        expires_at,
+    })
 }
 
 /// Validate a token and return its session, or `None` when expired/revoked.
@@ -100,7 +138,8 @@ pub async fn validate(
 ) -> AppResult<Option<SessionRecord>> {
     let now = db::now_ms();
     let row = sqlx::query(
-        "SELECT id, user_id, created_at, expires_at, last_seen_at, ip, user_agent
+        "SELECT id, user_id, created_at, expires_at, last_seen_at, ip, user_agent,
+                window_app, window_caller, window_role
          FROM sessions
          WHERE token_hash = ? AND revoked_at IS NULL AND expires_at > ?",
     )
@@ -117,7 +156,38 @@ pub async fn validate(
         last_seen_at: row.get("last_seen_at"),
         ip: row.get("ip"),
         user_agent: row.get("user_agent"),
+        window: match (
+            row.get::<Option<String>, _>("window_app"),
+            row.get::<Option<String>, _>("window_caller"),
+            row.get::<Option<String>, _>("window_role"),
+        ) {
+            (Some(app), Some(caller), Some(role)) => {
+                Some(super::window::WindowScope { app, caller, role })
+            }
+            _ => None,
+        },
     };
+
+    // An app window's session (host API 8) ends WINDOW_SESSION_HOURS after
+    // it started and is never extended, however it is used (the calling app
+    // opens a new one when it needs one). One without its scope is an older
+    // window session, a full session of the account: it is over.
+    if record.user_agent == WINDOW_SESSION_AGENT || record.window.is_some() {
+        let deadline = record.created_at + WINDOW_SESSION_HOURS * 3_600_000;
+        if record.window.is_none() || now >= deadline || now >= record.expires_at {
+            return Ok(None);
+        }
+        record.expires_at = record.expires_at.min(deadline);
+        if now - record.last_seen_at > TOUCH_INTERVAL_MS {
+            sqlx::query("UPDATE sessions SET last_seen_at = ? WHERE id = ?")
+                .bind(now)
+                .bind(&record.session_id)
+                .execute(pool)
+                .await?;
+            record.last_seen_at = now;
+        }
+        return Ok(Some(record));
+    }
 
     // Sliding expiry: extend on activity, capped by the absolute lifetime.
     if now - record.last_seen_at > TOUCH_INTERVAL_MS {
@@ -231,6 +301,97 @@ mod tests {
         .await
         .unwrap();
         (dir, pool)
+    }
+
+    /// Audit: apphost/window-session-ttl-not-capped
+    /// An app window's session lasts WINDOW_SESSION_HOURS from its start and
+    /// is never extended by use; other sessions still slide. An older window
+    /// session without a scope (a full session) no longer signs in.
+    #[tokio::test]
+    async fn window_sessions_never_outlive_their_hours() {
+        let (_dir, pool) = test_db().await;
+        let hour = 3_600_000;
+        let scope = super::super::window::WindowScope {
+            app: "files".into(),
+            caller: "agent".into(),
+            role: "admin".into(),
+        };
+        let window = create_window(&pool, 1, &scope).await.unwrap();
+        let minted = window.expires_at;
+        let browser = create(&pool, 1, 24 * 7, "127.0.0.1", "Firefox")
+            .await
+            .unwrap();
+        let expires_in_db = |id: String| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query_scalar::<_, i64>("SELECT expires_at FROM sessions WHERE id = ?")
+                    .bind(id)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap()
+            }
+        };
+        // Both started 11 hours ago and were last used then; used now.
+        let started = db::now_ms() - 11 * hour;
+        sqlx::query("UPDATE sessions SET created_at = ?, last_seen_at = ?")
+            .bind(started)
+            .bind(started)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let rec = validate(&pool, &window.token, 24 * 7)
+            .await
+            .unwrap()
+            .expect("valid");
+        assert_eq!(rec.window.as_ref(), Some(&scope));
+        assert!(
+            rec.expires_at <= started + WINDOW_SESSION_HOURS * hour,
+            "extended to {} h after its start",
+            (rec.expires_at - started) / hour
+        );
+        assert_eq!(
+            expires_in_db(window.session_id.clone()).await,
+            minted,
+            "use never moves a window session's end"
+        );
+        let rec = validate(&pool, &browser.token, 24 * 7)
+            .await
+            .unwrap()
+            .expect("valid");
+        assert!(
+            rec.expires_at > started + 24 * 7 * hour,
+            "browser sessions slide"
+        );
+        // Past its hours the window session is gone, whatever expires_at says.
+        sqlx::query("UPDATE sessions SET created_at = ?, last_seen_at = ? WHERE id = ?")
+            .bind(started - 2 * hour)
+            .bind(started - 2 * hour)
+            .bind(&window.session_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE sessions SET expires_at = ? WHERE id = ?")
+            .bind(db::now_ms() + hour)
+            .bind(&window.session_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(validate(&pool, &window.token, 24 * 7)
+            .await
+            .unwrap()
+            .is_none());
+
+        // A window session from before host API 8 (no scope): refused.
+        let old = create(
+            &pool,
+            1,
+            WINDOW_SESSION_HOURS,
+            "127.0.0.1",
+            WINDOW_SESSION_AGENT,
+        )
+        .await
+        .unwrap();
+        assert!(validate(&pool, &old.token, 24 * 7).await.unwrap().is_none());
     }
 
     #[tokio::test]

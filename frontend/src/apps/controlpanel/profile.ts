@@ -12,6 +12,8 @@ import type {
   SessionInfo,
   TwoFactorSetupResponse,
   TwoFactorStatus,
+  WindowConsent,
+  WindowConsentView,
 } from "../../core/types";
 import { confirmDialog, copyText, errorMessage, modal } from "../../core/ui";
 import { debounceTask, getRealtime } from "../../core/realtime";
@@ -306,6 +308,14 @@ export async function renderProfileTab(tab: TabRenderContext): Promise<() => voi
       required: true,
       hint: "Enter the current 6-digit code shown in your authenticator app.",
     });
+    // The server asks for the password too: a session alone cannot turn 2FA on.
+    const pwInput = h("input", {
+      class: "input",
+      type: "password",
+      autocomplete: "current-password",
+      ariaLabel: "Current password",
+    });
+    const pwField = formField({ label: "Current password", control: pwInput, required: true });
 
     const body = h(
       "div",
@@ -328,6 +338,7 @@ export async function renderProfileTab(tab: TabRenderContext): Promise<() => voi
         copySecretBtn,
       ),
       codeField.el,
+      pwField.el,
     );
 
     modal({
@@ -342,25 +353,37 @@ export async function renderProfileTab(tab: TabRenderContext): Promise<() => voi
           keepOpen: true,
           onClick: async (close) => {
             codeField.setError(null);
+            pwField.setError(null);
             const code = codeInput.value.trim();
             if (!code) {
               codeField.setError("Enter the 6-digit code from your app");
               codeInput.focus();
               return;
             }
+            if (!pwInput.value) {
+              pwField.setError("Enter your current password");
+              pwInput.focus();
+              return;
+            }
             try {
               const res = await ctx.api.post<{ enabled: boolean; recoveryCodes: string[] }>(
                 "/api/auth/2fa/confirm",
-                { code },
+                { code, password: pwInput.value },
               );
               close();
               ctx.toast.success("Two-factor authentication enabled");
               void reloadAll();
               showRecoveryCodesModal(res.recoveryCodes);
             } catch (error) {
-              codeField.setError(apiErrorMessage(error));
-              codeInput.select();
-              codeInput.focus();
+              if (/password/i.test(apiErrorMessage(error))) {
+                pwField.setError(apiErrorMessage(error));
+                pwInput.select();
+                pwInput.focus();
+              } else {
+                codeField.setError(apiErrorMessage(error));
+                codeInput.select();
+                codeInput.focus();
+              }
             }
           },
         },
@@ -382,10 +405,22 @@ export async function renderProfileTab(tab: TabRenderContext): Promise<() => voi
       required: true,
       hint: "Generating new recovery codes invalidates all previous unused codes.",
     });
+    const codeInput = h("input", {
+      class: "input mono auth-otp-input",
+      type: "text",
+      autocomplete: "one-time-code",
+      placeholder: "123 456 or XXXX-XXXX",
+      ariaLabel: "Authenticator or recovery code",
+    });
+    const codeField = formField({
+      label: "Authenticator or recovery code",
+      control: codeInput,
+      required: true,
+    });
     modal({
       within: ctx.root,
       title: "Regenerate recovery codes",
-      body: h("div", { class: "twofa-modal-body" }, pwField.el),
+      body: h("div", { class: "twofa-modal-body" }, pwField.el, codeField.el),
       actions: [
         { label: "Cancel", variant: "ghost", onClick: (close) => close() },
         {
@@ -394,23 +429,35 @@ export async function renderProfileTab(tab: TabRenderContext): Promise<() => voi
           keepOpen: true,
           onClick: async (close) => {
             pwField.setError(null);
+            codeField.setError(null);
             if (!pwInput.value) {
               pwField.setError("Enter your current password");
               pwInput.focus();
               return;
             }
+            const code = codeInput.value.trim();
+            if (!code) {
+              codeField.setError("Enter a 6-digit or recovery code");
+              codeInput.focus();
+              return;
+            }
             try {
               const res = await ctx.api.post<{ recoveryCodes: string[] }>(
                 "/api/auth/2fa/recovery-codes",
-                { password: pwInput.value },
+                { password: pwInput.value, code },
               );
               close();
               ctx.toast.success("New recovery codes generated");
               void loadTwoFactor(true);
               showRecoveryCodesModal(res.recoveryCodes, "Your new recovery codes");
             } catch (error) {
-              pwField.setError(apiErrorMessage(error));
-              pwInput.focus();
+              if (/password/i.test(apiErrorMessage(error))) {
+                pwField.setError(apiErrorMessage(error));
+                pwInput.focus();
+              } else {
+                codeField.setError(apiErrorMessage(error));
+                codeInput.focus();
+              }
             }
           },
         },
@@ -601,6 +648,25 @@ export async function renderProfileTab(tab: TabRenderContext): Promise<() => voi
   sessionsCard.id = "sessions";
   const sessionsHost = sessionsCard.querySelector<HTMLElement>(".sessions-host");
 
+  // --------------------------------------------------------- window consents
+  // Apps (RAST AI) that open File Station, Mail, Resource Monitor or Activity
+  // Logs windows as this account on the server: each pair allowed here.
+  const consentsHost = h("div", { class: "consents-host" });
+  const allowButton = h(
+    "button",
+    { class: "btn btn-sm btn-primary", type: "button", onClick: () => void openAllowWindowModal() },
+    "Allow an app",
+  );
+  const consentsCard = card({
+    title: "Apps that open windows as you",
+    subtitle: "Each app opens only the windows you allow, for 12 hours at a time",
+    actions: [allowButton],
+    children: [consentsHost],
+  });
+  consentsCard.id = "window-consents";
+  const consentsWrap = h("div", { class: "cp-span-2", hidden: true }, consentsCard);
+  let consentView: WindowConsentView = { consents: [], callers: [], apps: [] };
+
   // ------------------------------------------------------------------ layout
   const grid = h(
     "div",
@@ -609,6 +675,7 @@ export async function renderProfileTab(tab: TabRenderContext): Promise<() => voi
     displayCard,
     passwordCard,
     twoFactorCard,
+    consentsWrap,
     h("div", { class: "cp-span-2" }, sessionsCard),
   );
   host.appendChild(grid);
@@ -725,6 +792,164 @@ export async function renderProfileTab(tab: TabRenderContext): Promise<() => voi
     }
   }
 
+  function drawConsents(view: WindowConsentView): void {
+    consentView = view;
+    consentsWrap.hidden = view.callers.length === 0 && view.consents.length === 0;
+    allowButton.hidden = view.callers.length === 0 || view.apps.length === 0;
+    if (view.consents.length === 0) {
+      consentsHost.replaceChildren(h("div", { class: "table-empty" }, "Apps you allow show here."));
+      return;
+    }
+    consentsHost.replaceChildren(
+      h("div", { class: "session-list", role: "list" }, ...view.consents.map(consentRow)),
+    );
+  }
+
+  function consentRow(consent: WindowConsent): HTMLElement {
+    return h(
+      "div",
+      { class: "session-row", role: "listitem" },
+      h("span", { class: "session-icon" }, iconSvg("monitor", 18)),
+      h(
+        "div",
+        { class: "session-main" },
+        h("div", { class: "session-title" }, `${consent.callerName} → ${consent.appName}`),
+        h("div", { class: "session-meta small muted" }, `Allowed ${formatDateTime(consent.createdAt)}`),
+      ),
+      h(
+        "div",
+        { class: "session-actions" },
+        h(
+          "button",
+          {
+            class: "btn btn-sm btn-danger",
+            type: "button",
+            ariaLabel: `Withdraw ${consent.callerName} → ${consent.appName}`,
+            onClick: () => void withdrawConsent(consent),
+          },
+          "Withdraw",
+        ),
+      ),
+    );
+  }
+
+  async function loadConsents(): Promise<void> {
+    try {
+      drawConsents(await ctx.api.get<WindowConsentView>("/api/auth/window-consents"));
+    } catch {
+      consentsWrap.hidden = true;
+    }
+  }
+
+  async function withdrawConsent(consent: WindowConsent): Promise<void> {
+    const ok = await confirmDialog({
+      within: ctx.root,
+      title: "Withdraw",
+      message: `${consent.callerName} stops opening ${consent.appName} windows as you, and the ones open now close.`,
+      confirmLabel: "Withdraw",
+      danger: true,
+    });
+    if (!ok) return;
+    try {
+      drawConsents(
+        await ctx.api.del<WindowConsentView>(
+          `/api/auth/window-consents/${encodeURIComponent(consent.caller)}/${encodeURIComponent(consent.app)}`,
+        ),
+      );
+      ctx.toast.success("Withdrawn");
+    } catch (error) {
+      ctx.toast.error(apiErrorMessage(error));
+    }
+  }
+
+  async function openAllowWindowModal(): Promise<void> {
+    let twoFactorOn = false;
+    try {
+      twoFactorOn = (await ctx.api.get<TwoFactorStatus>("/api/auth/2fa")).enabled;
+    } catch {
+      /* the server says so when the code is needed */
+    }
+    const select = (options: { id: string; name: string }[]): HTMLSelectElement =>
+      h("select", { class: "input" }, ...options.map((o) => h("option", { value: o.id }, o.name))) as HTMLSelectElement;
+    const callerSelect = select(consentView.callers);
+    const appSelect = select(consentView.apps);
+    const pwInput = h("input", {
+      class: "input",
+      type: "password",
+      autocomplete: "current-password",
+      ariaLabel: "Current password",
+    });
+    const pwField = formField({ label: "Current password", control: pwInput, required: true });
+    const codeInput = h("input", {
+      class: "input mono auth-otp-input",
+      type: "text",
+      autocomplete: "one-time-code",
+      placeholder: "123 456 or XXXX-XXXX",
+      ariaLabel: "Authenticator or recovery code",
+    });
+    const codeField = formField({ label: "Authenticator or recovery code", control: codeInput, required: true });
+    modal({
+      within: ctx.root,
+      title: "Allow an app",
+      body: h(
+        "div",
+        { class: "twofa-modal-body" },
+        formField({ label: "App", control: callerSelect }).el,
+        formField({
+          label: "May open windows of",
+          control: appSelect,
+          hint: "It acts in that app as you, on the server, for 12 hours per window.",
+        }).el,
+        pwField.el,
+        twoFactorOn ? codeField.el : null,
+      ),
+      actions: [
+        { label: "Cancel", variant: "ghost", onClick: (close) => close() },
+        {
+          label: "Allow",
+          variant: "primary",
+          keepOpen: true,
+          onClick: async (close) => {
+            pwField.setError(null);
+            codeField.setError(null);
+            if (!pwInput.value) {
+              pwField.setError("Enter your current password");
+              pwInput.focus();
+              return;
+            }
+            const code = codeInput.value.trim();
+            if (twoFactorOn && !code) {
+              codeField.setError("Enter a 6-digit or recovery code");
+              codeInput.focus();
+              return;
+            }
+            try {
+              drawConsents(
+                await ctx.api.post<WindowConsentView>("/api/auth/window-consents", {
+                  caller: callerSelect.value,
+                  app: appSelect.value,
+                  password: pwInput.value,
+                  code,
+                }),
+              );
+              close();
+              ctx.toast.success("Allowed");
+            } catch (error) {
+              if (/password/i.test(apiErrorMessage(error)) || !twoFactorOn) {
+                pwField.setError(apiErrorMessage(error));
+                pwInput.focus();
+              } else {
+                codeField.setError(apiErrorMessage(error));
+                codeInput.focus();
+              }
+            }
+          },
+        },
+      ],
+    });
+    window.setTimeout(() => pwInput.focus(), 60);
+  }
+
   async function reloadIdentity(): Promise<void> {
     try {
       const fresh = await ctx.api.get<MeResponse>("/api/auth/me");
@@ -739,7 +964,7 @@ export async function renderProfileTab(tab: TabRenderContext): Promise<() => voi
   }
 
   async function reloadAll(): Promise<void> {
-    await Promise.all([reloadIdentity(), loadTwoFactor(true), loadSessions()]);
+    await Promise.all([reloadIdentity(), loadTwoFactor(true), loadSessions(), loadConsents()]);
   }
 
   profileDialogs.get(tab)?.();
@@ -759,7 +984,10 @@ export async function renderProfileTab(tab: TabRenderContext): Promise<() => voi
   );
 
   const realtime = getRealtime(ctx.events);
-  const refreshSessions = debounceTask(() => void loadSessions(true), 300);
+  const refreshSessions = debounceTask(() => {
+    void loadSessions(true);
+    void loadConsents();
+  }, 300);
   const refreshAccount = debounceTask(() => {
     void reloadIdentity();
     void loadTwoFactor(true);
@@ -772,6 +1000,7 @@ export async function renderProfileTab(tab: TabRenderContext): Promise<() => voi
     realtime.on<{ userId?: number }>("user.changed", (data) => {
       if (mine(data)) refreshAccount.run();
     }),
+    realtime.on("access.changed", () => refreshSessions.run()),
     realtime.on<{ userId?: number }>("file.quota", (data) => {
       if (mine(data)) refreshAccount.run();
     }),
@@ -786,7 +1015,7 @@ export async function renderProfileTab(tab: TabRenderContext): Promise<() => voi
   }, 60_000);
   stops.push(() => window.clearInterval(tick));
 
-  await Promise.all([loadTwoFactor(), loadSessions()]);
+  await Promise.all([loadTwoFactor(), loadSessions(), loadConsents()]);
   scrollToSection(host, tab.section);
   return () => {
     profileDialogs.get(tab)?.();

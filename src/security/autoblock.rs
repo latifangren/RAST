@@ -283,12 +283,6 @@ pub async fn failed_sign_in(state: &AppState, ip: IpAddr) {
     super::changed(state, "protection", json!({ "blocked": entry.value }));
 }
 
-/// A successful sign-in clears the address's count.
-pub fn signed_in(ip: IpAddr) {
-    let mut lists = lists().lock().unwrap_or_else(|e| e.into_inner());
-    lists.failures.remove(&ip);
-}
-
 pub fn view() -> Value {
     let now = db::now_ms();
     let lists = lists().lock().unwrap_or_else(|e| e.into_inner());
