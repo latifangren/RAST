@@ -56,6 +56,10 @@ interface EntriesView {
 
 const PER_PAGE = 100;
 
+function isArchiveFile(name: string): boolean {
+  return /\.(zip|tar|tar\.gz|tgz)$/i.test(name);
+}
+
 class HostFilesApp {
   private readonly ctx: AppContext;
   private readonly rootsHost: HTMLElement;
@@ -352,6 +356,20 @@ class HostFilesApp {
             "Trash",
           ),
         );
+        if (entry.kind === "file" && isArchiveFile(entry.name)) {
+          actions.append(
+            " ",
+            h(
+              "button",
+              {
+                class: "btn btn-sm",
+                type: "button",
+                onClick: () => void this.extractEntry(entry),
+              },
+              "Extract",
+            ),
+          );
+        }
       }
       return h(
         "tr",
@@ -457,6 +475,26 @@ class HostFilesApp {
       await this.loadEntries();
     } catch (error) {
       this.ctx.toast.error(`Could not rename: ${errorMessage(error)}`);
+    }
+  }
+
+  private async extractEntry(entry: HostEntryView): Promise<void> {
+    const confirmed = await confirmDialog({
+      title: "Extract archive",
+      message: `Extract "${entry.name}" into a new folder? Links inside the archive are refused.`,
+      confirmLabel: "Extract",
+    });
+    if (!confirmed) return;
+    try {
+      const result = await this.ctx.api.post<{ path: string }>("/api/admin/files/actions", {
+        action: "extract",
+        rootId: this.currentRootId,
+        path: entry.path,
+      });
+      this.ctx.toast.success(`Extracted to ${result.path}`);
+      await this.loadEntries();
+    } catch (error) {
+      this.ctx.toast.error(`Could not extract: ${errorMessage(error)}`);
     }
   }
 

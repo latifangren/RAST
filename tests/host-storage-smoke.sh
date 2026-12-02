@@ -201,6 +201,42 @@ check "empty trash" 200 "$S" '"purged":2' "$WORK/body"
 S=$(api "$ADMIN_JAR" GET "/api/admin/files/entries?rootId=$ROOT_ID&path=%2F.rast-trash")
 check "trash dir not browsable" 400 "$S"
 
+# --- Host extract (proposal §7) --------------------------------------------
+python3 - <<EOF
+import zipfile, tarfile, io
+work = "$WORK"
+with zipfile.ZipFile(f"{work}/hostdata/good.zip", "w") as z:
+    z.writestr("sub/hello.txt", "hello-extract\n")
+    z.writestr("top.txt", "top-extract\n")
+with zipfile.ZipFile(f"{work}/hostdata/evil.zip", "w") as z:
+    z.writestr("../evil.txt", "evil\n")
+with tarfile.open(f"{work}/hostdata/link.tar.gz", "w:gz") as t:
+    info = tarfile.TarInfo("link")
+    info.type = tarfile.SYMTYPE
+    info.linkname = "/etc/passwd"
+    t.addfile(info)
+with tarfile.open(f"{work}/hostdata/plain.tar", "w") as t:
+    data = b"plain-tar\n"
+    info = tarfile.TarInfo("plain.txt")
+    info.size = len(data)
+    t.addfile(info, io.BytesIO(data))
+EOF
+S=$(api "$ADMIN_JAR" POST /api/admin/files/actions "{\"action\":\"extract\",\"rootId\":\"$ROOT_ID\",\"path\":\"/good.zip\"}" "$CSRF")
+check "extract good.zip" 200 "$S" '"/good"' "$WORK/body"
+[ "$(cat "$WORK/hostdata/good/sub/hello.txt")" = "hello-extract" ] && pass "extract landed on disk" || fail "extract landed on disk"
+S=$(api "$ADMIN_JAR" POST /api/admin/files/actions "{\"action\":\"extract\",\"rootId\":\"$ROOT_ID\",\"path\":\"/good.zip\"}" "$CSRF")
+check "extract dest-exists rejected" 409 "$S"
+S=$(api "$ADMIN_JAR" POST /api/admin/files/actions "{\"action\":\"extract\",\"rootId\":\"$ROOT_ID\",\"path\":\"/evil.zip\"}" "$CSRF")
+check "zip-slip extract rejected" 400 "$S"
+[ ! -e "$WORK/evil.txt" ] && pass "zip-slip wrote nothing outside" || fail "zip-slip wrote nothing outside"
+S=$(api "$ADMIN_JAR" POST /api/admin/files/actions "{\"action\":\"extract\",\"rootId\":\"$ROOT_ID\",\"path\":\"/link.tar.gz\"}" "$CSRF")
+check "symlink tar.gz extract rejected" 400 "$S"
+S=$(api "$ADMIN_JAR" POST /api/admin/files/actions "{\"action\":\"extract\",\"rootId\":\"$ROOT_ID\",\"path\":\"/plain.tar\"}" "$CSRF")
+check "extract plain.tar" 200 "$S" '"/plain"' "$WORK/body"
+[ "$(cat "$WORK/hostdata/plain/plain.txt")" = "plain-tar" ] && pass "plain tar landed on disk" || fail "plain tar landed on disk"
+S=$(api "$ADMIN_JAR" POST /api/admin/files/actions "{\"action\":\"extract\",\"rootId\":\"$ROOT_ID\",\"path\":\"/good/top.txt\"}" "$CSRF")
+check "extract non-archive rejected" 400 "$S"
+
 # Writes on a read-only root must fail.
 S=$(api "$ADMIN_JAR" POST /api/admin/files/actions '{"action":"mkdir","rootId":"host","path":"/tmp","name":"nope"}' "$CSRF")
 check "mkdir on read-only root rejected" 403 "$S"
@@ -217,6 +253,8 @@ S=$(api "$ALICE_JAR" GET /api/admin/storage/inventory)
 check "non-admin inventory rejected" 403 "$S"
 S=$(api "$ALICE_JAR" GET /api/admin/files/roots)
 check "non-admin roots rejected" 403 "$S"
+S=$(api "$ALICE_JAR" POST /api/admin/files/actions "{\"action\":\"extract\",\"rootId\":\"$ROOT_ID\",\"path\":\"/good.zip\"}" "$ALICE_CSRF")
+check "non-admin extract rejected" 403 "$S"
 
 # --- Degraded root fails closed --------------------------------------------
 rm -rf "$WORK/hostdata"

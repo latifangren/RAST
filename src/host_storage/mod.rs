@@ -30,6 +30,7 @@
 pub mod casaos;
 pub mod client;
 pub mod daemon;
+pub mod extract;
 pub mod jobs;
 pub mod policy;
 pub mod protocol;

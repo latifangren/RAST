@@ -934,9 +934,10 @@ struct ActionBody {
 }
 
 /// POST /api/admin/files/actions — `mkdir`, `rename`, `copy`, `move`,
-/// `trash`, `delete` on a read-write root. `trash` moves the entry into the
-/// root's `.rast-trash` (same volume, recoverable); `delete` needs
-/// `confirm: true` and is permanent.
+/// `trash`, `delete`, `extract` on a read-write root. `trash` moves the entry
+/// into the root's `.rast-trash` (same volume, recoverable); `delete` needs
+/// `confirm: true` and is permanent; `extract` unpacks a zip/tar/tar.gz
+/// archive into a new directory (refused when the destination exists).
 async fn file_action(
     State(state): State<AppState>,
     admin: AdminUser,
@@ -1036,6 +1037,76 @@ async fn file_action(
             let item = host_storage::trash_entry(&state.db, &root, rel, &admin.0.username).await?;
             audit_file(&state, &admin.0, &ip, "hostfile.trash", rel).await;
             Ok(Json(json!({ "ok": true, "path": rel, "trashId": item.id })))
+        }
+        "extract" => {
+            if rel == "/" {
+                return Err(AppError::bad_request("cannot extract the root"));
+            }
+            let archive = host_storage::resolve_host_path(&root.base, rel)?;
+            let meta = tokio::fs::metadata(&archive)
+                .await
+                .map_err(|_| AppError::NotFound("path not found"))?;
+            if !meta.is_file() {
+                return Err(AppError::bad_request(
+                    "only a regular file can be extracted",
+                ));
+            }
+            let file_name = archive
+                .file_name()
+                .ok_or_else(|| AppError::bad_request("cannot extract the root"))?
+                .to_string_lossy()
+                .into_owned();
+            let format = host_storage::extract::detect_archive_format(&file_name)?;
+            let dest_name = match body.name.as_deref() {
+                Some(name) => {
+                    safe_path::validate_new_name(name)?;
+                    name.to_string()
+                }
+                None => {
+                    let stem = host_storage::extract::default_extract_dir_name(&file_name)?;
+                    safe_path::validate_new_name(&stem)?;
+                    stem
+                }
+            };
+            let parent = archive
+                .parent()
+                .ok_or_else(|| AppError::bad_request("cannot extract the root"))?;
+            let dest = parent.join(&dest_name);
+            if dest.exists() {
+                return Err(AppError::conflict("destination directory already exists"));
+            }
+            tokio::fs::create_dir(&dest).await.map_err(|e| {
+                AppError::internal(format!("cannot create destination directory: {e}"))
+            })?;
+            let dest_logical = parent_logical(rel, &dest_name);
+            let archive_for_task = archive.clone();
+            let dest_for_task = dest.clone();
+            let outcome = tokio::task::spawn_blocking(move || {
+                host_storage::extract::extract_host_archive(
+                    &archive_for_task,
+                    &dest_for_task,
+                    format,
+                )
+            })
+            .await
+            .map_err(|e| AppError::internal(format!("extract task failed: {e}")))?;
+            let outcome = match outcome {
+                Ok(outcome) => outcome,
+                Err(e) => {
+                    // The extractor removes the destination on failure; this
+                    // only covers a task that died before it could.
+                    let _ = tokio::fs::remove_dir_all(&dest).await;
+                    return Err(e);
+                }
+            };
+            audit_file(&state, &admin.0, &ip, "hostfile.extract", rel).await;
+            Ok(Json(json!({
+                "ok": true,
+                "path": dest_logical,
+                "files": outcome.files,
+                "dirs": outcome.dirs,
+                "bytes": outcome.bytes,
+            })))
         }
         "delete" => {
             if !body.confirm.unwrap_or(false) {

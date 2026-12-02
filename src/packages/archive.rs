@@ -1,4 +1,4 @@
-//! Safe extraction of `tar.gz`, `tar.xz` and `zip` artifacts into a fresh
+//! Safe extraction of `tar`, `tar.gz`, `tar.xz` and `zip` artifacts into a fresh
 //! staging directory.
 //!
 //! All formats share the same rules:
@@ -417,6 +417,29 @@ fn rel(root: &Path, path: &Path) -> String {
         .unwrap_or_else(|_| path.display().to_string())
 }
 
+/// Extract `archive` (plain tar) into the empty directory `root`, with the
+/// same rules as [`extract_tar_gz`].
+pub fn extract_tar_plain(
+    archive: &Path,
+    root: &Path,
+    strip: u32,
+    room: u64,
+    progress: &mut dyn FnMut(&ExtractStats),
+    cancelled: &dyn Fn() -> bool,
+) -> Result<ExtractStats, String> {
+    let file = fs::File::open(archive).map_err(|e| format!("cannot open download: {e}"))?;
+    prescan_tar(io::BufReader::new(file), cancelled)?;
+    let file = fs::File::open(archive).map_err(|e| format!("cannot open download: {e}"))?;
+    extract_tar(
+        io::BufReader::new(file),
+        root,
+        strip,
+        room,
+        progress,
+        cancelled,
+    )
+}
+
 /// Extract one archive in the manifest's declared format.
 pub fn extract_archive(
     archive: &Path,
@@ -428,11 +451,12 @@ pub fn extract_archive(
     cancelled: &dyn Fn() -> bool,
 ) -> Result<ExtractStats, String> {
     match format {
+        "tar" => extract_tar_plain(archive, root, strip, room, progress, cancelled),
         "tar.gz" => extract_tar_gz(archive, root, strip, room, progress, cancelled),
         "tar.xz" => extract_tar_xz(archive, root, strip, room, progress, cancelled),
         "zip" => extract_zip(archive, root, strip, room, progress, cancelled),
         other => Err(format!(
-            "archive format {other:?} is not supported (tar.gz, tar.xz, zip)"
+            "archive format {other:?} is not supported (tar, tar.gz, tar.xz, zip)"
         )),
     }
 }
@@ -511,7 +535,11 @@ pub fn extract_zip(
             stats.links += 1;
             continue;
         }
-        if !matches!(file_type, None | Some(0o100000)) {
+        // A regular file. Entries without file-type bits (mode 0, e.g.
+        // written by Python's zipfile, which stores bare 0o600
+        // permissions) are regular files too: the type bits are absent,
+        // not a special file.
+        if !matches!(file_type, None | Some(0) | Some(0o100000)) {
             return Err(format!(
                 "archive entry {} has an unsupported type",
                 parts.join("/")

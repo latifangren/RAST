@@ -57,6 +57,13 @@ this file by `scripts/changelog-section.sh`.
   one permanently, or empties the whole trash of a root. The trash
   directory is hidden from listings and refused by normal file
   operations.
+- Admin-only archive extract (proposal §7): `extract` in
+  `POST /api/admin/files/actions` unpacks a `.zip`, `.tar`, `.tar.gz` or
+  `.tgz` file into a new directory next to the archive (409 when the
+  destination exists). It reuses the hardened package extractor with a
+  host-side prescan: at most 10.000 entries, at most 1 GiB total, and no
+  symbolic or hard links at all; a failed extraction removes the
+  destination directory.
 
 ### Fixed
 

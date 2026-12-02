@@ -66,11 +66,25 @@ Writes are available only on `read-write` roots, through:
   written to a temp file in the same directory and renamed, so a failed
   upload never leaves a partial file.
 - `POST /api/admin/files/actions` — `mkdir`, `rename`, `copy`, `move`,
-  `trash`, `delete` (`trash` needs `confirm: true` and moves the entry
-  into the root's `.rast-trash`; `delete` needs `confirm: true` and is
-  permanent). Copy/move across volumes is
+  `trash`, `delete`, `extract` (`trash` needs `confirm: true` and moves
+  the entry into the root's `.rast-trash`; `delete` needs `confirm: true`
+  and is permanent; `extract` unpacks a zip/tar/tar.gz archive into a new
+  directory). Copy/move across volumes is
   copy+verify-by-rename; directory copies are capped at 1.000 entries;
   symlinks are never followed.
+
+### Archive extract (proposal §7)
+
+`extract` (in `POST /api/admin/files/actions`) unpacks a `.zip`, `.tar`,
+`.tar.gz` or `.tgz` file into a new directory next to the archive — named
+after the archive by default (`backup.zip` → `backup/`), or `name` when
+given. The destination must not exist yet (409 otherwise). Extraction
+reuses the hardened package extractor (zip-slip refusal, nothing ever
+written through a link, files 0644 / directories 0755), with a host-side
+prescan that enforces the stricter host rules: at most 10.000 entries, at
+most 1 GiB total, and no symbolic or hard links at all. A failed
+extraction removes the destination directory, so no partial tree is left
+behind.
 
 ### Host trash (proposal §7)
 
