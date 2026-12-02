@@ -9,6 +9,19 @@ this file by `scripts/changelog-section.sh`.
 
 ## [Unreleased]
 
+### Added
+
+- Admin-only host storage (Tahap 0–2 of the host-storage proposal, see
+  `docs/HOST_STORAGE.md`): a read-only inventory of host disks, filesystems
+  and mounts (`GET /api/admin/storage/inventory`), a Storage Manager desktop
+  app, and a Host Files desktop app for browsing host roots. Registered
+  read-write roots support upload, mkdir, rename, copy, move and delete
+  (audited); the server stays unprivileged and every host path is resolved
+  through a symlink-refusing resolver with a mount-identity check, so a
+  missing disk fails closed instead of writing into its mount directory.
+  Mount, format, partition and pool operations (Tahap 3–4) are not
+  implemented yet.
+
 ### Changed
 
 - AI Agent is now called **RAST AI** everywhere RAST shows it (Control Panel

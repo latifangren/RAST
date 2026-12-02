@@ -16,6 +16,7 @@ pub mod db;
 pub mod docker;
 pub mod error;
 pub mod events;
+pub mod host_storage;
 pub mod jobs;
 pub mod mail;
 pub mod monitor;
