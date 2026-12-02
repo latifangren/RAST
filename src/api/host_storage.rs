@@ -3,6 +3,9 @@
 //! of existing filesystems as jobs (Tahap 3), format / partition-create
 //! / partition-delete as confirmed jobs (Tahap 4), and the CasaOS
 //! coexistence report + Compose import preview (Tahap 5, read-only).
+//! Host trash (proposal §7) is part of the file API: trashing is a
+//! same-volume rename into `.rast-trash`, restore puts the item back,
+//! and permanent delete only happens inside the trash view.
 //!
 //! Every handler extracts [`AdminUser`]; a non-admin calling any of these
 //! routes directly gets 403 from the extractor, and the responses never
@@ -32,7 +35,9 @@ use crate::{
     audit::{self, AuditLog},
     auth::{AdminUser, AuthUser, ClientIp},
     error::{AppError, AppResult},
-    host_storage::{self, casaos, client::StorageHelperClient, jobs, HostRootDto, InventoryDto},
+    host_storage::{
+        self, casaos, client::StorageHelperClient, jobs, HostRootDto, InventoryDto, TrashDto,
+    },
     state::AppState,
     storage::safe_path,
 };
@@ -67,6 +72,10 @@ pub fn routes() -> Router<AppState> {
         .route("/api/admin/files/download", get(download))
         .route("/api/admin/files/upload", post(upload))
         .route("/api/admin/files/actions", post(file_action))
+        .route("/api/admin/files/trash", get(list_trash))
+        .route("/api/admin/files/trash/empty", post(empty_trash))
+        .route("/api/admin/files/trash/{id}/restore", post(restore_trash))
+        .route("/api/admin/files/trash/{id}/delete", post(delete_trash))
         .route("/api/admin/storage/casaos", get(casaos_report))
         .route(
             "/api/admin/storage/casaos/apps/{app}",
@@ -925,8 +934,9 @@ struct ActionBody {
 }
 
 /// POST /api/admin/files/actions — `mkdir`, `rename`, `copy`, `move`,
-/// `delete` on a read-write root. `delete` needs `confirm: true` and is
-/// permanent (there is no cross-volume trash for host files yet).
+/// `trash`, `delete` on a read-write root. `trash` moves the entry into the
+/// root's `.rast-trash` (same volume, recoverable); `delete` needs
+/// `confirm: true` and is permanent.
 async fn file_action(
     State(state): State<AppState>,
     admin: AdminUser,
@@ -1016,6 +1026,17 @@ async fn file_action(
             .await;
             Ok(Json(json!({ "ok": true, "path": rel })))
         }
+        "trash" => {
+            if !body.confirm.unwrap_or(false) {
+                return Err(AppError::bad_request("trash requires confirm: true"));
+            }
+            if rel == "/" {
+                return Err(AppError::bad_request("cannot trash the root"));
+            }
+            let item = host_storage::trash_entry(&state.db, &root, rel, &admin.0.username).await?;
+            audit_file(&state, &admin.0, &ip, "hostfile.trash", rel).await;
+            Ok(Json(json!({ "ok": true, "path": rel, "trashId": item.id })))
+        }
         "delete" => {
             if !body.confirm.unwrap_or(false) {
                 return Err(AppError::bad_request("delete requires confirm: true"));
@@ -1038,6 +1059,98 @@ async fn file_action(
         }
         other => Err(AppError::bad_request(format!("unknown action: {other}"))),
     }
+}
+
+#[derive(Debug, Deserialize)]
+struct TrashQuery {
+    #[serde(rename = "rootId")]
+    root_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct EmptyTrashBody {
+    #[serde(rename = "rootId")]
+    root_id: String,
+    confirm: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TrashItemBody {
+    confirm: Option<bool>,
+}
+
+/// GET /api/admin/files/trash?rootId=... — trashed items of one root.
+async fn list_trash(
+    State(state): State<AppState>,
+    _admin: AdminUser,
+    Query(query): Query<TrashQuery>,
+) -> AppResult<Json<Vec<TrashDto>>> {
+    let root = host_storage::resolve_root(&state.db, &state.config, &query.root_id).await?;
+    Ok(Json(host_storage::list_trash(&state.db, &root).await?))
+}
+
+/// Resolve the root a trash item belongs to (the handler only knows the
+/// item id). A degraded root fails closed, so nothing can be restored onto
+/// a missing disk.
+async fn trash_root(state: &AppState, id: &str) -> AppResult<host_storage::ResolvedHostRoot> {
+    let root_id = host_storage::trash_root_id(&state.db, id)
+        .await?
+        .ok_or(AppError::NotFound("trash item not found"))?;
+    host_storage::resolve_root(&state.db, &state.config, &root_id).await
+}
+
+/// POST /api/admin/files/trash/{id}/restore — move the item back to its
+/// original path (409 when something already occupies that path).
+async fn restore_trash(
+    State(state): State<AppState>,
+    admin: AdminUser,
+    ip: ClientIp,
+    Path(id): Path<String>,
+) -> AppResult<Json<serde_json::Value>> {
+    let root = trash_root(&state, &id).await?;
+    let original = host_storage::restore_trash_item(&state.db, &root, &id).await?;
+    audit_file(&state, &admin.0, &ip, "hostfile.trash.restore", &original).await;
+    Ok(Json(json!({ "ok": true, "path": original })))
+}
+
+/// POST /api/admin/files/trash/{id}/delete — permanently delete one trashed
+/// item. Needs `confirm: true`; this cannot be undone.
+async fn delete_trash(
+    State(state): State<AppState>,
+    admin: AdminUser,
+    ip: ClientIp,
+    Path(id): Path<String>,
+    Json(body): Json<TrashItemBody>,
+) -> AppResult<Json<serde_json::Value>> {
+    if !body.confirm.unwrap_or(false) {
+        return Err(AppError::bad_request(
+            "permanent delete requires confirm: true",
+        ));
+    }
+    let root = trash_root(&state, &id).await?;
+    let original = host_storage::delete_trash_item(&state.db, &root, &id).await?;
+    audit_file(&state, &admin.0, &ip, "hostfile.trash.delete", &original).await;
+    Ok(Json(json!({ "ok": true, "path": original })))
+}
+
+/// POST /api/admin/files/trash/empty — permanently delete every trashed
+/// item of a root. Needs `confirm: true`.
+async fn empty_trash(
+    State(state): State<AppState>,
+    admin: AdminUser,
+    ip: ClientIp,
+    Json(body): Json<EmptyTrashBody>,
+) -> AppResult<Json<serde_json::Value>> {
+    if !body.confirm.unwrap_or(false) {
+        return Err(AppError::bad_request("empty trash requires confirm: true"));
+    }
+    let root = host_storage::resolve_root(&state.db, &state.config, &body.root_id).await?;
+    if root.readonly() {
+        return Err(AppError::Forbidden("host root is read-only"));
+    }
+    let purged = host_storage::empty_trash(&state.db, &root).await?;
+    audit_file(&state, &admin.0, &ip, "hostfile.trash.empty", "/").await;
+    Ok(Json(json!({ "ok": true, "purged": purged })))
 }
 
 fn join_logical(parent: &str, name: &str) -> String {

@@ -66,10 +66,35 @@ Writes are available only on `read-write` roots, through:
   written to a temp file in the same directory and renamed, so a failed
   upload never leaves a partial file.
 - `POST /api/admin/files/actions` — `mkdir`, `rename`, `copy`, `move`,
-  `delete` (`delete` needs `confirm: true` and is permanent; there is no
-  cross-volume trash for host files yet). Copy/move across volumes is
+  `trash`, `delete` (`trash` needs `confirm: true` and moves the entry
+  into the root's `.rast-trash`; `delete` needs `confirm: true` and is
+  permanent). Copy/move across volumes is
   copy+verify-by-rename; directory copies are capped at 1.000 entries;
   symlinks are never followed.
+
+### Host trash (proposal §7)
+
+Deleting a host file no longer has to be permanent. `trash` (in
+`POST /api/admin/files/actions`) moves a file or directory into the hidden
+`.rast-trash` directory at the root of its host root — the same volume, so
+trashing is a same-filesystem rename, never a silent cross-volume copy —
+and records the original path in `host_trash` (migration `0036`).
+
+- `GET /api/admin/files/trash?rootId=…` lists trashed items (newest
+  first, with `exists` when the stored item is gone from disk).
+- `POST /api/admin/files/trash/{id}/restore` moves the item back to its
+  original path (409 when something already occupies that path; missing
+  parents are recreated).
+- `POST /api/admin/files/trash/{id}/delete` (with `confirm: true`)
+  permanently deletes one trashed item — the hard delete, and the only
+  place it happens from the UI.
+- `POST /api/admin/files/trash/empty` (with `confirm: true`) purges the
+  whole trash of a root and drops the `.rast-trash` directory.
+
+The trash directory never shows up in a root listing, and normal file
+operations refuse paths inside it. Unregistering a root keeps its trash
+rows (root ids are never reused), so re-registering the same path brings
+the trash view back.
 
 Every mutation is audited (`hostfile.*`, `hostroot.*`) with actor, path
 and outcome.
@@ -299,7 +324,7 @@ server.
   dashboard, app metadata and autostart from CasaOS to RAST, and
   removing CasaOS. Only after the report and the importer are stable,
   and only after backup and rollback are verified separately.
-- Host trash, archive extract, and sharing a host subfolder to RAST users
+- Archive extract, and sharing a host subfolder to RAST users
   via `share_locations` (see the proposal §7).
 
 ## Database

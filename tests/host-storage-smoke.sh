@@ -164,6 +164,43 @@ S=$(api "$ADMIN_JAR" POST /api/admin/files/actions "{\"action\":\"rename\",\"roo
 check "rename on rw root" 200 "$S"
 [ -f "$WORK/hostdata/renamed.txt" ] && pass "rename landed on disk" || fail "rename landed on disk"
 
+# --- Host trash (proposal §7) ----------------------------------------------
+S=$(api "$ADMIN_JAR" POST /api/admin/files/actions "{\"action\":\"trash\",\"rootId\":\"$ROOT_ID\",\"path\":\"/renamed.txt\",\"confirm\":true}" "$CSRF")
+check "trash file" 200 "$S" '"trashId"' "$WORK/body"
+[ ! -e "$WORK/hostdata/renamed.txt" ] && pass "trash removed file from place" || fail "trash removed file from place"
+TRASH_ID=$(python3 -c "import json;print(json.load(open('$WORK/body'))['trashId'])")
+S=$(api "$ADMIN_JAR" GET "/api/admin/files/entries?rootId=$ROOT_ID&path=%2F")
+check "list root after trash" 200 "$S"
+grep -q "rast-trash" "$WORK/body" && fail "trash dir hidden from listing (leaked)" || pass "trash dir hidden from listing"
+S=$(api "$ADMIN_JAR" GET "/api/admin/files/trash?rootId=$ROOT_ID")
+check "list trash" 200 "$S" '"renamed.txt"' "$WORK/body"
+S=$(api "$ADMIN_JAR" POST "/api/admin/files/trash/$TRASH_ID/restore" '{}' "$CSRF")
+check "restore trashed file" 200 "$S" '"/renamed.txt"' "$WORK/body"
+[ -f "$WORK/hostdata/renamed.txt" ] && pass "restore landed on disk" || fail "restore landed on disk"
+# Restore conflict: trash again, plant a new file at the original path.
+S=$(api "$ADMIN_JAR" POST /api/admin/files/actions "{\"action\":\"trash\",\"rootId\":\"$ROOT_ID\",\"path\":\"/renamed.txt\",\"confirm\":true}" "$CSRF")
+TRASH_ID=$(python3 -c "import json;print(json.load(open('$WORK/body'))['trashId'])")
+printf 'blocker\n' > "$WORK/hostdata/renamed.txt"
+S=$(api "$ADMIN_JAR" POST "/api/admin/files/trash/$TRASH_ID/restore" '{}' "$CSRF")
+check "restore conflict rejected" 409 "$S"
+rm "$WORK/hostdata/renamed.txt"
+S=$(api "$ADMIN_JAR" POST "/api/admin/files/trash/$TRASH_ID/delete" '{"confirm":true}' "$CSRF")
+check "permanent delete of trash item" 200 "$S"
+S=$(api "$ADMIN_JAR" GET "/api/admin/files/trash?rootId=$ROOT_ID")
+check "trash empty after delete" 200 "$S"
+python3 -c "import json;assert json.load(open('$WORK/body'))==[]" && pass "trash list is empty" || fail "trash list is empty"
+# Empty trash with two items (a file and a directory).
+S=$(api "$ADMIN_JAR" POST /api/admin/files/actions "{\"action\":\"trash\",\"rootId\":\"$ROOT_ID\",\"path\":\"/hello.txt\",\"confirm\":true}" "$CSRF")
+check "trash hello.txt" 200 "$S"
+S=$(api "$ADMIN_JAR" POST /api/admin/files/actions "{\"action\":\"trash\",\"rootId\":\"$ROOT_ID\",\"path\":\"/sub\",\"confirm\":true}" "$CSRF")
+check "trash sub dir" 200 "$S"
+S=$(api "$ADMIN_JAR" POST /api/admin/files/trash/empty "{\"rootId\":\"$ROOT_ID\",\"confirm\":true}" "$CSRF")
+check "empty trash" 200 "$S" '"purged":2' "$WORK/body"
+[ ! -e "$WORK/hostdata/.rast-trash" ] && pass "trash dir removed after empty" || fail "trash dir removed after empty"
+# Trash internals are not ordinary paths.
+S=$(api "$ADMIN_JAR" GET "/api/admin/files/entries?rootId=$ROOT_ID&path=%2F.rast-trash")
+check "trash dir not browsable" 400 "$S"
+
 # Writes on a read-only root must fail.
 S=$(api "$ADMIN_JAR" POST /api/admin/files/actions '{"action":"mkdir","rootId":"host","path":"/tmp","name":"nope"}' "$CSRF")
 check "mkdir on read-only root rejected" 403 "$S"

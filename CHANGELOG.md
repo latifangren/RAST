@@ -49,6 +49,14 @@ this file by `scripts/changelog-section.sh`.
   names — values are never kept. Ownership transition and CasaOS
   removal stay out of scope until the report and importer are stable
   and backup/rollback are verified.
+- Admin-only host trash (proposal §7): deleting a Host Files entry moves
+  it into the hidden `.rast-trash` directory on the same volume
+  (same-filesystem rename, never a silent cross-volume copy) with its
+  original path recorded in `host_trash`; the trash view lists items,
+  restores them (409 on a name clash, missing parents recreated), deletes
+  one permanently, or empties the whole trash of a root. The trash
+  directory is hidden from listings and refused by normal file
+  operations.
 
 ### Fixed
 

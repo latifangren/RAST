@@ -30,6 +30,18 @@ interface HostEntryView {
   target?: string | null;
 }
 
+interface TrashItemView {
+  id: string;
+  rootId: string;
+  originalPath: string;
+  name: string;
+  kind: string;
+  sizeBytes?: number | null;
+  trashedBy: string;
+  trashedAt: number;
+  exists: boolean;
+}
+
 interface EntriesView {
   rootId: string;
   rootLabel: string;
@@ -286,6 +298,15 @@ class HostFilesApp {
           },
           "Upload",
         ),
+        h(
+          "button",
+          {
+            class: "btn btn-sm",
+            type: "button",
+            onClick: () => void this.loadTrash(),
+          },
+          "Trash",
+        ),
         fileInput,
       );
     }
@@ -326,9 +347,9 @@ class HostFilesApp {
             {
               class: "btn btn-sm",
               type: "button",
-              onClick: () => void this.deleteEntry(entry),
+              onClick: () => void this.trashEntry(entry),
             },
-            "Delete",
+            "Trash",
           ),
         );
       }
@@ -439,25 +460,174 @@ class HostFilesApp {
     }
   }
 
-  private async deleteEntry(entry: HostEntryView): Promise<void> {
+  private async trashEntry(entry: HostEntryView): Promise<void> {
     const confirmed = await confirmDialog({
-      title: "Delete permanently",
-      message: `Delete "${entry.name}" permanently? There is no trash for host files yet.`,
-      confirmLabel: "Delete",
+      title: "Move to trash",
+      message: `Move "${entry.name}" to trash? You can restore it from the Trash view.`,
+      confirmLabel: "Move to trash",
       danger: true,
     });
     if (!confirmed) return;
     try {
       await this.ctx.api.post("/api/admin/files/actions", {
-        action: "delete",
+        action: "trash",
         rootId: this.currentRootId,
         path: entry.path,
         confirm: true,
       });
-      this.ctx.toast.success("Deleted");
+      this.ctx.toast.success("Moved to trash");
       await this.loadEntries();
     } catch (error) {
+      this.ctx.toast.error(`Could not move to trash: ${errorMessage(error)}`);
+    }
+  }
+
+  private async loadTrash(): Promise<void> {
+    this.status.textContent = "Loading trash…";
+    try {
+      const items = await this.ctx.api.get<TrashItemView[]>("/api/admin/files/trash", {
+        rootId: this.currentRootId,
+      });
+      if (this.disposed) return;
+      this.renderTrash(items);
+      this.status.textContent = `${this.currentRoot?.label ?? ""}: trash · ${items.length} items`;
+    } catch (error) {
+      if (this.disposed) return;
+      this.status.textContent = `Could not load trash: ${errorMessage(error)}`;
+      clear(this.mainHost);
+    }
+  }
+
+  private renderTrash(items: TrashItemView[]): void {
+    clear(this.mainHost);
+    const toolbar = h(
+      "div",
+      { class: "toolbar" },
+      h("span", { class: "small" }, "Trash"),
+      h(
+        "button",
+        {
+          class: "btn btn-sm",
+          type: "button",
+          onClick: () => {
+            void this.loadEntries();
+          },
+        },
+        "Back to files",
+      ),
+      h(
+        "button",
+        {
+          class: "btn btn-sm",
+          type: "button",
+          onClick: () => void this.emptyTrash(),
+        },
+        "Empty trash",
+      ),
+    );
+    const rows = items.map((item) =>
+      h(
+        "tr",
+        {},
+        h("td", {}, item.name),
+        h("td", {}, item.kind),
+        h("td", {}, item.originalPath),
+        h(
+          "td",
+          {},
+          item.kind === "file" ? formatBytes(item.sizeBytes ?? null) : "—",
+        ),
+        h("td", {}, `${item.trashedBy} · ${new Date(item.trashedAt).toLocaleString()}`),
+        h(
+          "td",
+          {},
+          h(
+            "button",
+            {
+              class: "btn btn-sm",
+              type: "button",
+              disabled: !item.exists,
+              onClick: () => void this.restoreTrashItem(item),
+            },
+            "Restore",
+          ),
+          " ",
+          h(
+            "button",
+            {
+              class: "btn btn-sm",
+              type: "button",
+              onClick: () => void this.deleteTrashItem(item),
+            },
+            "Delete permanently",
+          ),
+        ),
+      ),
+    );
+    this.mainHost.append(
+      toolbar,
+      h(
+        "table",
+        { class: "table" },
+        h(
+          "thead",
+          {},
+          h("tr", {}, h("th", {}, "Name"), h("th", {}, "Type"), h("th", {}, "Was at"), h("th", {}, "Size"), h("th", {}, "Trashed"), h("th", {}, "")),
+        ),
+        h("tbody", {}, ...rows),
+      ),
+    );
+    if (items.length === 0) {
+      this.mainHost.append(h("p", { class: "muted" }, "Trash is empty."));
+    }
+  }
+
+  private async restoreTrashItem(item: TrashItemView): Promise<void> {
+    try {
+      await this.ctx.api.post(`/api/admin/files/trash/${encodeURIComponent(item.id)}/restore`, {});
+      this.ctx.toast.success(`Restored "${item.name}"`);
+      await this.loadTrash();
+    } catch (error) {
+      this.ctx.toast.error(`Could not restore: ${errorMessage(error)}`);
+    }
+  }
+
+  private async deleteTrashItem(item: TrashItemView): Promise<void> {
+    const confirmed = await confirmDialog({
+      title: "Delete permanently",
+      message: `Delete "${item.name}" permanently? This cannot be undone.`,
+      confirmLabel: "Delete",
+      danger: true,
+    });
+    if (!confirmed) return;
+    try {
+      await this.ctx.api.post(`/api/admin/files/trash/${encodeURIComponent(item.id)}/delete`, {
+        confirm: true,
+      });
+      this.ctx.toast.success("Deleted permanently");
+      await this.loadTrash();
+    } catch (error) {
       this.ctx.toast.error(`Could not delete: ${errorMessage(error)}`);
+    }
+  }
+
+  private async emptyTrash(): Promise<void> {
+    const confirmed = await confirmDialog({
+      title: "Empty trash",
+      message: "Permanently delete everything in trash for this root? This cannot be undone.",
+      confirmLabel: "Empty trash",
+      danger: true,
+    });
+    if (!confirmed) return;
+    try {
+      const result = await this.ctx.api.post<{ purged: number }>("/api/admin/files/trash/empty", {
+        rootId: this.currentRootId,
+        confirm: true,
+      });
+      this.ctx.toast.success(`Trash emptied (${result.purged} items)`);
+      await this.loadTrash();
+    } catch (error) {
+      this.ctx.toast.error(`Could not empty trash: ${errorMessage(error)}`);
     }
   }
 

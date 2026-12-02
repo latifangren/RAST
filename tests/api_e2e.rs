@@ -1859,7 +1859,7 @@ async fn migration_0004_applies_additively_and_preserves_legacy_access() {
             .expect("versions");
     assert_eq!(
         applied,
-        (1..=35).collect::<Vec<i64>>(),
+        (1..=36).collect::<Vec<i64>>(),
         "0004 to 0035 are the new migrations"
     );
     // Migration 0005 runs on the same upgrade and records rule-mapping stats.

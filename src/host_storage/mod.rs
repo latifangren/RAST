@@ -5,8 +5,10 @@
 //! the Tahap 2 write path on admin-approved data roots, and Tahap 3
 //! (mount/unmount of existing filesystems via the privileged helper in
 //! [`daemon`], journalled in `storage_operations` and driven by [`jobs`]).
-//! Tahap 4 (partition/format/pool) is NOT implemented here. See
-//! `docs/HOST_STORAGE.md`.
+//! Tahap 4 (format / partition-create / partition-delete as confirmed jobs)
+//! and Tahap 5 (CasaOS report) live here too, as does the host trash
+//! (proposal §7): trashing is a same-volume rename into `.rast-trash`.
+//! See `docs/HOST_STORAGE.md`.
 //!
 //! Security model (mirrors `src/storage`):
 //! * every handler extracts `AdminUser`; the desktop hiding the apps is not
@@ -713,6 +715,21 @@ pub fn host_path_write_allowed(canonical: &Path, data_dir: &Path, storage_dir: &
 // Host-file resolver + listings
 // ---------------------------------------------------------------------------
 
+/// The hidden directory at the root of a host root that holds trashed items
+/// (proposal §7). It lives on the same volume as the files it holds, so
+/// trashing and restoring are same-filesystem renames, never silent
+/// cross-volume copies. Normal file operations never touch it; the trash
+/// endpoints manage it.
+pub const HOST_TRASH_DIR: &str = ".rast-trash";
+
+/// Whether a logical path addresses the trash directory itself or anything
+/// inside it.
+pub fn is_trash_path(rel: &str) -> bool {
+    rel.split('/')
+        .find(|s| !s.is_empty())
+        .is_some_and(|first| first == HOST_TRASH_DIR)
+}
+
 /// Resolve a client-supplied logical path (`/`, `/a/b`) under a host root.
 ///
 /// Every component is validated like File Station's (`..`, backslashes,
@@ -720,12 +737,20 @@ pub fn host_path_write_allowed(canonical: &Path, data_dir: &Path, storage_dir: &
 /// with `symlink_metadata`: any symlink is refused outright, so no path can
 /// escape the root through a planted link, and there is no
 /// canonicalize-then-operate TOCTOU window.
+///
+/// Paths inside the trash directory are refused here: trash items are
+/// managed only through the trash endpoints, never as ordinary files.
 pub fn resolve_host_path(base: &Path, rel: &str) -> AppResult<PathBuf> {
     let canonical_base = std::fs::canonicalize(base)
         .map_err(|_| AppError::unavailable("host root is unavailable"))?;
     let rel = rel.trim();
     if rel.is_empty() || !rel.starts_with('/') {
         return Err(AppError::bad_request("path must be absolute"));
+    }
+    if is_trash_path(rel) {
+        return Err(AppError::bad_request(
+            "the trash directory is managed through the trash view",
+        ));
     }
     let mut current = canonical_base.clone();
     for component in rel.split('/').filter(|s| !s.is_empty()) {
@@ -813,6 +838,11 @@ pub fn list_host_entries(
             break;
         }
         let name = entry.file_name().to_string_lossy().into_owned();
+        // The trash directory is managed through the trash view, never
+        // shown as an ordinary entry of the root.
+        if rel == "/" && name == HOST_TRASH_DIR {
+            continue;
+        }
         let Ok(ft) = entry.file_type() else {
             continue;
         };
@@ -869,6 +899,361 @@ pub fn list_host_entries(
         Vec::new()
     };
     Ok((page_entries, total, truncated))
+}
+
+// ---------------------------------------------------------------------------
+// Host trash (proposal §7)
+// ---------------------------------------------------------------------------
+
+/// One trashed item, as stored in `host_trash` and listed by the trash view.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrashDto {
+    pub id: String,
+    pub root_id: String,
+    pub original_path: String,
+    pub name: String,
+    /// `file` or `dir`.
+    pub kind: String,
+    pub size_bytes: Option<u64>,
+    pub trashed_by: String,
+    pub trashed_at: i64,
+    /// False when the stored item is gone from disk; the row is kept so the
+    /// admin can see it and purge the stale record.
+    pub exists: bool,
+}
+
+struct TrashRow {
+    id: String,
+    root_id: String,
+    original_path: String,
+    name: String,
+    kind: String,
+    size_bytes: Option<i64>,
+    trashed_by: String,
+    trashed_at: i64,
+}
+
+fn trash_row_from(row: &sqlx::sqlite::SqliteRow) -> TrashRow {
+    TrashRow {
+        id: row.get("id"),
+        root_id: row.get("root_id"),
+        original_path: row.get("original_path"),
+        name: row.get("name"),
+        kind: row.get("kind"),
+        size_bytes: row.get("size_bytes"),
+        trashed_by: row.get("trashed_by"),
+        trashed_at: row.get("trashed_at"),
+    }
+}
+
+async fn load_trash_row(pool: &SqlitePool, id: &str) -> AppResult<Option<TrashRow>> {
+    let row = sqlx::query(
+        "SELECT id, root_id, original_path, name, kind, size_bytes, trashed_by, trashed_at \
+         FROM host_trash WHERE id = ?",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| AppError::internal(format!("cannot load trash item: {e}")))?;
+    Ok(row.map(|r| trash_row_from(&r)))
+}
+
+/// The root a trash item belongs to, for handlers that only know the item id.
+pub async fn trash_root_id(pool: &SqlitePool, id: &str) -> AppResult<Option<String>> {
+    Ok(load_trash_row(pool, id).await?.map(|row| row.root_id))
+}
+
+/// The on-disk home of one trashed item: `<canonical base>/.rast-trash/<id>`.
+/// The id is a server-generated UUID, so it is always a single safe
+/// component; anything else is refused.
+fn trash_item_path(base: &Path, id: &str) -> AppResult<PathBuf> {
+    safe_path::validate_component(id)?;
+    let canonical_base = std::fs::canonicalize(base)
+        .map_err(|_| AppError::unavailable("host root is unavailable"))?;
+    Ok(canonical_base.join(HOST_TRASH_DIR).join(id))
+}
+
+fn now_millis() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// Move a file or directory into the root's trash (same-filesystem rename)
+/// and record where it came from. The trash directory is created on first
+/// use. Refuses the root itself, anything inside the trash directory, and
+/// symlinks (the resolver already refuses those).
+pub async fn trash_entry(
+    pool: &SqlitePool,
+    root: &ResolvedHostRoot,
+    rel: &str,
+    trashed_by: &str,
+) -> AppResult<TrashDto> {
+    if rel == "/" {
+        return Err(AppError::bad_request("cannot trash the root"));
+    }
+    let canonical_base = std::fs::canonicalize(&root.base)
+        .map_err(|_| AppError::unavailable("host root is unavailable"))?;
+    let path = resolve_host_path(&root.base, rel)?;
+    let meta =
+        std::fs::symlink_metadata(&path).map_err(|_| AppError::NotFound("path not found"))?;
+    if meta.file_type().is_symlink() {
+        return Err(AppError::bad_request("symlinks cannot be trashed"));
+    }
+    let kind = if meta.is_dir() {
+        "dir"
+    } else if meta.is_file() {
+        "file"
+    } else {
+        return Err(AppError::bad_request(
+            "only files and directories can be trashed",
+        ));
+    };
+    let name = path
+        .file_name()
+        .ok_or_else(|| AppError::bad_request("cannot trash the root"))?
+        .to_string_lossy()
+        .into_owned();
+    // Store the normalized logical path, not the client's raw spelling.
+    let original_path = format!(
+        "/{}",
+        path.strip_prefix(&canonical_base)
+            .map_err(|_| AppError::bad_request("path escapes the host root"))?
+            .display()
+    );
+    let size_bytes: Option<i64> = if kind == "file" {
+        Some(meta.len() as i64)
+    } else {
+        None
+    };
+    let trash_dir = canonical_base.join(HOST_TRASH_DIR);
+    std::fs::create_dir_all(&trash_dir)
+        .map_err(|e| AppError::internal(format!("cannot create trash directory: {e}")))?;
+    let id = uuid::Uuid::new_v4().to_string();
+    let dest = trash_dir.join(&id);
+    // Rename first (the atomic step), then record; on a DB failure the
+    // rename is undone so the file is never lost without a record.
+    tokio::fs::rename(&path, &dest)
+        .await
+        .map_err(|e| AppError::internal(format!("cannot move to trash: {e}")))?;
+    let trashed_at = now_millis();
+    let inserted = sqlx::query(
+        "INSERT INTO host_trash \
+         (id, root_id, original_path, name, kind, size_bytes, trashed_by, trashed_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&id)
+    .bind(&root.id)
+    .bind(&original_path)
+    .bind(&name)
+    .bind(kind)
+    .bind(size_bytes)
+    .bind(trashed_by)
+    .bind(trashed_at)
+    .execute(pool)
+    .await;
+    if let Err(e) = inserted {
+        let _ = tokio::fs::rename(&dest, &path).await;
+        return Err(AppError::internal(format!("cannot record trash item: {e}")));
+    }
+    Ok(TrashDto {
+        id,
+        root_id: root.id.clone(),
+        original_path,
+        name,
+        kind: kind.to_string(),
+        size_bytes: size_bytes.map(|s| s as u64),
+        trashed_by: trashed_by.to_string(),
+        trashed_at,
+        exists: true,
+    })
+}
+
+/// All trashed items of one root, newest first.
+pub async fn list_trash(pool: &SqlitePool, root: &ResolvedHostRoot) -> AppResult<Vec<TrashDto>> {
+    let rows = sqlx::query(
+        "SELECT id, root_id, original_path, name, kind, size_bytes, trashed_by, trashed_at \
+         FROM host_trash WHERE root_id = ? ORDER BY trashed_at DESC",
+    )
+    .bind(&root.id)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| AppError::internal(format!("cannot list trash: {e}")))?;
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let row = trash_row_from(&row);
+        let exists = trash_item_path(&root.base, &row.id)
+            .map(|p| p.exists())
+            .unwrap_or(false);
+        out.push(TrashDto {
+            id: row.id,
+            root_id: row.root_id,
+            original_path: row.original_path,
+            name: row.name,
+            kind: row.kind,
+            size_bytes: row.size_bytes.map(|s| s as u64),
+            trashed_by: row.trashed_by,
+            trashed_at: row.trashed_at,
+            exists,
+        });
+    }
+    Ok(out)
+}
+
+/// Resolve a restore destination: like [`resolve_host_path`], but missing
+/// trailing components are allowed (the parents are recreated on restore).
+/// Any component that does exist must not be a symlink, and the path can
+/// never escape the canonical base because every component is validated.
+fn resolve_restore_path(base: &Path, rel: &str) -> AppResult<PathBuf> {
+    let canonical_base = std::fs::canonicalize(base)
+        .map_err(|_| AppError::unavailable("host root is unavailable"))?;
+    let rel = rel.trim();
+    if rel.is_empty() || !rel.starts_with('/') {
+        return Err(AppError::bad_request("path must be absolute"));
+    }
+    if is_trash_path(rel) {
+        return Err(AppError::bad_request(
+            "the trash directory is managed through the trash view",
+        ));
+    }
+    let mut current = canonical_base;
+    for component in rel.split('/').filter(|s| !s.is_empty()) {
+        safe_path::validate_component(component)?;
+        current.push(component);
+        if let Ok(md) = std::fs::symlink_metadata(&current) {
+            if md.file_type().is_symlink() {
+                return Err(AppError::bad_request(
+                    "symlinks are not followed in host paths",
+                ));
+            }
+        }
+    }
+    Ok(current)
+}
+
+/// Move a trashed item back to its original path. Refuses when something
+/// already occupies that path (409) instead of overwriting it. Missing
+/// parent directories are recreated. Returns the restored logical path.
+pub async fn restore_trash_item(
+    pool: &SqlitePool,
+    root: &ResolvedHostRoot,
+    id: &str,
+) -> AppResult<String> {
+    let row = load_trash_row(pool, id)
+        .await?
+        .ok_or(AppError::NotFound("trash item not found"))?;
+    if row.root_id != root.id {
+        return Err(AppError::NotFound("trash item not found"));
+    }
+    let stored = trash_item_path(&root.base, &row.id)?;
+    if !stored.exists() {
+        return Err(AppError::NotFound("trashed file is gone from disk"));
+    }
+    let dest = resolve_restore_path(&root.base, &row.original_path)?;
+    if dest.exists() {
+        return Err(AppError::conflict(
+            "a file with the original name already exists",
+        ));
+    }
+    if let Some(parent) = dest.parent() {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(|e| AppError::internal(format!("cannot recreate parent directory: {e}")))?;
+    }
+    tokio::fs::rename(&stored, &dest)
+        .await
+        .map_err(|e| AppError::internal(format!("cannot restore: {e}")))?;
+    if let Err(e) = sqlx::query("DELETE FROM host_trash WHERE id = ?")
+        .bind(&row.id)
+        .execute(pool)
+        .await
+    {
+        let _ = tokio::fs::rename(&dest, &stored).await;
+        return Err(AppError::internal(format!(
+            "cannot remove trash record: {e}"
+        )));
+    }
+    Ok(row.original_path)
+}
+
+/// Permanently delete one trashed item (file or directory tree) and drop its
+/// record. This is the hard delete: it cannot be undone. Returns the
+/// item's original path, for the audit log.
+pub async fn delete_trash_item(
+    pool: &SqlitePool,
+    root: &ResolvedHostRoot,
+    id: &str,
+) -> AppResult<String> {
+    let row = load_trash_row(pool, id)
+        .await?
+        .ok_or(AppError::NotFound("trash item not found"))?;
+    if row.root_id != root.id {
+        return Err(AppError::NotFound("trash item not found"));
+    }
+    let stored = trash_item_path(&root.base, &row.id)?;
+    if stored.exists() {
+        let is_dir = std::fs::symlink_metadata(&stored)
+            .map(|md| md.is_dir())
+            .unwrap_or(false);
+        let removed = if is_dir {
+            tokio::fs::remove_dir_all(&stored).await
+        } else {
+            tokio::fs::remove_file(&stored).await
+        };
+        removed.map_err(|e| {
+            AppError::internal(format!("cannot permanently delete trash item: {e}"))
+        })?;
+    }
+    sqlx::query("DELETE FROM host_trash WHERE id = ?")
+        .bind(&row.id)
+        .execute(pool)
+        .await
+        .map_err(|e| AppError::internal(format!("cannot remove trash record: {e}")))?;
+    Ok(row.original_path)
+}
+
+/// Permanently delete every trashed item of a root and drop the trash
+/// directory. Returns how many items were purged.
+pub async fn empty_trash(pool: &SqlitePool, root: &ResolvedHostRoot) -> AppResult<u64> {
+    let rows = sqlx::query(
+        "SELECT id, root_id, original_path, name, kind, size_bytes, trashed_by, trashed_at \
+         FROM host_trash WHERE root_id = ?",
+    )
+    .bind(&root.id)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| AppError::internal(format!("cannot list trash: {e}")))?;
+    let mut purged = 0u64;
+    for row in rows {
+        let row = trash_row_from(&row);
+        let stored = trash_item_path(&root.base, &row.id)?;
+        if stored.exists() {
+            let is_dir = std::fs::symlink_metadata(&stored)
+                .map(|md| md.is_dir())
+                .unwrap_or(false);
+            let removed = if is_dir {
+                tokio::fs::remove_dir_all(&stored).await
+            } else {
+                tokio::fs::remove_file(&stored).await
+            };
+            removed.map_err(|e| {
+                AppError::internal(format!("cannot permanently delete trash item: {e}"))
+            })?;
+        }
+        sqlx::query("DELETE FROM host_trash WHERE id = ?")
+            .bind(&row.id)
+            .execute(pool)
+            .await
+            .map_err(|e| AppError::internal(format!("cannot remove trash record: {e}")))?;
+        purged += 1;
+    }
+    // Drop the now-empty trash directory so the root stays clean.
+    if let Ok(canonical_base) = std::fs::canonicalize(&root.base) {
+        let _ = tokio::fs::remove_dir(canonical_base.join(HOST_TRASH_DIR)).await;
+    }
+    Ok(purged)
 }
 
 #[cfg(test)]
@@ -1025,6 +1410,121 @@ mod tests {
         assert_eq!(entries[0].name, "sub");
         assert_eq!(entries[1].kind, "file");
         assert_eq!(entries[1].name, "top.txt");
+    }
+
+    #[test]
+    fn is_trash_path_matches_only_the_trash_dir() {
+        assert!(is_trash_path("/.rast-trash"));
+        assert!(is_trash_path("/.rast-trash/abc"));
+        assert!(!is_trash_path("/"));
+        assert!(!is_trash_path("/docs/.rast-trash"));
+        assert!(!is_trash_path("/.rast-trash2"));
+    }
+
+    #[test]
+    fn resolve_host_path_refuses_trash_paths() {
+        let dir = fixture_tree();
+        assert!(resolve_host_path(dir.path(), "/.rast-trash").is_err());
+        assert!(resolve_host_path(dir.path(), "/.rast-trash/abc").is_err());
+        // Ordinary paths still resolve.
+        assert!(resolve_host_path(dir.path(), "/top.txt").is_ok());
+    }
+
+    async fn trash_pool() -> SqlitePool {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .connect("sqlite::memory:")
+            .await
+            .expect("in-memory pool");
+        sqlx::query(include_str!("../../migrations/0036_host_trash.sql"))
+            .execute(&pool)
+            .await
+            .expect("trash migration");
+        pool
+    }
+
+    fn test_root(dir: &tempfile::TempDir) -> ResolvedHostRoot {
+        ResolvedHostRoot {
+            id: "test-root".into(),
+            label: "test".into(),
+            base: dir.path().to_path_buf(),
+            mode: "read-write".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn trash_roundtrip_restores_and_purges() {
+        let pool = trash_pool().await;
+        let dir = fixture_tree();
+        let root = test_root(&dir);
+
+        // Trash a file: it leaves its place, lands under .rast-trash, and
+        // the trash dir never shows up in a root listing.
+        let item = trash_entry(&pool, &root, "/top.txt", "admin")
+            .await
+            .expect("trash file");
+        assert_eq!(item.original_path, "/top.txt");
+        assert_eq!(item.kind, "file");
+        assert_eq!(item.size_bytes, Some(3));
+        assert!(!dir.path().join("top.txt").exists());
+        assert!(dir.path().join(".rast-trash").join(&item.id).exists());
+        let (entries, total, _) = list_host_entries(dir.path(), "/", 1, 100).expect("lists");
+        assert_eq!(total, 1);
+        assert_eq!(entries[0].name, "sub");
+
+        // Trash a directory, then restore the file: it comes back with its
+        // content, and its row is gone.
+        let dir_item = trash_entry(&pool, &root, "/sub", "admin")
+            .await
+            .expect("trash dir");
+        assert_eq!(dir_item.kind, "dir");
+        assert_eq!(list_trash(&pool, &root).await.expect("lists").len(), 2);
+        let restored = restore_trash_item(&pool, &root, &item.id)
+            .await
+            .expect("restore");
+        assert_eq!(restored, "/top.txt");
+        assert_eq!(fs::read(dir.path().join("top.txt")).unwrap(), b"top");
+        assert_eq!(list_trash(&pool, &root).await.expect("lists").len(), 1);
+
+        // Restore refuses to overwrite: a new file now sits at the
+        // directory's original path.
+        fs::create_dir(dir.path().join("sub")).expect("recreate sub");
+        assert!(restore_trash_item(&pool, &root, &dir_item.id)
+            .await
+            .is_err());
+        fs::remove_dir(dir.path().join("sub")).expect("remove blocker");
+        restore_trash_item(&pool, &root, &dir_item.id)
+            .await
+            .expect("restore dir");
+        assert!(dir.path().join("sub").join("file.txt").exists());
+
+        // Permanent delete of a trashed item, then empty-trash.
+        let again = trash_entry(&pool, &root, "/top.txt", "admin")
+            .await
+            .expect("trash again");
+        let deleted = delete_trash_item(&pool, &root, &again.id)
+            .await
+            .expect("permanent delete");
+        assert_eq!(deleted, "/top.txt");
+        assert!(!dir.path().join(".rast-trash").join(&again.id).exists());
+        assert!(list_trash(&pool, &root).await.expect("lists").is_empty());
+
+        fs::write(dir.path().join("top.txt"), b"top").expect("write top again");
+        trash_entry(&pool, &root, "/top.txt", "admin")
+            .await
+            .expect("trash for empty");
+        fs::write(dir.path().join("second.txt"), b"2").expect("write second");
+        trash_entry(&pool, &root, "/second.txt", "admin")
+            .await
+            .expect("trash second");
+        assert_eq!(empty_trash(&pool, &root).await.expect("empty"), 2);
+        assert!(list_trash(&pool, &root).await.expect("lists").is_empty());
+        assert!(!dir.path().join(".rast-trash").exists());
+
+        // The root itself and trash internals cannot be trashed.
+        assert!(trash_entry(&pool, &root, "/", "admin").await.is_err());
+        assert!(trash_entry(&pool, &root, "/.rast-trash", "admin")
+            .await
+            .is_err());
     }
 
     #[test]
