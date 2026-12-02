@@ -50,6 +50,14 @@ this file by `scripts/changelog-section.sh`.
   removal stay out of scope until the report and importer are stable
   and backup/rollback are verified.
 
+### Fixed
+
+- Host file downloads read the checked inode (upstream `e916d19`): the
+  download endpoint checked the path and then reopened it by name, so a
+  name swapped for a symlink in between served the link's target. It
+  now opens with `O_NOFOLLOW` and verifies the same inode, and the
+  stream is capped at the checked size.
+
 ### Changed
 
 - AI Agent is now called **RAST AI** everywhere RAST shows it (Control Panel

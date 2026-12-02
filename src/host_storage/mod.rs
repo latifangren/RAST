@@ -747,6 +747,30 @@ pub fn resolve_host_path(base: &Path, rel: &str) -> AppResult<PathBuf> {
     Ok(resolved)
 }
 
+/// Open a resolved host file for download the way upstream's `files-bytes`
+/// fix does (`e916d19`): lstat the checked name, open it with `O_NOFOLLOW`,
+/// and confirm the descriptor is the same inode. A name swapped for a
+/// symlink — or for a different file — between the check and the open is
+/// refused instead of followed. Returns the open file and the checked
+/// size; callers stream from the descriptor, capped at the checked size,
+/// so the body can never exceed the declared `Content-Length`.
+///
+/// Residual, as in upstream: a swapped *parent* directory is not covered
+/// here — [`resolve_host_path`] guards the components at resolve time.
+pub async fn open_checked_file(path: &Path) -> AppResult<(tokio::fs::File, u64)> {
+    let checked = tokio::fs::symlink_metadata(path)
+        .await
+        .map_err(|_| AppError::NotFound("path not found"))?;
+    if !checked.is_file() {
+        return Err(AppError::bad_request(
+            "only regular files can be downloaded",
+        ));
+    }
+    let file = safe_path::open_read_no_follow_async(path).await?;
+    safe_path::verify_same_inode(&file.metadata().await?, &checked)?;
+    Ok((file, checked.len()))
+}
+
 /// One entry of a host directory listing.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -1035,5 +1059,90 @@ mod tests {
         assert_eq!(json["sizeBytes"], 4);
         assert_eq!(json["modifiedMs"], 1_700_000_000_000_i64);
         assert!(json.get("size_bytes").is_none());
+    }
+
+    #[tokio::test]
+    async fn open_checked_file_reads_a_regular_file() {
+        use tokio::io::AsyncReadExt;
+        let dir = fixture_tree();
+        let target = dir.path().join("sub").join("file.txt");
+        let (mut file, len) = open_checked_file(&target).await.expect("opens");
+        assert_eq!(len, 5);
+        let mut content = Vec::new();
+        file.read_to_end(&mut content).await.expect("reads");
+        assert_eq!(content, b"hello");
+    }
+
+    #[tokio::test]
+    async fn open_checked_file_refuses_a_symlink() {
+        let dir = fixture_tree();
+        let link = dir.path().join("link.txt");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir.path().join("sub").join("file.txt"), &link)
+            .expect("symlink");
+        assert!(open_checked_file(&link).await.is_err());
+        // A directory is not a downloadable file either.
+        assert!(open_checked_file(dir.path()).await.is_err());
+        // Missing entirely: not found.
+        assert!(open_checked_file(&dir.path().join("nope.txt"))
+            .await
+            .is_err());
+    }
+
+    /// Audit: upstream `e916d19` (`files-bytes-resolved-path-reopen`).
+    ///
+    /// A name flipped between a real file and a symlink to a secret while
+    /// downloads are in flight never yields the secret: the download
+    /// opens the checked inode with `O_NOFOLLOW` and refuses anything
+    /// else.
+    #[tokio::test]
+    async fn open_checked_file_never_follows_a_swapped_link() {
+        use tokio::io::AsyncReadExt;
+        let dir = fixture_tree();
+        let secret = dir.path().join("secret.txt");
+        fs::write(&secret, b"SECRET OUTSIDE THE ROOT").expect("write secret");
+        let target = dir.path().join("swap.txt");
+        fs::write(&target, b"real content").expect("write target");
+
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flipper = {
+            let stop = stop.clone();
+            let (target, secret) = (target.clone(), secret.clone());
+            let scratch = dir.path().join(".scratch");
+            let link = dir.path().join(".link");
+            std::thread::spawn(move || {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let _ = fs::write(&scratch, b"real content");
+                    let _ = fs::rename(&scratch, &target);
+                    let _ = std::os::unix::fs::symlink(&secret, &link);
+                    let _ = fs::rename(&link, &target);
+                }
+                let _ = fs::remove_file(&link);
+            })
+        };
+
+        let mut leaked = 0;
+        for _ in 0..1000 {
+            if let Ok((mut file, _)) = open_checked_file(&target).await {
+                let mut content = Vec::new();
+                file.read_to_end(&mut content).await.expect("reads");
+                if content.windows(6).any(|w| w == b"SECRET") {
+                    leaked += 1;
+                } else {
+                    assert_eq!(content, b"real content");
+                }
+            }
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        flipper.join().expect("flipper joins");
+        assert_eq!(leaked, 0, "the link's target came back {leaked} times");
+
+        // Once the name holds the real file again, it reads as before.
+        let _ = fs::remove_file(&target);
+        fs::write(&target, b"real content").expect("write target");
+        let (mut file, _) = open_checked_file(&target).await.expect("opens");
+        let mut content = Vec::new();
+        file.read_to_end(&mut content).await.expect("reads");
+        assert_eq!(content, b"real content");
     }
 }

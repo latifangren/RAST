@@ -279,6 +279,14 @@ server.
   its directory is gone, its mount point changed, or its filesystem UUID
   changed; degraded roots refuse every operation instead of writing into
   the underlying directory of a missing disk.
+- **Downloads read the checked inode.** A download resolves the path,
+  then opens it with `O_NOFOLLOW` and confirms the descriptor is the
+  same inode it checked (upstream `e916d19`): a name swapped for a
+  symlink between the check and the open is refused instead of followed,
+  and the stream is capped at the checked size so the body never exceeds
+  the declared `Content-Length`. A swapped *parent* directory is not
+  covered here, as in upstream — the resolver guards the components at
+  resolve time.
 - **Read-write is narrow.** `read-write` is refused for the host root
   itself, for system directories (`/etc`, `/usr`, `/boot`, `/var`, `/bin`,
   `/sbin`, `/lib`, `/lib64`, `/opt`), for pseudo-filesystems (`/proc`,

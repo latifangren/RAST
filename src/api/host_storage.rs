@@ -25,7 +25,7 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::json;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_util::io::ReaderStream;
 
 use crate::{
@@ -809,22 +809,17 @@ async fn download(
     let root = host_storage::resolve_root(&state.db, &state.config, &query.root_id).await?;
     let rel = query.path.as_deref().unwrap_or("/");
     let path = host_storage::resolve_host_path(&root.base, rel)?;
-    let md = tokio::fs::metadata(&path)
-        .await
-        .map_err(|_| AppError::NotFound("path not found"))?;
-    if !md.is_file() {
-        return Err(AppError::bad_request(
-            "only regular files can be downloaded",
-        ));
-    }
+    // One descriptor that follows no link, on the same inode that was
+    // checked (upstream `e916d19`): a name swapped for a symlink between
+    // the check and the open is refused instead of followed. The stream
+    // is capped at the checked size, so the body never exceeds the
+    // declared Content-Length even if the file grows mid-download.
+    let (file, len) = host_storage::open_checked_file(&path).await?;
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "download".into());
-    let file = tokio::fs::File::open(&path)
-        .await
-        .map_err(|e| AppError::internal(format!("cannot open file: {e}")))?;
-    let stream = ReaderStream::new(file);
+    let stream = ReaderStream::new(file.take(len));
     Ok((
         [
             (header::CONTENT_TYPE, "application/octet-stream".to_string()),
@@ -832,7 +827,7 @@ async fn download(
                 header::CONTENT_DISPOSITION,
                 format!("attachment; filename=\"{}\"", name.replace('"', "'")),
             ),
-            (header::CONTENT_LENGTH, md.len().to_string()),
+            (header::CONTENT_LENGTH, len.to_string()),
         ],
         axum::body::Body::from_stream(stream),
     )
