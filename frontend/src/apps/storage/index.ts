@@ -1,8 +1,10 @@
 // Storage Manager: admin-only inventory of host disks, filesystems and
-// mounts (Tahap 0-3 of the host-storage proposal). Tahap 3 adds mount and
+// mounts (Tahap 0-4 of the host-storage proposal). Tahap 3 adds mount and
 // unmount of existing filesystems as jobs, through the privileged storage
-// helper; the helper must be on (`sudo rast storage enable`) for those
-// buttons to work. Nothing here formats or partitions a disk.
+// helper; Tahap 4 adds format, partition-create and partition-delete as
+// confirmed jobs (preview + typed confirmation + TOTP/password step-up).
+// The helper must be on (`sudo rast storage enable`) for those buttons to
+// work. Pool creation is out of scope (proposal §14.3).
 
 import type { AppContext, AppDefinition } from "../../core/app";
 import { clear, h } from "../../core/dom";
@@ -83,6 +85,46 @@ interface OperationView {
   state: string;
   resultCode?: string | null;
   safeError?: string | null;
+}
+
+interface DestructiveCreated {
+  operation: OperationView;
+  deduped: boolean;
+  confirmation?: string | null;
+  confirmWord: string;
+  stepUp: "totp" | "password";
+  expiresAt: number;
+  preview: Record<string, unknown>;
+}
+
+/// The identity of a partition as the API expects it: disk path and
+/// number from the inventory, plus the fields the server re-checks.
+function partitionTarget(device: DeviceView, partition: PartitionView) {
+  return {
+    devicePath: device.path,
+    partitionNumber: partitionNumberOf(device.path, partition.path),
+    sizeBytes: partition.sizeBytes,
+    partUuid: partition.partUuid ?? null,
+    filesystemUuid: partition.uuid ?? null,
+    deviceSerial: device.serial ?? null,
+  };
+}
+
+/// Partition number from an inventory partition path (`/dev/sdb1` → 1,
+/// `/dev/nvme0n1p2` → 2).
+function partitionNumberOf(devicePath: string, partitionPath: string): number {
+  const rest = partitionPath.slice(devicePath.length);
+  const num = /\d$/.test(devicePath) ? rest.replace(/^p/, "") : rest;
+  return Number.parseInt(num, 10);
+}
+
+/// Is this the disk that holds the running system? A partition mounted at
+/// `/`, `/boot` or `/boot/efi` marks its disk. The server refuses Tahap 4
+/// operations on it anyway; this only hides the buttons.
+function isSystemDevice(device: DeviceView): boolean {
+  return device.partitions.some(
+    (p) => p.mountPoint === "/" || p.mountPoint === "/boot" || p.mountPoint === "/boot/efi",
+  );
 }
 
 function usageBar(used: number, total: number): HTMLElement {
@@ -311,6 +353,285 @@ class StorageManagerApp {
     }
   }
 
+  /**
+   * Second step of a destructive operation: show the server preview, ask
+   * the admin to type the target path, and ask for the step-up (TOTP code
+   * or admin password). The one-shot token from creation is sent with the
+   * confirm; closing this dialog with Cancel cancels the operation.
+   */
+  private openConfirmDialog(created: DestructiveCreated, label: string): void {
+    if (!created.confirmation) {
+      this.operationBanner.textContent = `${label}: already awaiting confirmation — confirm it from the first dialog.`;
+      this.trackOperation(created.operation.id, label);
+      return;
+    }
+    const warning = typeof created.preview.warning === "string" ? created.preview.warning : "";
+    const rows = Object.entries(created.preview)
+      .filter(([key, value]) => key !== "warning" && value !== null && value !== undefined)
+      .map(([key, value]) =>
+        h(
+          "div",
+          { class: "small" },
+          `${key}: ${key.toLowerCase().includes("bytes") && typeof value === "number" ? formatBytes(value) : String(value)}`,
+        ),
+      );
+    const typedInput = h("input", {
+      class: "input",
+      type: "text",
+      placeholder: created.confirmWord,
+      autocomplete: "off",
+      dataset: { autofocus: "true" },
+    }) as HTMLInputElement;
+    const stepUpInput = h("input", {
+      class: "input",
+      type: created.stepUp === "totp" ? "text" : "password",
+      inputMode: created.stepUp === "totp" ? "numeric" : undefined,
+      placeholder: created.stepUp === "totp" ? "Authenticator code (6 digits)" : "Admin password",
+      autocomplete: "off",
+    }) as HTMLInputElement;
+    if (created.stepUp === "totp") stepUpInput.maxLength = 6;
+    const error = h("div", { class: "field-error", hidden: true });
+    const body = h(
+      "div",
+      { class: "col" },
+      h("p", {}, warning),
+      ...rows,
+      h("p", { class: "small muted" }, `Confirmation expires at ${new Date(created.expiresAt).toLocaleTimeString()}. After that, create the operation again.`),
+      h(
+        "label",
+        { class: "field" },
+        h("span", { class: "field-label" }, `Type "${created.confirmWord}" to confirm`),
+        typedInput,
+      ),
+      h(
+        "label",
+        { class: "field" },
+        h("span", { class: "field-label" }, created.stepUp === "totp" ? "Second factor" : "Admin password"),
+        stepUpInput,
+      ),
+      error,
+    );
+    modal({
+      title: `Confirm: ${label}`,
+      body,
+      within: this.ctx.root,
+      dismissible: false,
+      actions: [
+        {
+          label: "Cancel",
+          variant: "ghost",
+          onClick: (close) => {
+            void this.ctx.api
+              .post(`/api/admin/storage/operations/${created.operation.id}/cancel`, {})
+              .catch(() => undefined);
+            close();
+          },
+        },
+        {
+          label: "Confirm",
+          variant: "danger",
+          keepOpen: true,
+          onClick: async (close) => {
+            if (typedInput.value.trim() !== created.confirmWord) {
+              error.textContent = `Type "${created.confirmWord}" exactly.`;
+              error.hidden = false;
+              typedInput.focus();
+              throw new Error("confirmation word does not match");
+            }
+            if (stepUpInput.value.trim() === "") {
+              error.textContent =
+                created.stepUp === "totp" ? "Enter the 6-digit authenticator code." : "Enter the admin password.";
+              error.hidden = false;
+              stepUpInput.focus();
+              throw new Error("step-up is required");
+            }
+            try {
+              const result = await this.ctx.api.post<{ operation: OperationView }>(
+                `/api/admin/storage/operations/${created.operation.id}/confirm`,
+                created.stepUp === "totp"
+                  ? { confirmation: created.confirmation, totp: stepUpInput.value.trim() }
+                  : { confirmation: created.confirmation, password: stepUpInput.value },
+              );
+              close();
+              this.trackOperation(result.operation.id, label);
+            } catch (requestError) {
+              error.textContent = errorMessage(requestError);
+              error.hidden = false;
+              throw requestError;
+            }
+          },
+        },
+      ],
+    });
+  }
+
+  private openFormatDialog(
+    device: DeviceView,
+    partition: PartitionView,
+    helperAvailable: boolean,
+  ): void {
+    if (!helperAvailable) {
+      this.operationBanner.textContent =
+        "Storage helper is off — format needs `sudo rast storage enable` on the server.";
+      return;
+    }
+    const fsSelect = h(
+      "select",
+      { class: "input" },
+      ...["ext4", "xfs", "btrfs", "vfat", "exfat"].map((fs) => h("option", { value: fs }, fs)),
+    ) as HTMLSelectElement;
+    const labelInput = h("input", {
+      class: "input",
+      type: "text",
+      placeholder: "Optional label",
+      autocomplete: "off",
+    }) as HTMLInputElement;
+    const error = h("div", { class: "field-error", hidden: true });
+    const body = h(
+      "div",
+      { class: "col" },
+      h("p", {}, `Format ${partition.path} (${formatBytes(partition.sizeBytes)}${partition.filesystem ? `, currently ${partition.filesystem}` : ""}). All data on it will be destroyed. The helper re-verifies the partition identity before running mkfs.`),
+      h(
+        "label",
+        { class: "field" },
+        h("span", { class: "field-label" }, "Filesystem"),
+        fsSelect,
+      ),
+      h(
+        "label",
+        { class: "field" },
+        h("span", { class: "field-label" }, "Label (optional, max 16 chars)"),
+        labelInput,
+      ),
+      error,
+    );
+    modal({
+      title: `Format ${partition.path}`,
+      body,
+      within: this.ctx.root,
+      actions: [
+        { label: "Cancel", variant: "ghost", onClick: (close) => close() },
+        {
+          label: "Preview…",
+          variant: "danger",
+          keepOpen: true,
+          onClick: async (close) => {
+            try {
+              const result = await this.ctx.api.post<DestructiveCreated>(
+                "/api/admin/storage/operations",
+                {
+                  operation: "format",
+                  target: partitionTarget(device, partition),
+                  filesystem: fsSelect.value,
+                  label: labelInput.value.trim() || null,
+                },
+              );
+              close();
+              this.openConfirmDialog(result, `Format ${partition.path}`);
+            } catch (requestError) {
+              error.textContent = errorMessage(requestError);
+              error.hidden = false;
+              throw requestError;
+            }
+          },
+        },
+      ],
+    });
+  }
+
+  private openPartitionCreateDialog(device: DeviceView, helperAvailable: boolean): void {
+    if (!helperAvailable) {
+      this.operationBanner.textContent =
+        "Storage helper is off — partitioning needs `sudo rast storage enable` on the server.";
+      return;
+    }
+    const used = device.partitions.reduce((sum, p) => sum + p.sizeBytes, 0);
+    const estimatedFree = Math.max(0, device.sizeBytes - used);
+    const sizeInput = h("input", {
+      class: "input",
+      type: "number",
+      min: "1",
+      value: "1024",
+      autocomplete: "off",
+    }) as HTMLInputElement;
+    const error = h("div", { class: "field-error", hidden: true });
+    const body = h(
+      "div",
+      { class: "col" },
+      h("p", {}, `Create a Linux-filesystem partition on ${device.path} (${formatBytes(device.sizeBytes)}, about ${formatBytes(estimatedFree)} free). The new partition goes into the largest free gap; existing data is not touched, but the partition table is rewritten.`),
+      h(
+        "label",
+        { class: "field" },
+        h("span", { class: "field-label" }, "Size (MiB)"),
+        sizeInput,
+      ),
+      error,
+    );
+    modal({
+      title: `Add partition on ${device.path}`,
+      body,
+      within: this.ctx.root,
+      actions: [
+        { label: "Cancel", variant: "ghost", onClick: (close) => close() },
+        {
+          label: "Preview…",
+          variant: "danger",
+          keepOpen: true,
+          onClick: async (close) => {
+            const mib = Number.parseInt(sizeInput.value, 10);
+            if (!Number.isInteger(mib) || mib < 1) {
+              error.textContent = "Size must be a whole number of MiB, at least 1.";
+              error.hidden = false;
+              throw new Error("invalid size");
+            }
+            try {
+              const result = await this.ctx.api.post<DestructiveCreated>(
+                "/api/admin/storage/operations",
+                {
+                  operation: "partition-create",
+                  devicePath: device.path,
+                  deviceSizeBytes: device.sizeBytes,
+                  deviceSerial: device.serial ?? null,
+                  sizeBytes: mib * 1024 * 1024,
+                },
+              );
+              close();
+              this.openConfirmDialog(result, `Add ${mib} MiB partition on ${device.path}`);
+            } catch (requestError) {
+              error.textContent = errorMessage(requestError);
+              error.hidden = false;
+              throw requestError;
+            }
+          },
+        },
+      ],
+    });
+  }
+
+  private async deletePartition(
+    device: DeviceView,
+    partition: PartitionView,
+    helperAvailable: boolean,
+  ): Promise<void> {
+    if (!helperAvailable) {
+      this.operationBanner.textContent =
+        "Storage helper is off — deleting a partition needs `sudo rast storage enable` on the server.";
+      return;
+    }
+    try {
+      const result = await this.ctx.api.post<DestructiveCreated>(
+        "/api/admin/storage/operations",
+        {
+          operation: "partition-delete",
+          target: partitionTarget(device, partition),
+        },
+      );
+      this.openConfirmDialog(result, `Delete ${partition.path}`);
+    } catch (error) {
+      this.operationBanner.textContent = `Delete failed: ${errorMessage(error)}`;
+    }
+  }
+
   private render(inventory: InventoryView, mounts: MountsView): void {
     clear(this.content);
     const { rast } = inventory;
@@ -366,6 +687,9 @@ class StorageManagerApp {
     const observedByPoint = new Map(mounts.observed.map((m) => [m.mountPoint, m]));
     const knownUuids = new Set(
       inventory.devices.flatMap((d) => d.partitions.map((p) => p.uuid).filter((u): u is string => !!u)),
+    );
+    const managedUuids = new Set(
+      mounts.desired.map((m) => m.filesystemUuid).filter((u): u is string => !!u),
     );
     this.content.append(
       h("h3", {}, "Managed mounts"),
@@ -435,24 +759,41 @@ class StorageManagerApp {
         h(
           "tbody",
           {},
-          ...inventory.devices.map((d) =>
+          ...inventory.devices.map((device) =>
             h(
               "tr",
               {},
-              h("td", {}, d.path),
-              h("td", {}, [d.vendor, d.model].filter(Boolean).join(" ") || "—"),
-              h("td", {}, formatBytes(d.sizeBytes)),
+              h("td", {}, device.path),
+              h("td", {}, [device.vendor, device.model].filter(Boolean).join(" ") || "—"),
+              h("td", {}, formatBytes(device.sizeBytes)),
               h(
                 "td",
                 {},
-                d.partitions.length === 0
-                  ? h("span", { class: "muted" }, "—")
+                h(
+                  "button",
+                  {
+                    class: "btn btn-sm",
+                    type: "button",
+                    disabled: !helperAvailable || device.readonly || isSystemDevice(device),
+                    onClick: () => this.openPartitionCreateDialog(device, helperAvailable),
+                  },
+                  "Add partition…",
+                ),
+                device.partitions.length === 0
+                  ? h("span", { class: "muted" }, " —")
                   : h(
                       "ul",
                       {},
-                      ...d.partitions.map((p) => {
+                      ...device.partitions.map((p) => {
                         const mountable =
                           !!p.filesystem && !!p.uuid && !p.mountPoint;
+                        // Destructive actions only on unmounted partitions
+                        // that are not the system disk and not a managed
+                        // mount; the server refuses the rest anyway.
+                        const destructive =
+                          !p.mountPoint &&
+                          !isSystemDevice(device) &&
+                          !(p.uuid && managedUuids.has(p.uuid));
                         return h(
                           "li",
                           {},
@@ -467,6 +808,30 @@ class StorageManagerApp {
                                   onClick: () => this.openMountDialog(p, helperAvailable),
                                 },
                                 "Mount…",
+                              )
+                            : null,
+                          destructive
+                            ? h(
+                                "button",
+                                {
+                                  class: "btn btn-sm",
+                                  type: "button",
+                                  disabled: !helperAvailable,
+                                  onClick: () => this.openFormatDialog(device, p, helperAvailable),
+                                },
+                                "Format…",
+                              )
+                            : null,
+                          destructive
+                            ? h(
+                                "button",
+                                {
+                                  class: "btn btn-sm",
+                                  type: "button",
+                                  disabled: !helperAvailable,
+                                  onClick: () => void this.deletePartition(device, p, helperAvailable),
+                                },
+                                "Delete",
                               )
                             : null,
                         );

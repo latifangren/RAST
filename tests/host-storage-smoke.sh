@@ -40,7 +40,7 @@ export RAST_SETUP_TOKEN_REQUIRED=false
 # The helper runs as root in this test, so the peer account is root too.
 export RAST_STORAGE_HELPER_SOCKET="$WORK/helper.sock" RAST_STORAGE_HELPER_PEER_USER=root
 
-SRVPID=""; HELPERPID=""; LOOPDEV=""; TEST_MOUNT=""
+SRVPID=""; HELPERPID=""; LOOPDEV=""; LOOP2DEV=""; TEST_MOUNT=""
 cleanup() {
   [ -n "$HELPERPID" ] && kill "$HELPERPID" 2>/dev/null
   [ -n "$SRVPID" ] && kill "$SRVPID" 2>/dev/null
@@ -50,6 +50,7 @@ cleanup() {
   fi
   [ -n "$TEST_MOUNT" ] && rmdir "$TEST_MOUNT" 2>/dev/null
   [ -n "$LOOPDEV" ] && losetup -d "$LOOPDEV" 2>/dev/null
+  [ -n "$LOOP2DEV" ] && losetup -d "$LOOP2DEV" 2>/dev/null
 }
 trap cleanup EXIT
 
@@ -111,7 +112,7 @@ wait_op() {
 # --- Tahap 0: inventory + mounts -------------------------------------------
 S=$(api "$ADMIN_JAR" GET /api/admin/storage/inventory)
 check "GET inventory" 200 "$S" '"devices"' "$WORK/body"
-python3 -c "import json;d=json.load(open('$WORK/body'));print('  mounts:',len(d['mounts']),'devices:',len(d['devices']),'rast:',d['rast']['storage_dir'])" || fail "inventory json"
+python3 -c "import json;d=json.load(open('$WORK/body'));print('  mounts:',len(d['mounts']),'devices:',len(d['devices']),'rast:',d['rast']['storageDir'])" || fail "inventory json"
 S=$(api "$ADMIN_JAR" GET /api/admin/storage/mounts)
 check "GET mounts" 200 "$S" '"observed"' "$WORK/body"
 
@@ -212,6 +213,118 @@ check "operation reports identity conflict" 200 "$S" 'identity_conflict' "$WORK/
 S=$(api "$ALICE_JAR" POST /api/admin/storage/mounts '{"filesystemUuid":"a1b2c3d4-e5f6-4789-abcd-ef0123456789","mountPoint":"/mnt/smoke-no","readOnly":true,"options":[]}' "$ALICE_CSRF")
 check "non-admin mount rejected" 403 "$S"
 
+# --- Tahap 4: format / partition (negative cases, no spare disk) ------------
+# The rootfs partition is the refusal target: system disk, mounted, never a
+# Tahap 4 candidate. A non-system unmounted partition, if one exists, is
+# used only up to the confirm/cancel machinery — never confirmed, so no
+# disk is written here. The live format/partition cycle runs below, only
+# with a loop device and sfdisk.
+S=$(api "$ADMIN_JAR" GET /api/admin/storage/inventory)
+python3 - "$WORK/body" "$WORK/t4" <<'PYEOF'
+import json, sys
+inv = json.load(open(sys.argv[1]))
+out = sys.argv[2]
+root = None
+candidate = None
+for dev in inv["devices"]:
+    for part in dev["partitions"]:
+        if part.get("mountPoint") == "/":
+            root = (dev, part)
+for dev in inv["devices"]:
+    if root and dev["path"] == root[0]["path"]:
+        continue
+    for part in dev["partitions"]:
+        if not part.get("mountPoint") and candidate is None:
+            candidate = (dev, part)
+
+def num(dev_path, part_path):
+    rest = part_path[len(dev_path):]
+    if dev_path[-1].isdigit():
+        rest = rest[1:] if rest.startswith("p") else rest
+    return int(rest)
+
+def target(dev, part, path):
+    json.dump({
+        "devicePath": dev["path"],
+        "partitionNumber": num(dev["path"], part["path"]),
+        "sizeBytes": part["sizeBytes"],
+        "partUuid": part.get("partUuid"),
+        "filesystemUuid": part.get("uuid"),
+        "deviceSerial": dev.get("serial"),
+    }, open(path, "w"))
+
+with open(out + ".env", "w") as f:
+    f.write(f"ROOT_DEV={root[0]['path']}\n" if root else "ROOT_DEV=\n")
+    f.write(f"CAND_PART={candidate[1]['path']}\n" if candidate else "CAND_PART=\n")
+if root:
+    dev, part = root
+    target(dev, part, out + "-target-root.json")
+    tgt = json.load(open(out + "-target-root.json"))
+    json.dump({"operation": "format", "target": tgt,
+               "filesystem": "ext4", "label": None}, open(out + "-format-root.json", "w"))
+    json.dump({"operation": "partition-delete", "target": tgt},
+              open(out + "-delete-root.json", "w"))
+    json.dump({"operation": "partition-create", "devicePath": dev["path"],
+               "deviceSizeBytes": dev["sizeBytes"], "deviceSerial": dev.get("serial"),
+               "sizeBytes": 1048576}, open(out + "-create-system.json", "w"))
+    json.dump({"operation": "format", "target": tgt,
+               "filesystem": "ntfs", "label": None}, open(out + "-format-ntfs.json", "w"))
+if candidate:
+    dev, part = candidate
+    target(dev, part, out + "-target-cand.json")
+    json.dump({"operation": "format", "target": json.load(open(out + "-target-cand.json")),
+               "filesystem": "ext4", "label": None}, open(out + "-format-cand.json", "w"))
+PYEOF
+set -a; . "$WORK/t4.env"; set +a
+if [ -n "$ROOT_DEV" ]; then
+  S=$(api "$ADMIN_JAR" POST /api/admin/storage/operations "$(cat "$WORK/t4-format-root.json")" "$CSRF")
+  check "format system partition refused" 400 "$S"
+  S=$(api "$ADMIN_JAR" POST /api/admin/storage/operations "$(cat "$WORK/t4-delete-root.json")" "$CSRF")
+  check "delete system partition refused" 400 "$S"
+  S=$(api "$ADMIN_JAR" POST /api/admin/storage/operations "$(cat "$WORK/t4-create-system.json")" "$CSRF")
+  check "partition system disk refused" 400 "$S"
+  S=$(api "$ADMIN_JAR" POST /api/admin/storage/operations "$(cat "$WORK/t4-format-ntfs.json")" "$CSRF")
+  check "format unsupported filesystem refused" 400 "$S"
+else
+  echo "  SKIP Tahap 4 system-disk refusals (no rootfs partition in inventory)"
+fi
+S=$(api "$ADMIN_JAR" POST /api/admin/storage/operations '{"operation":"format","target":{"devicePath":"/dev/sdb","partitionNumber":1,"sizeBytes":1073741824,"partUuid":null,"filesystemUuid":null,"deviceSerial":null},"filesystem":"ext4","label":null}' "$CSRF")
+check "format unknown partition refused" 400 "$S"
+S=$(api "$ADMIN_JAR" POST /api/admin/storage/operations '{"operation":"nope"}' "$CSRF")
+check "unknown destructive operation refused" 400 "$S"
+S=$(api "$ALICE_JAR" POST /api/admin/storage/operations '{"operation":"format","target":{"devicePath":"/dev/sdb","partitionNumber":1,"sizeBytes":1073741824},"filesystem":"ext4"}' "$ALICE_CSRF")
+check "non-admin destructive operation rejected" 403 "$S"
+S=$(api "$ADMIN_JAR" POST /api/admin/storage/operations/does-not-exist/confirm '{"confirmation":"x","password":"Smoke-Admin-123!"}' "$CSRF")
+check "confirm unknown operation rejected" 404 "$S"
+if [ -n "$CAND_PART" ]; then
+  S=$(api "$ADMIN_JAR" POST /api/admin/storage/operations "$(cat "$WORK/t4-format-cand.json")" "$CSRF")
+  check "format unmounted partition created awaiting confirmation" 201 "$S" '"state":"awaiting_confirmation"' "$WORK/body"
+  CAND_OP=$(python3 -c "import json;d=json.load(open('$WORK/body'));print(d['operation']['id'])")
+  CAND_TOKEN=$(python3 -c "import json;print(json.load(open('$WORK/body')).get('confirmation',''))")
+  [ -n "$CAND_TOKEN" ] && pass "confirmation token issued once" || fail "confirmation token issued once"
+  S=$(api "$ADMIN_JAR" POST "/api/admin/storage/operations/$CAND_OP/confirm" '{"confirmation":"wrong","password":"Smoke-Admin-123!"}' "$CSRF")
+  check "confirm with wrong token rejected" 400 "$S"
+  S=$(api "$ADMIN_JAR" POST "/api/admin/storage/operations/$CAND_OP/confirm" "{\"confirmation\":\"$CAND_TOKEN\",\"password\":\"wrong\"}" "$CSRF")
+  check "confirm with wrong password rejected" 400 "$S"
+  S=$(api "$ADMIN_JAR" POST "/api/admin/storage/operations/$CAND_OP/cancel" '{}' "$CSRF")
+  check "cancel awaiting confirmation" 200 "$S" '"state":"cancelled"' "$WORK/body"
+  S=$(api "$ADMIN_JAR" POST "/api/admin/storage/operations/$CAND_OP/confirm" "{\"confirmation\":\"$CAND_TOKEN\",\"password\":\"Smoke-Admin-123!\"}" "$CSRF")
+  check "confirm after cancel rejected" 400 "$S"
+  # Five wrong confirmations lock the operation instead of allowing a
+  # brute-force of the token or the step-up.
+  S=$(api "$ADMIN_JAR" POST /api/admin/storage/operations "$(cat "$WORK/t4-format-cand.json")" "$CSRF")
+  LOCK_OP=$(python3 -c "import json;print(json.load(open('$WORK/body'))['operation']['id'])")
+  for _ in 1 2 3 4; do
+    api "$ADMIN_JAR" POST "/api/admin/storage/operations/$LOCK_OP/confirm" '{"confirmation":"wrong","password":"Smoke-Admin-123!"}' "$CSRF" >/dev/null
+  done
+  S=$(api "$ADMIN_JAR" POST "/api/admin/storage/operations/$LOCK_OP/confirm" '{"confirmation":"wrong","password":"Smoke-Admin-123!"}' "$CSRF")
+  check "fifth wrong confirmation locks the operation" 400 "$S" 'too many failed' "$WORK/body"
+  S=$(api "$ADMIN_JAR" GET "/api/admin/storage/operations/$LOCK_OP")
+  check "locked operation reports confirmation_locked" 200 "$S" 'confirmation_locked' "$WORK/body"
+else
+  echo "  SKIP confirm/cancel flow (no unmounted non-system partition in this VM)"
+fi
+
 # --- Tahap 3 live mount (only where a loop device exists) -------------------
 # This VM has no /dev/loop* nodes and mknod is refused, so the live mount
 # runs on a host that has them (the user's Ubuntu server). Everything above
@@ -245,6 +358,96 @@ if LOOPDEV=$(losetup -f --show "$WORK/disk.img" 2>/dev/null); then
   if grep -q "$TEST_MOUNT" "$WORK/body"; then fail "auto root removed on unmount"; else pass "auto root removed on unmount"; fi
 else
   echo "  SKIP live mount (no loop device in this VM)"
+fi
+
+# --- Tahap 4 live format/partition (only with a loop device + sfdisk) -------
+# A sacrificial loop disk: GPT table with one 64M partition, format it to
+# ext4 through the confirmed job flow, delete the partition the same way,
+# then create a fresh 32M partition. In this VM both are missing (no loop
+# devices, no sfdisk), so this runs on the user's Ubuntu server.
+truncate -s 128M "$WORK/disk2.img"
+if command -v sfdisk >/dev/null 2>&1 && LOOP2DEV=$(losetup -f --show "$WORK/disk2.img" 2>/dev/null); then
+  printf 'label: gpt\n, 64M, 0FC63DAF-8483-4772-8E79-3D69D8477DE4\n' | sfdisk "$LOOP2DEV" >/dev/null 2>&1
+  sleep 1
+  S=$(api "$ADMIN_JAR" GET /api/admin/storage/inventory)
+  python3 - "$WORK/body" "$WORK/t4live" "$LOOP2DEV" <<'PYEOF'
+import json, sys
+inv = json.load(open(sys.argv[1]))
+out = sys.argv[2]
+loop_dev = sys.argv[3]
+loop = None
+for dev in inv["devices"]:
+    if dev["path"] == loop_dev and dev["partitions"]:
+        loop = (dev, dev["partitions"][0])
+if loop:
+    dev, part = loop
+    rest = part["path"][len(dev["path"]):]
+    if dev["path"][-1].isdigit():
+        rest = rest[1:] if rest.startswith("p") else rest
+    json.dump({"devicePath": dev["path"], "partitionNumber": int(rest),
+               "sizeBytes": part["sizeBytes"], "partUuid": part.get("partUuid"),
+               "filesystemUuid": part.get("uuid"), "deviceSerial": dev.get("serial")},
+              open(out + "-target.json", "w"))
+    json.dump({"devicePath": dev["path"], "deviceSizeBytes": dev["sizeBytes"],
+               "deviceSerial": dev.get("serial")}, open(out + "-device.json", "w"))
+    with open(out + ".env", "w") as f:
+        f.write(f"LOOP2_PART={part['path']}\nLOOP2_DEV={dev['path']}\n")
+else:
+    open(out + ".env", "w").write("LOOP2_PART=\nLOOP2_DEV=\n")
+PYEOF
+  set -a; . "$WORK/t4live.env"; set +a
+  if [ -n "$LOOP2_PART" ]; then
+    python3 - "$WORK/t4live-target.json" <<'PYEOF'
+import json, sys
+tgt = json.load(open(sys.argv[1]))
+json.dump({"operation": "format", "target": tgt, "filesystem": "ext4", "label": "smoke"},
+          open("/home/hatch/tmp/rast-smoke/t4live-format.json", "w"))
+json.dump({"operation": "partition-delete", "target": tgt},
+          open("/home/hatch/tmp/rast-smoke/t4live-delete.json", "w"))
+PYEOF
+    S=$(api "$ADMIN_JAR" POST /api/admin/storage/operations "$(cat "$WORK/t4live-format.json")" "$CSRF")
+    check "live format created awaiting confirmation" 201 "$S" '"state":"awaiting_confirmation"' "$WORK/body"
+    FMT_OP=$(python3 -c "import json;print(json.load(open('$WORK/body'))['operation']['id'])")
+    FMT_TOKEN=$(python3 -c "import json;print(json.load(open('$WORK/body')).get('confirmation',''))")
+    S=$(api "$ADMIN_JAR" POST "/api/admin/storage/operations/$FMT_OP/confirm" "{\"confirmation\":\"$FMT_TOKEN\",\"password\":\"Smoke-Admin-123!\"}" "$CSRF")
+    check "live format confirmed" 200 "$S" '"state":"queued"' "$WORK/body"
+    wait_op "$FMT_OP" 60
+    check "live format succeeded" "succeeded" "$(cat "$WORK/opstate")"
+    S=$(api "$ADMIN_JAR" GET /api/admin/storage/inventory)
+    if python3 -c "import json,sys;inv=json.load(open('$WORK/body'));sys.exit(0 if any(p.get('path')=='$LOOP2_PART' and p.get('filesystem')=='ext4' for d in inv['devices'] for p in d['partitions']) else 1)"; then pass "formatted partition is ext4 in inventory"; else fail "formatted partition is ext4 in inventory"; fi
+    S=$(api "$ADMIN_JAR" POST /api/admin/storage/operations "$(cat "$WORK/t4live-delete.json")" "$CSRF")
+    check "live partition delete created" 201 "$S" '"state":"awaiting_confirmation"' "$WORK/body"
+    DEL_OP=$(python3 -c "import json;print(json.load(open('$WORK/body'))['operation']['id'])")
+    DEL_TOKEN=$(python3 -c "import json;print(json.load(open('$WORK/body')).get('confirmation',''))")
+    S=$(api "$ADMIN_JAR" POST "/api/admin/storage/operations/$DEL_OP/confirm" "{\"confirmation\":\"$DEL_TOKEN\",\"password\":\"Smoke-Admin-123!\"}" "$CSRF")
+    check "live partition delete confirmed" 200 "$S" '"state":"queued"' "$WORK/body"
+    wait_op "$DEL_OP" 60
+    check "live partition delete succeeded" "succeeded" "$(cat "$WORK/opstate")"
+    S=$(api "$ADMIN_JAR" GET /api/admin/storage/inventory)
+    if python3 -c "import json,sys;inv=json.load(open('$WORK/body'));sys.exit(0 if not any(p.get('path')=='$LOOP2_PART' for d in inv['devices'] for p in d['partitions']) else 1)"; then pass "deleted partition gone from inventory"; else fail "deleted partition gone from inventory"; fi
+    python3 - "$WORK/t4live-device.json" <<'PYEOF'
+import json, sys
+dev = json.load(open(sys.argv[1]))
+json.dump({"operation": "partition-create", "devicePath": dev["devicePath"],
+           "deviceSizeBytes": dev["deviceSizeBytes"], "deviceSerial": dev.get("deviceSerial"),
+           "sizeBytes": 33554432}, open("/home/hatch/tmp/rast-smoke/t4live-create.json", "w"))
+PYEOF
+    S=$(api "$ADMIN_JAR" POST /api/admin/storage/operations "$(cat "$WORK/t4live-create.json")" "$CSRF")
+    check "live partition create created" 201 "$S" '"state":"awaiting_confirmation"' "$WORK/body"
+    CRT_OP=$(python3 -c "import json;print(json.load(open('$WORK/body'))['operation']['id'])")
+    CRT_TOKEN=$(python3 -c "import json;print(json.load(open('$WORK/body')).get('confirmation',''))")
+    S=$(api "$ADMIN_JAR" POST "/api/admin/storage/operations/$CRT_OP/confirm" "{\"confirmation\":\"$CRT_TOKEN\",\"password\":\"Smoke-Admin-123!\"}" "$CSRF")
+    check "live partition create confirmed" 200 "$S" '"state":"queued"' "$WORK/body"
+    wait_op "$CRT_OP" 60
+    check "live partition create succeeded" "succeeded" "$(cat "$WORK/opstate")"
+    S=$(api "$ADMIN_JAR" GET /api/admin/storage/inventory)
+    if python3 -c "import json,sys;inv=json.load(open('$WORK/body'));sys.exit(0 if any(d.get('path')=='$LOOP2_DEV' and len(d['partitions'])==1 and d['partitions'][0]['sizeBytes']==33554432 for d in inv['devices']) else 1)"; then pass "created 32M partition in inventory"; else fail "created 32M partition in inventory"; fi
+  else
+    echo "  SKIP live format/partition (loop partition not in inventory)"
+  fi
+  losetup -d "$LOOP2DEV" 2>/dev/null; LOOP2DEV=""
+else
+  echo "  SKIP live format/partition (needs a loop device and sfdisk)"
 fi
 
 # --- Frontend serves the new apps -------------------------------------------

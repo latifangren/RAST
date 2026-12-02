@@ -147,6 +147,66 @@ impl StorageHelperClient {
         Ok(())
     }
 
+    pub async fn format(
+        &self,
+        operation_id: &str,
+        expected: protocol::PartitionIdentity,
+        filesystem: &str,
+        label: Option<String>,
+    ) -> Result<protocol::FormattedInfo, HelperError> {
+        let response = self
+            .roundtrip(Request::Format {
+                operation_id: operation_id.to_string(),
+                expected,
+                filesystem: filesystem.to_string(),
+                label,
+            })
+            .await?;
+        response.formatted.ok_or_else(|| {
+            HelperError::Protocol(
+                "helper accepted the format but reported nothing formatted".into(),
+            )
+        })
+    }
+
+    pub async fn partition_create(
+        &self,
+        operation_id: &str,
+        expected: protocol::DeviceIdentity,
+        size_bytes: u64,
+    ) -> Result<protocol::PartitionInfo, HelperError> {
+        let response = self
+            .roundtrip(Request::PartitionCreate {
+                operation_id: operation_id.to_string(),
+                expected,
+                size_bytes,
+            })
+            .await?;
+        response.partition.ok_or_else(|| {
+            HelperError::Protocol(
+                "helper accepted the partition create but reported no partition".into(),
+            )
+        })
+    }
+
+    pub async fn partition_delete(
+        &self,
+        operation_id: &str,
+        expected: protocol::PartitionIdentity,
+    ) -> Result<protocol::PartitionInfo, HelperError> {
+        let response = self
+            .roundtrip(Request::PartitionDelete {
+                operation_id: operation_id.to_string(),
+                expected,
+            })
+            .await?;
+        response.partition.ok_or_else(|| {
+            HelperError::Protocol(
+                "helper accepted the partition delete but reported no partition".into(),
+            )
+        })
+    }
+
     async fn roundtrip(&self, request: Request) -> Result<Response, HelperError> {
         let mut stream = tokio::time::timeout(
             Duration::from_secs(protocol::CONNECT_TIMEOUT_SECS),
@@ -247,6 +307,8 @@ mod tests {
                 message: None,
                 version: Some("0.11.0".into()),
                 mounted: None,
+                formatted: None,
+                partition: None,
             },
             _ => Response::failed("unexpected", "unexpected".into()),
         })

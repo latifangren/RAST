@@ -53,6 +53,7 @@ use crate::{
 
 /// One partition / filesystem on a block device.
 #[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PartitionDto {
     pub name: String,
     pub path: String,
@@ -65,6 +66,7 @@ pub struct PartitionDto {
 
 /// One physical block device (disk, USB stick, ...).
 #[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DeviceDto {
     pub name: String,
     pub path: String,
@@ -80,6 +82,7 @@ pub struct DeviceDto {
 
 /// One mounted filesystem, from the kernel mount table.
 #[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct MountDto {
     pub source: String,
     pub mount_point: String,
@@ -95,6 +98,7 @@ pub struct MountDto {
 
 /// RAST's own volumes, for context next to the host mounts.
 #[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RastVolumesDto {
     pub data_dir: String,
     pub storage_dir: String,
@@ -106,6 +110,7 @@ pub struct RastVolumesDto {
 
 /// Whole read-only inventory snapshot.
 #[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct InventoryDto {
     pub devices: Vec<DeviceDto>,
     pub mounts: Vec<MountDto>,
@@ -408,6 +413,7 @@ pub fn collect_inventory(cfg: &Config) -> InventoryDto {
 /// One Host Files root: a built-in read-only root, or a root an administrator
 /// explicitly approved (and stored in `host_roots`).
 #[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct HostRootDto {
     pub id: String,
     pub label: String,
@@ -742,6 +748,7 @@ pub fn resolve_host_path(base: &Path, rel: &str) -> AppResult<PathBuf> {
 
 /// One entry of a host directory listing.
 #[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct HostEntryDto {
     pub name: String,
     /// Logical path (`/a/b`), relative to the root.
@@ -993,5 +1000,39 @@ mod tests {
         assert_eq!(entries[0].name, "sub");
         assert_eq!(entries[1].kind, "file");
         assert_eq!(entries[1].name, "top.txt");
+    }
+
+    #[test]
+    fn inventory_dtos_serialize_as_camel_case() {
+        // The Storage Manager and Host Files frontends read camelCase keys
+        // (sizeBytes, mountPoint, partUuid, ...). The DTOs used to serialize
+        // snake_case, so every partition read as unmounted with an unknown
+        // size and the smoke script's `part["sizeBytes"]` raised KeyError.
+        let part = PartitionDto {
+            name: "vdc1".to_string(),
+            path: "/dev/vdc1".to_string(),
+            size_bytes: 1_311_956_992,
+            filesystem: None,
+            uuid: None,
+            part_uuid: Some("abc-1".to_string()),
+            mount_point: None,
+        };
+        let json = serde_json::to_value(&part).expect("serializes");
+        assert_eq!(json["sizeBytes"], 1_311_956_992);
+        assert_eq!(json["partUuid"], "abc-1");
+        assert_eq!(json["mountPoint"], serde_json::Value::Null);
+        assert!(json.get("size_bytes").is_none());
+        let entry = HostEntryDto {
+            name: "top.txt".to_string(),
+            path: "/top.txt".to_string(),
+            kind: "file".to_string(),
+            size_bytes: Some(4),
+            modified_ms: Some(1_700_000_000_000),
+            target: None,
+        };
+        let json = serde_json::to_value(&entry).expect("serializes");
+        assert_eq!(json["sizeBytes"], 4);
+        assert_eq!(json["modifiedMs"], 1_700_000_000_000_i64);
+        assert!(json.get("size_bytes").is_none());
     }
 }

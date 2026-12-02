@@ -163,6 +163,155 @@ pub fn covers_rast_dir(path: &Path, data_dir: &Path, storage_dir: &Path) -> bool
         || storage_dir.starts_with(path)
 }
 
+// ---------------------------------------------------------------------------
+// Tahap 4 — format / partition policy
+// ---------------------------------------------------------------------------
+
+/// Smallest partition a create request may ask for (1 MiB). Sizes must be
+/// a whole number of MiB: sector math stays exact and the UI can offer a
+/// plain MiB field.
+pub const MIN_PARTITION_BYTES: u64 = 1_048_576;
+
+/// Maximum filesystem label length, per `mkfs` man page. `btrfs` allows
+/// 255; the others are short, and `vfat` truncates at 11.
+pub fn max_label_len(filesystem: &str) -> Option<usize> {
+    match filesystem {
+        "ext4" => Some(16),
+        "xfs" => Some(12),
+        "btrfs" => Some(255),
+        "vfat" => Some(11),
+        "exfat" => Some(15),
+        _ => None,
+    }
+}
+
+/// Validate a `mkfs` label for `filesystem`. Empty means "no label". A
+/// label is printable ASCII without `/`, without control characters and
+/// without leading/trailing whitespace; the filesystem's length limit
+/// applies. The label is passed as one argv element (no shell), so spaces
+/// inside it are safe.
+pub fn validate_format_label(filesystem: &str, label: &str) -> Result<Option<String>, String> {
+    let Some(max) = max_label_len(filesystem) else {
+        return Err(format!(
+            "filesystem not supported for formatting: {filesystem}"
+        ));
+    };
+    if label.is_empty() {
+        return Ok(None);
+    }
+    if label.len() > max {
+        return Err(format!(
+            "label for {filesystem} is at most {max} characters, got {}",
+            label.chars().count()
+        ));
+    }
+    if label != label.trim()
+        || label.bytes().any(|b| b < 0x20 || b == 0x7f || b == b'/')
+        || !label.is_ascii()
+    {
+        return Err(
+            "label must be printable ASCII without '/' and without leading or trailing whitespace"
+                .into(),
+        );
+    }
+    Ok(Some(label.to_string()))
+}
+
+/// Validate a partition-create size against the free space the helper
+/// found. Must be at least [`MIN_PARTITION_BYTES`], at most `free_bytes`,
+/// and a whole number of MiB.
+pub fn validate_partition_size(size_bytes: u64, free_bytes: u64) -> Result<u64, String> {
+    if size_bytes < MIN_PARTITION_BYTES {
+        return Err(format!(
+            "partition size must be at least {} MiB",
+            MIN_PARTITION_BYTES / 1_048_576
+        ));
+    }
+    if !size_bytes.is_multiple_of(MIN_PARTITION_BYTES) {
+        return Err("partition size must be a whole number of MiB".into());
+    }
+    if size_bytes > free_bytes {
+        return Err(format!(
+            "partition size {size_bytes} exceeds the free space {free_bytes}"
+        ));
+    }
+    Ok(size_bytes)
+}
+
+/// Validate a partition number as `sfdisk` prints it (1-based).
+pub fn validate_partition_number(number: u32) -> Result<u32, String> {
+    if (1..=128).contains(&number) {
+        Ok(number)
+    } else {
+        Err(format!("invalid partition number: {number}"))
+    }
+}
+
+/// Validate a whole-disk device path spelling: exactly `/dev/<name>`, one
+/// component, no `..`, no slash inside the name. The caller still has to
+/// confirm the path is a block device — this only validates the spelling,
+/// so a forged string cannot smuggle `/dev/../` or a sysfs path in.
+pub fn validate_device_path(path: &str) -> Result<PathBuf, String> {
+    if path.is_empty() || path.bytes().any(|b| b == 0 || b.is_ascii_control()) {
+        return Err("device path must not be empty or contain control bytes".into());
+    }
+    let parsed = Path::new(path);
+    if !parsed.is_absolute() {
+        return Err(format!("device path must be absolute: {path}"));
+    }
+    let mut components = parsed.components();
+    if components.next() != Some(Component::RootDir)
+        || components.next() != Some(Component::Normal(std::ffi::OsStr::new("dev")))
+    {
+        return Err(format!("device path must live under /dev: {path}"));
+    }
+    let Some(Component::Normal(name)) = components.next() else {
+        return Err(format!(
+            "device path must name one device under /dev: {path}"
+        ));
+    };
+    if components.next().is_some() {
+        return Err(format!("device path must be exactly /dev/<name>: {path}"));
+    }
+    let name = name.to_string_lossy();
+    if name.is_empty()
+        || name.starts_with('.')
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
+    {
+        return Err(format!("unsafe device name: {path}"));
+    }
+    Ok(PathBuf::from(path))
+}
+
+/// Free sector intervals in `[first_lba, last_lba]` not covered by any
+/// partition. `partitions` is `(start_sector, size_sectors)` per
+/// partition, in any order. Pure function, unit-tested — the helper uses
+/// it to pick the largest gap for a create, and the server uses it to
+/// preview free space.
+pub fn free_gaps(partitions: &[(u64, u64)], first_lba: u64, last_lba: u64) -> Vec<(u64, u64)> {
+    let mut spans: Vec<(u64, u64)> = partitions
+        .iter()
+        .map(|&(start, size)| (start, start.saturating_add(size)))
+        .filter(|&(start, end)| end > first_lba && start <= last_lba)
+        .map(|(start, end)| (start.max(first_lba), end.min(last_lba + 1)))
+        .collect();
+    spans.sort_unstable();
+    let mut gaps = Vec::new();
+    let mut cursor = first_lba;
+    for (start, end) in spans {
+        if start > cursor {
+            gaps.push((cursor, start - cursor));
+        }
+        cursor = cursor.max(end);
+    }
+    if cursor <= last_lba {
+        gaps.push((cursor, last_lba + 1 - cursor));
+    }
+    gaps
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -222,5 +371,67 @@ mod tests {
         let flags = mount_flags(false, &["noatime".to_string()]);
         assert_eq!(flags & libc::MS_RDONLY as libc::c_ulong, 0);
         assert_ne!(flags & libc::MS_NOATIME as libc::c_ulong, 0);
+    }
+
+    #[test]
+    fn format_label_limits_follow_the_filesystem() {
+        assert_eq!(validate_format_label("ext4", "").unwrap(), None);
+        assert_eq!(
+            validate_format_label("ext4", "data").unwrap(),
+            Some("data".to_string())
+        );
+        assert!(validate_format_label("ext4", "12345678901234567").is_err());
+        assert!(validate_format_label("xfs", "1234567890123").is_err());
+        assert!(validate_format_label("vfat", "123456789012").is_err());
+        assert!(validate_format_label("vfat", "DATA-01").is_ok());
+        assert!(validate_format_label("ext4", "a/b").is_err());
+        assert!(validate_format_label("ext4", " lead").is_err());
+        assert!(validate_format_label("ntfs", "data").is_err());
+    }
+
+    #[test]
+    fn partition_size_must_be_mib_aligned_and_fit() {
+        assert_eq!(
+            validate_partition_size(1_048_576, 2_097_152).unwrap(),
+            1_048_576
+        );
+        assert!(validate_partition_size(0, 2_097_152).is_err());
+        assert!(validate_partition_size(1_048_577, 2_097_152).is_err());
+        assert!(validate_partition_size(3_145_728, 2_097_152).is_err());
+    }
+
+    #[test]
+    fn device_path_must_be_one_component_under_dev() {
+        assert_eq!(
+            validate_device_path("/dev/sdb").unwrap(),
+            PathBuf::from("/dev/sdb")
+        );
+        assert!(validate_device_path("/dev/sdb1").is_ok());
+        for bad in [
+            "",
+            "sdb",
+            "/dev",
+            "/dev/",
+            "/dev/disk/by-uuid/x",
+            "/dev/../etc/passwd",
+            "/sys/block/sda",
+        ] {
+            assert!(validate_device_path(bad).is_err(), "{bad}");
+        }
+        assert!(validate_partition_number(1).is_ok());
+        assert!(validate_partition_number(0).is_err());
+        assert!(validate_partition_number(129).is_err());
+    }
+
+    #[test]
+    fn free_gaps_cover_the_complement() {
+        assert_eq!(free_gaps(&[], 34, 100), vec![(34, 67)]);
+        assert_eq!(
+            free_gaps(&[(34, 10), (60, 10)], 34, 100),
+            vec![(44, 16), (70, 31)]
+        );
+        // Overlapping and out-of-range spans collapse; a full disk has no gap.
+        assert_eq!(free_gaps(&[(30, 80)], 34, 100), vec![]);
+        assert_eq!(free_gaps(&[(34, 67)], 34, 100), vec![]);
     }
 }

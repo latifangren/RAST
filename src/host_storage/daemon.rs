@@ -32,7 +32,10 @@ use tokio::{
 
 use super::{
     policy,
-    protocol::{self, MountedInfo, Request, Response},
+    protocol::{
+        self, DeviceIdentity, FormattedInfo, MountedInfo, PartitionIdentity, PartitionInfo,
+        Request, Response,
+    },
 };
 use crate::{docker::exec::read_line_capped, terminal::helper::passwd_by_name};
 
@@ -77,6 +80,8 @@ async fn serve_connection(stream: UnixStream) {
             message: None,
             version: Some(crate::VERSION.to_string()),
             mounted: None,
+            formatted: None,
+            partition: None,
         },
         Request::MountExisting {
             operation_id,
@@ -111,6 +116,52 @@ async fn serve_connection(stream: UnixStream) {
             tokio::task::spawn_blocking(move || do_unmount(request))
                 .await
                 .unwrap_or_else(|_| Response::failed("helper_error", "unmount task failed".into()))
+        }
+        Request::Format {
+            operation_id,
+            expected,
+            filesystem,
+            label,
+        } => {
+            let request = FormatRequest {
+                operation_id,
+                expected,
+                filesystem,
+                label,
+            };
+            tokio::task::spawn_blocking(move || do_format(request))
+                .await
+                .unwrap_or_else(|_| Response::failed("helper_error", "format task failed".into()))
+        }
+        Request::PartitionCreate {
+            operation_id,
+            expected,
+            size_bytes,
+        } => {
+            let request = PartitionCreateRequest {
+                operation_id,
+                expected,
+                size_bytes,
+            };
+            tokio::task::spawn_blocking(move || do_partition_create(request))
+                .await
+                .unwrap_or_else(|_| {
+                    Response::failed("helper_error", "partition create task failed".into())
+                })
+        }
+        Request::PartitionDelete {
+            operation_id,
+            expected,
+        } => {
+            let request = PartitionDeleteRequest {
+                operation_id,
+                expected,
+            };
+            tokio::task::spawn_blocking(move || do_partition_delete(request))
+                .await
+                .unwrap_or_else(|_| {
+                    Response::failed("helper_error", "partition delete task failed".into())
+                })
         }
     };
     respond_async(&mut writer, response).await;
@@ -388,6 +439,8 @@ fn do_mount(request: MountRequest) -> Response {
             options: policy::describe_flags(request.read_only, &options),
             read_only: request.read_only,
         }),
+        formatted: None,
+        partition: None,
     }
 }
 
@@ -487,6 +540,731 @@ fn do_unmount(request: UnmountRequest) -> Response {
     Response::ok()
 }
 
+// ---------------------------------------------------------------------------
+// Tahap 4 — format / partition. Same rules as mount: typed requests, fixed
+// argv, no shell, identity re-verified from the disk itself. These are the
+// only operations that destroy data, and they refuse a target that is
+// mounted or whose identity no longer matches, instead of touching it.
+// ---------------------------------------------------------------------------
+
+struct FormatRequest {
+    operation_id: String,
+    expected: PartitionIdentity,
+    filesystem: String,
+    label: Option<String>,
+}
+
+struct PartitionCreateRequest {
+    operation_id: String,
+    expected: DeviceIdentity,
+    size_bytes: u64,
+}
+
+struct PartitionDeleteRequest {
+    operation_id: String,
+    expected: PartitionIdentity,
+}
+
+/// All `blkid -o export` tags for a device (`TYPE`, `UUID`, `PARTUUID`,
+/// ...). Fixed argv, no shell.
+fn blkid_export_sync(device: &Path) -> Option<std::collections::HashMap<String, String>> {
+    let output = std::process::Command::new("blkid")
+        .args(["-o", "export"])
+        .arg(device)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut map = std::collections::HashMap::new();
+    for line in text.lines() {
+        if let Some((key, value)) = line.split_once('=') {
+            map.insert(key.to_string(), value.to_string());
+        }
+    }
+    Some(map)
+}
+
+/// One sysfs text file, trimmed. `None` when unreadable.
+fn sysfs_text(path: &Path) -> Option<String> {
+    std::fs::read_to_string(path)
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+/// The block-device spelling of partition `number` on `disk`:
+/// `/dev/nvme0n1p2` when the disk name ends in a digit, `/dev/sdb1`
+/// otherwise — the kernel's own naming rule.
+fn partition_device_path(disk: &Path, number: u32) -> PathBuf {
+    let name = disk.file_name().unwrap_or_default().to_string_lossy();
+    if name.chars().last().is_some_and(|c| c.is_ascii_digit()) {
+        disk.with_file_name(format!("{name}p{number}"))
+    } else {
+        disk.with_file_name(format!("{name}{number}"))
+    }
+}
+
+/// Is the partition named `name` (`sdb1`) currently mounted? The mount
+/// table is the only authority here.
+fn partition_is_mounted(device: &Path) -> bool {
+    crate::host_storage::read_mount_entries()
+        .iter()
+        .any(|m| same_device(&m.source, device))
+}
+
+/// Verify a partition identity from the disk itself: the device exists
+/// and is a block device, its size and (when supplied) PARTUUID,
+/// filesystem UUID and disk serial all match. Returns the partition's
+/// device path. A mismatch is `identity_conflict` and nothing is written.
+fn verify_partition_identity(expected: &PartitionIdentity) -> Result<PathBuf, (String, String)> {
+    let disk = policy::validate_device_path(&expected.device_path)
+        .map_err(|message| ("identity_conflict".to_string(), message))?;
+    let number = policy::validate_partition_number(expected.partition_number)
+        .map_err(|message| ("identity_conflict".to_string(), message))?;
+    let part_path = partition_device_path(&disk, number);
+    let canonical = std::fs::canonicalize(&part_path).map_err(|_| {
+        (
+            "identity_conflict".to_string(),
+            format!("no partition {} on {}", number, disk.display()),
+        )
+    })?;
+    let meta = std::fs::metadata(&canonical).map_err(|_| {
+        (
+            "identity_conflict".to_string(),
+            format!("no partition {} on {}", number, disk.display()),
+        )
+    })?;
+    if !meta.file_type().is_block_device() {
+        return Err((
+            "identity_conflict".to_string(),
+            format!("{} is not a block device", part_path.display()),
+        ));
+    }
+    let disk_name = disk
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    let part_name = part_path
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    let sectors: u64 = sysfs_text(&PathBuf::from(format!(
+        "/sys/block/{disk_name}/{part_name}/size"
+    )))
+    .and_then(|value| value.parse().ok())
+    .ok_or_else(|| {
+        (
+            "identity_conflict".to_string(),
+            format!("cannot read the size of {}", part_path.display()),
+        )
+    })?;
+    let sector_size: u64 = sysfs_text(&PathBuf::from(format!(
+        "/sys/block/{disk_name}/queue/logical_block_size"
+    )))
+    .and_then(|value| value.parse().ok())
+    .unwrap_or(512);
+    if sectors.saturating_mul(sector_size) != expected.size_bytes {
+        return Err((
+            "identity_conflict".to_string(),
+            format!(
+                "partition {} on {} is {} bytes now, not {}",
+                number,
+                disk.display(),
+                sectors.saturating_mul(sector_size),
+                expected.size_bytes
+            ),
+        ));
+    }
+    if let Some(serial) = &expected.device_serial {
+        let actual = sysfs_text(&PathBuf::from(format!(
+            "/sys/block/{disk_name}/device/serial"
+        )));
+        if actual.as_deref() != Some(serial.as_str()) {
+            return Err((
+                "identity_conflict".to_string(),
+                format!("disk {} serial no longer matches", disk.display()),
+            ));
+        }
+    }
+    let tags = blkid_export_sync(&canonical).unwrap_or_default();
+    if let Some(part_uuid) = &expected.part_uuid {
+        if tags.get("PARTUUID").map(String::as_str) != Some(part_uuid.as_str()) {
+            return Err((
+                "identity_conflict".to_string(),
+                format!("partition {} PARTUUID no longer matches", number),
+            ));
+        }
+    }
+    if let Some(fs_uuid) = &expected.filesystem_uuid {
+        if tags.get("UUID").map(String::as_str) != Some(fs_uuid.as_str()) {
+            return Err((
+                "identity_conflict".to_string(),
+                format!("partition {} filesystem UUID no longer matches", number),
+            ));
+        }
+    }
+    Ok(canonical)
+}
+
+/// Verify a whole-disk identity: the path is a block device, it is a disk
+/// (not a partition — partitions carry a `partition` file in sysfs), its
+/// size and (when supplied) serial match. Returns the disk path and its
+/// sysfs name.
+fn verify_device_identity(
+    expected: &DeviceIdentity,
+) -> Result<(PathBuf, String), (String, String)> {
+    let disk = policy::validate_device_path(&expected.device_path)
+        .map_err(|message| ("identity_conflict".to_string(), message))?;
+    let canonical = std::fs::canonicalize(&disk).map_err(|_| {
+        (
+            "identity_conflict".to_string(),
+            format!("no device at {}", disk.display()),
+        )
+    })?;
+    let meta = std::fs::metadata(&canonical).map_err(|_| {
+        (
+            "identity_conflict".to_string(),
+            format!("no device at {}", disk.display()),
+        )
+    })?;
+    if !meta.file_type().is_block_device() {
+        return Err((
+            "identity_conflict".to_string(),
+            format!("{} is not a block device", disk.display()),
+        ));
+    }
+    let name = disk
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    if std::fs::metadata(format!("/sys/block/{name}/partition")).is_ok() {
+        return Err((
+            "identity_conflict".to_string(),
+            format!("{} is a partition, not a whole disk", disk.display()),
+        ));
+    }
+    let sectors: u64 = sysfs_text(&PathBuf::from(format!("/sys/block/{name}/size")))
+        .and_then(|value| value.parse().ok())
+        .ok_or_else(|| {
+            (
+                "identity_conflict".to_string(),
+                format!("cannot read the size of {}", disk.display()),
+            )
+        })?;
+    let sector_size: u64 = sysfs_text(&PathBuf::from(format!(
+        "/sys/block/{name}/queue/logical_block_size"
+    )))
+    .and_then(|value| value.parse().ok())
+    .unwrap_or(512);
+    if sectors.saturating_mul(sector_size) != expected.size_bytes {
+        return Err((
+            "identity_conflict".to_string(),
+            format!(
+                "disk {} is {} bytes now, not {}",
+                disk.display(),
+                sectors.saturating_mul(sector_size),
+                expected.size_bytes
+            ),
+        ));
+    }
+    if let Some(serial) = &expected.device_serial {
+        let actual = sysfs_text(&PathBuf::from(format!("/sys/block/{name}/device/serial")));
+        if actual.as_deref() != Some(serial.as_str()) {
+            return Err((
+                "identity_conflict".to_string(),
+                format!("disk {} serial no longer matches", disk.display()),
+            ));
+        }
+    }
+    Ok((canonical, name))
+}
+
+/// One row of `sfdisk --dump`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PartitionRow {
+    number: u32,
+    start: u64,
+    size: u64,
+    type_id: String,
+    uuid: Option<String>,
+}
+
+/// A parsed partition table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PartitionTable {
+    label: String,
+    first_lba: u64,
+    last_lba: u64,
+    sector_size: u64,
+    partitions: Vec<PartitionRow>,
+}
+
+/// Parse `sfdisk --dump` output. Pure function, unit-tested. Header lines
+/// are `key: value`; partition lines are
+/// `/dev/sdb1 : start=..., size=..., type=..., uuid=...` (the uuid only
+/// exists on GPT). A dump without a `label:` line is not a partition
+/// table.
+fn parse_sfdisk_dump(device: &Path, text: &str) -> Result<PartitionTable, (String, String)> {
+    let mut label: Option<String> = None;
+    let mut first_lba: Option<u64> = None;
+    let mut last_lba: Option<u64> = None;
+    let mut sector_size: u64 = 512;
+    let mut partitions: Vec<PartitionRow> = Vec::new();
+    let device_str = device.to_string_lossy();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some((key, value)) = line.split_once(':') {
+            let key = key.trim();
+            let value = value.trim();
+            match key {
+                "label" => label = Some(value.to_string()),
+                "first-lba" => first_lba = value.parse().ok(),
+                "last-lba" => last_lba = value.parse().ok(),
+                "sector-size" => sector_size = value.parse().unwrap_or(512),
+                _ => {}
+            }
+            // A partition line also has a colon, but its key is the device
+            // path (e.g. `/dev/sdb1`); handle it below instead.
+            if let Some(number) = partition_number_from_dump_line(device, key) {
+                let mut start: Option<u64> = None;
+                let mut size: Option<u64> = None;
+                let mut type_id: Option<String> = None;
+                let mut uuid: Option<String> = None;
+                for field in value.split(',') {
+                    let field = field.trim();
+                    if let Some((fkey, fvalue)) = field.split_once('=') {
+                        match fkey.trim() {
+                            "start" => start = fvalue.trim().parse().ok(),
+                            "size" => size = fvalue.trim().parse().ok(),
+                            "type" => type_id = Some(fvalue.trim().to_string()),
+                            "uuid" => uuid = Some(fvalue.trim().to_string()),
+                            _ => {}
+                        }
+                    }
+                }
+                if let (Some(start), Some(size), Some(type_id)) = (start, size, type_id) {
+                    partitions.push(PartitionRow {
+                        number,
+                        start,
+                        size,
+                        type_id,
+                        uuid,
+                    });
+                }
+            }
+            continue;
+        }
+        let _ = device_str;
+    }
+    let Some(label) = label else {
+        return Err((
+            "no_partition_table".to_string(),
+            format!("{} has no partition table", device.display()),
+        ));
+    };
+    let (Some(first_lba), Some(last_lba)) = (first_lba, last_lba) else {
+        return Err((
+            "helper_error".to_string(),
+            "cannot parse the partition table bounds".into(),
+        ));
+    };
+    partitions.sort_by_key(|row| row.number);
+    Ok(PartitionTable {
+        label,
+        first_lba,
+        last_lba,
+        sector_size,
+        partitions,
+    })
+}
+
+/// The partition number of a dump line whose left side is a device path
+/// under `device` (`/dev/sdb1` → 1, `/dev/nvme0n1p2` → 2). `None` for
+/// header lines and other devices.
+fn partition_number_from_dump_line(device: &Path, left: &str) -> Option<u32> {
+    let device_str = device.to_string_lossy();
+    let rest = left.strip_prefix(device_str.as_ref())?;
+    let rest = rest.strip_prefix('p').unwrap_or(rest);
+    if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    rest.parse().ok()
+}
+
+/// Read the partition table of `device` with `sfdisk --dump` (fixed argv,
+/// no shell). A missing `sfdisk` is `tool_missing`, not a generic error,
+/// so the admin knows which package to install.
+fn read_partition_table(device: &Path) -> Result<PartitionTable, (String, String)> {
+    let output = run_tool(
+        "sfdisk",
+        &["--dump", &device.to_string_lossy()],
+        &[],
+        "helper_error",
+    )?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    parse_sfdisk_dump(device, &text)
+}
+
+/// Run a command with fixed argv and an optional stdin payload, capturing
+/// output. Missing binary → `tool_missing`; non-zero exit → `code` with
+/// the last stderr line (tool errors name device paths only — safe to
+/// show an administrator).
+fn run_tool(
+    binary: &str,
+    args: &[&str],
+    stdin: &[u8],
+    code: &str,
+) -> Result<std::process::Output, (String, String)> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let mut child = match Command::new(binary)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Err((
+                "tool_missing".to_string(),
+                format!("{binary} is not installed on this host"),
+            ));
+        }
+        Err(e) => {
+            return Err((
+                "helper_error".to_string(),
+                format!("cannot run {binary}: {e}"),
+            ));
+        }
+    };
+    if !stdin.is_empty() {
+        if let Some(mut input) = child.stdin.take() {
+            let _ = input.write_all(stdin);
+        }
+    }
+    let output = child.wait_with_output().map_err(|e| {
+        (
+            "helper_error".to_string(),
+            format!("cannot run {binary}: {e}"),
+        )
+    })?;
+    if output.status.success() {
+        Ok(output)
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let last = stderr
+            .lines()
+            .rev()
+            .find(|line| !line.trim().is_empty())
+            .unwrap_or("command failed")
+            .trim();
+        let last: String = last.chars().take(200).collect();
+        Err((code.to_string(), format!("{binary} failed: {last}")))
+    }
+}
+
+/// `mkfs` argv for a filesystem. `None` for an unsupported filesystem
+/// (the caller maps that to `filesystem_unsupported`).
+fn mkfs_argv(
+    filesystem: &str,
+    label: &Option<String>,
+    device: &Path,
+) -> Option<(String, Vec<String>)> {
+    let device = device.to_string_lossy().into_owned();
+    let (binary, mut args) = match filesystem {
+        "ext4" => ("mkfs.ext4".to_string(), vec!["-F".to_string()]),
+        "xfs" => ("mkfs.xfs".to_string(), vec!["-f".to_string()]),
+        "btrfs" => ("mkfs.btrfs".to_string(), vec!["-f".to_string()]),
+        "vfat" => ("mkfs.vfat".to_string(), vec![]),
+        "exfat" => ("mkfs.exfat".to_string(), vec![]),
+        _ => return None,
+    };
+    match filesystem {
+        "ext4" | "xfs" | "btrfs" => {
+            if let Some(label) = label {
+                args.push("-L".into());
+                args.push(label.clone());
+            }
+        }
+        "vfat" | "exfat" => {
+            if let Some(label) = label {
+                args.push("-n".into());
+                args.push(label.clone());
+            }
+        }
+        _ => {}
+    }
+    args.push(device);
+    Some((binary, args))
+}
+
+fn do_format(request: FormatRequest) -> Response {
+    tracing::info!(
+        operation_id = %request.operation_id,
+        device = %request.expected.device_path,
+        partition = %request.expected.partition_number,
+        filesystem = %request.filesystem,
+        "helper format requested"
+    );
+    if !policy::SUPPORTED_FILESYSTEMS.contains(&request.filesystem.as_str()) {
+        return Response::failed(
+            "filesystem_unsupported",
+            format!(
+                "filesystem not supported for formatting: {}",
+                request.filesystem
+            ),
+        );
+    }
+    let label = match policy::validate_format_label(
+        &request.filesystem,
+        request.label.as_deref().unwrap_or(""),
+    ) {
+        Ok(label) => label,
+        Err(message) => return Response::failed("helper_error", message),
+    };
+    let part_path = match verify_partition_identity(&request.expected) {
+        Ok(path) => path,
+        Err((code, message)) => return Response::failed(&code, message),
+    };
+    if partition_is_mounted(&part_path) {
+        return Response::failed(
+            "target_mounted",
+            format!(
+                "{} is mounted; unmount it before formatting",
+                part_path.display()
+            ),
+        );
+    }
+    let Some((binary, args)) = mkfs_argv(&request.filesystem, &label, &part_path) else {
+        return Response::failed(
+            "filesystem_unsupported",
+            format!(
+                "filesystem not supported for formatting: {}",
+                request.filesystem
+            ),
+        );
+    };
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    if let Err((code, message)) = run_tool(&binary, &arg_refs, &[], "format_failed") {
+        return Response::failed(&code, message);
+    }
+    // Verify the new filesystem before claiming success: the type must be
+    // the one requested and a fresh UUID must exist.
+    let tags = blkid_export_sync(&part_path).unwrap_or_default();
+    match tags.get("TYPE").map(String::as_str) {
+        Some(detected) if detected == request.filesystem => {}
+        Some(detected) => {
+            return Response::failed(
+                "format_failed",
+                format!(
+                    "filesystem after format is {detected}, not {}",
+                    request.filesystem
+                ),
+            );
+        }
+        None => {
+            return Response::failed(
+                "format_failed",
+                "cannot identify the filesystem after format".into(),
+            );
+        }
+    }
+    let Some(filesystem_uuid) = tags.get("UUID").cloned() else {
+        return Response::failed("format_failed", "no filesystem UUID after format".into());
+    };
+    Response {
+        ok: true,
+        code: None,
+        message: None,
+        version: None,
+        mounted: None,
+        formatted: Some(FormattedInfo {
+            filesystem: request.filesystem,
+            filesystem_uuid,
+            part_uuid: tags.get("PARTUUID").cloned(),
+        }),
+        partition: None,
+    }
+}
+
+/// GPT type UUID for a Linux filesystem partition; MBR uses type `83`.
+const GPT_LINUX_FILESYSTEM: &str = "0FC63DAF-8483-4772-8E79-3D69D8477DE4";
+
+fn do_partition_create(request: PartitionCreateRequest) -> Response {
+    tracing::info!(
+        operation_id = %request.operation_id,
+        device = %request.expected.device_path,
+        size_bytes = %request.size_bytes,
+        "helper partition create requested"
+    );
+    if let Err(message) = policy::validate_partition_size(request.size_bytes, u64::MAX) {
+        return Response::failed("helper_error", message);
+    }
+    let (disk, _name) = match verify_device_identity(&request.expected) {
+        Ok(pair) => pair,
+        Err((code, message)) => return Response::failed(&code, message),
+    };
+    let table = match read_partition_table(&disk) {
+        Ok(table) => table,
+        Err((code, message)) => return Response::failed(&code, message),
+    };
+    if table.label != "gpt" && table.label != "dos" {
+        return Response::failed(
+            "partition_failed",
+            format!("unsupported partition table type: {}", table.label),
+        );
+    }
+    if table.label == "dos" {
+        if table.partitions.len() >= 4 {
+            return Response::failed(
+                "partition_failed",
+                "MBR disk already has 4 primary partitions".into(),
+            );
+        }
+        if table
+            .partitions
+            .iter()
+            .any(|row| matches!(row.type_id.to_ascii_lowercase().as_str(), "5" | "0f" | "85"))
+        {
+            return Response::failed(
+                "partition_failed",
+                "disks with an extended partition are not supported".into(),
+            );
+        }
+    }
+    let spans: Vec<(u64, u64)> = table
+        .partitions
+        .iter()
+        .map(|row| (row.start, row.size))
+        .collect();
+    let gaps = policy::free_gaps(&spans, table.first_lba, table.last_lba);
+    let Some(&(gap_start, gap_size)) = gaps.iter().max_by_key(|&(_, size)| size) else {
+        return Response::failed("no_free_space", "disk has no free space".into());
+    };
+    let sector_size = table.sector_size.max(1);
+    let align_sectors = policy::MIN_PARTITION_BYTES / sector_size;
+    let start = gap_start.div_ceil(align_sectors) * align_sectors;
+    let sectors = request.size_bytes / sector_size;
+    if start < gap_start || start.saturating_add(sectors) > gap_start + gap_size {
+        return Response::failed(
+            "no_free_space",
+            "no free space large enough for the requested size at a 1 MiB boundary".into(),
+        );
+    }
+    let type_id = if table.label == "gpt" {
+        GPT_LINUX_FILESYSTEM.to_string()
+    } else {
+        "83".to_string()
+    };
+    let script = format!("{start}, {sectors}, {type_id}\n");
+    if let Err((code, message)) = run_tool(
+        "sfdisk",
+        &[&disk.to_string_lossy()],
+        script.as_bytes(),
+        "partition_failed",
+    ) {
+        return Response::failed(&code, message);
+    }
+    // Re-read the table: the new partition is the one at the start sector
+    // we asked for.
+    let after = match read_partition_table(&disk) {
+        Ok(table) => table,
+        Err((code, message)) => return Response::failed(&code, message),
+    };
+    let Some(row) = after.partitions.iter().find(|row| row.start == start) else {
+        return Response::failed(
+            "partition_failed",
+            "partition was created but cannot be found in the new table".into(),
+        );
+    };
+    Response {
+        ok: true,
+        code: None,
+        message: None,
+        version: None,
+        mounted: None,
+        formatted: None,
+        partition: Some(PartitionInfo {
+            device_path: disk.to_string_lossy().into_owned(),
+            partition_number: row.number,
+            part_uuid: row.uuid.clone(),
+            size_bytes: row.size * sector_size,
+        }),
+    }
+}
+
+fn do_partition_delete(request: PartitionDeleteRequest) -> Response {
+    tracing::info!(
+        operation_id = %request.operation_id,
+        device = %request.expected.device_path,
+        partition = %request.expected.partition_number,
+        "helper partition delete requested"
+    );
+    let part_path = match verify_partition_identity(&request.expected) {
+        Ok(path) => path,
+        Err((code, message)) => return Response::failed(&code, message),
+    };
+    if partition_is_mounted(&part_path) {
+        return Response::failed(
+            "target_mounted",
+            format!(
+                "{} is mounted; unmount it before deleting",
+                part_path.display()
+            ),
+        );
+    }
+    let disk = match policy::validate_device_path(&request.expected.device_path) {
+        Ok(path) => path,
+        Err(message) => return Response::failed("identity_conflict", message),
+    };
+    let number = request.expected.partition_number.to_string();
+    if let Err((code, message)) = run_tool(
+        "sfdisk",
+        &["--delete", &disk.to_string_lossy(), &number],
+        &[],
+        "partition_failed",
+    ) {
+        return Response::failed(&code, message);
+    }
+    let after = match read_partition_table(&disk) {
+        Ok(table) => table,
+        Err((code, message)) => return Response::failed(&code, message),
+    };
+    if after
+        .partitions
+        .iter()
+        .any(|row| row.number == request.expected.partition_number)
+    {
+        return Response::failed(
+            "partition_failed",
+            "partition is still present in the table".into(),
+        );
+    }
+    Response {
+        ok: true,
+        code: None,
+        message: None,
+        version: None,
+        mounted: None,
+        formatted: None,
+        partition: Some(PartitionInfo {
+            device_path: disk.to_string_lossy().into_owned(),
+            partition_number: request.expected.partition_number,
+            part_uuid: request.expected.part_uuid.clone(),
+            size_bytes: request.expected.size_bytes,
+        }),
+    }
+}
+
 /// `rast storage helper`: run the helper (as root, from
 /// rast-storage-helper.service).
 pub async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
@@ -562,5 +1340,45 @@ mod tests {
         let link = dir.path().join("link");
         std::os::unix::fs::symlink(&empty, &link).unwrap();
         assert!(ensure_empty_mount_dir(&link).is_err());
+    }
+
+    #[test]
+    fn sfdisk_dump_parses_gpt_and_dos() {
+        let gpt = "label: gpt\nlabel-id: 11111111-2222-3333-4444-555555555555\ndevice: /dev/sdb\nunit: sectors\nfirst-lba: 34\nlast-lba: 976773134\nsector-size: 512\n\n/dev/sdb1 : start=        2048, size=     1024000, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, uuid=AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE, name=\"root\"\n/dev/sdb2 : start=     1026048, size=     2048000, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, uuid=BBBBBBBB-CCCC-DDDD-EEEE-FFFFFFFFFFFF\n";
+        let table = parse_sfdisk_dump(Path::new("/dev/sdb"), gpt).unwrap();
+        assert_eq!(table.label, "gpt");
+        assert_eq!(table.first_lba, 34);
+        assert_eq!(table.last_lba, 976773134);
+        assert_eq!(table.partitions.len(), 2);
+        assert_eq!(table.partitions[0].number, 1);
+        assert_eq!(table.partitions[0].start, 2048);
+        assert_eq!(table.partitions[0].size, 1024000);
+        assert_eq!(
+            table.partitions[0].uuid.as_deref(),
+            Some("AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE")
+        );
+        let dos = "label: dos\nlabel-id: 0x12345678\ndevice: /dev/sdc\nunit: sectors\nfirst-lba: 2048\nlast-lba: 312581807\nsector-size: 512\n\n/dev/sdc1 : start=        2048, size=    10240000, type=83, bootable\n";
+        let table = parse_sfdisk_dump(Path::new("/dev/sdc"), dos).unwrap();
+        assert_eq!(table.label, "dos");
+        assert_eq!(table.partitions[0].type_id, "83");
+        assert_eq!(table.partitions[0].uuid, None);
+        // No label line at all is not a table.
+        assert!(parse_sfdisk_dump(Path::new("/dev/sdb"), "first-lba: 34\n").is_err());
+    }
+
+    #[test]
+    fn partition_device_path_follows_kernel_naming() {
+        assert_eq!(
+            partition_device_path(Path::new("/dev/sdb"), 1),
+            PathBuf::from("/dev/sdb1")
+        );
+        assert_eq!(
+            partition_device_path(Path::new("/dev/nvme0n1"), 2),
+            PathBuf::from("/dev/nvme0n1p2")
+        );
+        assert_eq!(
+            partition_device_path(Path::new("/dev/mmcblk0"), 1),
+            PathBuf::from("/dev/mmcblk0p1")
+        );
     }
 }

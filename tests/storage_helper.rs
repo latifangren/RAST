@@ -94,6 +94,78 @@ async fn real_helper_answers_status_and_refuses_safely() {
         .unwrap_err();
     assert_eq!(error.code(), "not_mounted");
 
+    // Format of a partition that does not exist: identity is re-checked
+    // from the disk, and nothing is written.
+    let error = client
+        .format(
+            "op-test-4",
+            rast::host_storage::protocol::PartitionIdentity {
+                device_path: "/dev/sdb".into(),
+                partition_number: 1,
+                size_bytes: 1_073_741_824,
+                part_uuid: None,
+                filesystem_uuid: None,
+                device_serial: None,
+            },
+            "ext4",
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), "identity_conflict");
+
+    // Format with an unsupported filesystem is refused before any
+    // device is touched.
+    let error = client
+        .format(
+            "op-test-5",
+            rast::host_storage::protocol::PartitionIdentity {
+                device_path: "/dev/sdb".into(),
+                partition_number: 1,
+                size_bytes: 1_073_741_824,
+                part_uuid: None,
+                filesystem_uuid: None,
+                device_serial: None,
+            },
+            "ntfs",
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), "filesystem_unsupported");
+
+    // Partition create on a disk that does not exist.
+    let error = client
+        .partition_create(
+            "op-test-6",
+            rast::host_storage::protocol::DeviceIdentity {
+                device_path: "/dev/sdb".into(),
+                size_bytes: 500_107_862_016,
+                device_serial: None,
+            },
+            1_073_741_824,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), "identity_conflict");
+
+    // Partition delete of a partition that does not exist.
+    let error = client
+        .partition_delete(
+            "op-test-7",
+            rast::host_storage::protocol::PartitionIdentity {
+                device_path: "/dev/sdb".into(),
+                partition_number: 1,
+                size_bytes: 1_073_741_824,
+                part_uuid: None,
+                filesystem_uuid: None,
+                device_serial: None,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), "identity_conflict");
+
     // A malformed request line gets a typed refusal, not a hangup.
     {
         use tokio::{io::AsyncWriteExt, net::UnixStream};
@@ -102,11 +174,7 @@ async fn real_helper_answers_status_and_refuses_safely() {
         stream.flush().await.unwrap();
         let mut buf = Vec::new();
         use tokio::io::AsyncReadExt;
-        let _ = tokio::time::timeout(
-            Duration::from_secs(5),
-            stream.read_to_end(&mut buf),
-        )
-        .await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut buf)).await;
         let text = String::from_utf8_lossy(&buf);
         assert!(text.contains("\"ok\":false"), "got: {text}");
         assert!(text.contains("\"code\":\"invalid\""), "got: {text}");

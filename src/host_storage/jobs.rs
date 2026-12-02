@@ -173,6 +173,524 @@ pub async fn create_operation(
     ))
 }
 
+/// A partition target as the API client names it: the disk path and
+/// partition number from the live inventory, plus the identity fields the
+/// server re-checks at preflight. The helper re-checks them again from
+/// the disk itself.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct PartitionTargetBody {
+    #[serde(rename = "devicePath")]
+    pub device_path: String,
+    #[serde(rename = "partitionNumber")]
+    pub partition_number: u32,
+    #[serde(rename = "sizeBytes")]
+    pub size_bytes: u64,
+    #[serde(rename = "partUuid", default)]
+    pub part_uuid: Option<String>,
+    #[serde(rename = "filesystemUuid", default)]
+    pub filesystem_uuid: Option<String>,
+    #[serde(rename = "deviceSerial", default)]
+    pub device_serial: Option<String>,
+}
+
+impl PartitionTargetBody {
+    pub fn identity(&self) -> crate::host_storage::protocol::PartitionIdentity {
+        crate::host_storage::protocol::PartitionIdentity {
+            device_path: self.device_path.clone(),
+            partition_number: self.partition_number,
+            size_bytes: self.size_bytes,
+            part_uuid: self.part_uuid.clone(),
+            filesystem_uuid: self.filesystem_uuid.clone(),
+            device_serial: self.device_serial.clone(),
+        }
+    }
+
+    pub fn target_identity(&self) -> String {
+        format!("{} partition {}", self.device_path, self.partition_number)
+    }
+
+    pub fn summary(&self) -> Value {
+        json!({
+            "devicePath": self.device_path,
+            "partitionNumber": self.partition_number,
+            "sizeBytes": self.size_bytes,
+            "partUuid": self.part_uuid,
+            "filesystemUuid": self.filesystem_uuid,
+            "deviceSerial": self.device_serial,
+        })
+    }
+}
+
+/// A format request, as stored in `request_summary`.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct FormatRequestBody {
+    pub target: PartitionTargetBody,
+    pub filesystem: String,
+    #[serde(default)]
+    pub label: Option<String>,
+}
+
+impl FormatRequestBody {
+    pub fn summary(&self) -> Value {
+        json!({
+            "target": self.target.summary(),
+            "filesystem": self.filesystem,
+            "label": self.label,
+        })
+    }
+}
+
+/// A partition-create request, as stored in `request_summary`.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct PartitionCreateRequestBody {
+    #[serde(rename = "devicePath")]
+    pub device_path: String,
+    #[serde(rename = "deviceSizeBytes")]
+    pub device_size_bytes: u64,
+    #[serde(rename = "deviceSerial", default)]
+    pub device_serial: Option<String>,
+    #[serde(rename = "sizeBytes")]
+    pub size_bytes: u64,
+}
+
+impl PartitionCreateRequestBody {
+    pub fn identity(&self) -> crate::host_storage::protocol::DeviceIdentity {
+        crate::host_storage::protocol::DeviceIdentity {
+            device_path: self.device_path.clone(),
+            size_bytes: self.device_size_bytes,
+            device_serial: self.device_serial.clone(),
+        }
+    }
+
+    pub fn summary(&self) -> Value {
+        json!({
+            "devicePath": self.device_path,
+            "deviceSizeBytes": self.device_size_bytes,
+            "deviceSerial": self.device_serial,
+            "sizeBytes": self.size_bytes,
+        })
+    }
+}
+
+/// A partition-delete request, as stored in `request_summary`.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct PartitionDeleteRequestBody {
+    pub target: PartitionTargetBody,
+}
+
+impl PartitionDeleteRequestBody {
+    pub fn summary(&self) -> Value {
+        json!({ "target": self.target.summary() })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tahap 4 — destructive operations: preview + typed confirmation + step-up
+// ---------------------------------------------------------------------------
+
+/// How long a destructive operation waits for its typed confirmation
+/// (15 minutes). After that the token is dead and the operation must be
+/// created again from a fresh preview.
+pub const CONFIRMATION_TTL_SECS: i64 = 900;
+
+/// A fresh one-shot confirmation token. Two UUIDs (244 bits) — no new
+/// dependency, far more entropy than a 15-minute token needs. Only its
+/// SHA-256 hash is stored; the token itself is shown to the administrator
+/// once, at creation time.
+pub fn new_confirmation_token() -> String {
+    format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    )
+}
+
+/// SHA-256 hex of a confirmation token, as stored in `confirmation_hash`.
+pub fn confirmation_hash(token: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(token.as_bytes());
+    format!("{:x}", hasher.finalize())
+}
+
+/// Constant-time comparison, so a wrong token leaks nothing about the
+/// stored hash through timing.
+fn ct_equal(left: &str, right: &str) -> bool {
+    let left = left.as_bytes();
+    let right = right.as_bytes();
+    if left.len() != right.len() {
+        return false;
+    }
+    left.iter()
+        .zip(right.iter())
+        .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+        == 0
+}
+
+pub fn confirmation_expired(created_at_ms: i64, now_ms: i64) -> bool {
+    now_ms - created_at_ms > CONFIRMATION_TTL_SECS * 1000
+}
+
+/// Create a destructive operation in `awaiting_confirmation`, returning
+/// the row, whether it is new, and — only for a new row — the one-shot
+/// confirmation token. A live duplicate returns the existing row with an
+/// empty token: the token was already shown when the first request was
+/// created, and only its hash is stored.
+pub async fn create_awaiting_operation(
+    db: &SqlitePool,
+    actor_user_id: i64,
+    operation: &str,
+    target_identity: &str,
+    request_summary: &Value,
+) -> AppResult<(OperationRow, bool, String)> {
+    let key = idempotency_key(operation, request_summary);
+    if let Some(existing) = sqlx::query(
+        "SELECT * FROM storage_operations WHERE idempotency_key = ? AND state NOT IN ('succeeded', 'failed', 'cancelled')",
+    )
+    .bind(&key)
+    .fetch_optional(db)
+    .await
+    .map_err(|e| AppError::internal(format!("cannot check storage operations: {e}")))?
+    {
+        return Ok((row_from(&existing), false, String::new()));
+    }
+    let id = uuid::Uuid::new_v4().to_string();
+    let now = crate::db::now_ms();
+    let terminal: Option<String> = sqlx::query_scalar(
+        "SELECT id FROM storage_operations WHERE idempotency_key = ? AND state IN ('succeeded', 'failed', 'cancelled') LIMIT 1",
+    )
+    .bind(&key)
+    .fetch_optional(db)
+    .await
+    .map_err(|e| AppError::internal(format!("cannot check storage operations: {e}")))?;
+    let key = if terminal.is_some() {
+        format!("{key}:{}", &id[..8])
+    } else {
+        key
+    };
+    let token = new_confirmation_token();
+    let hash = confirmation_hash(&token);
+    sqlx::query(
+        "INSERT INTO storage_operations \
+         (id, actor_user_id, operation, target_identity, request_summary, state, idempotency_key, confirmation_hash, created_at) \
+         VALUES (?, ?, ?, ?, ?, 'awaiting_confirmation', ?, ?, ?)",
+    )
+    .bind(&id)
+    .bind(actor_user_id)
+    .bind(operation)
+    .bind(target_identity)
+    .bind(request_summary.to_string())
+    .bind(&key)
+    .bind(&hash)
+    .bind(now)
+    .execute(db)
+    .await
+    .map_err(|e| AppError::internal(format!("cannot create storage operation: {e}")))?;
+    Ok((
+        OperationRow {
+            id,
+            actor_user_id,
+            operation: operation.to_string(),
+            target_identity: target_identity.to_string(),
+            request_summary: request_summary.to_string(),
+            state: "awaiting_confirmation".to_string(),
+            created_at: now,
+            started_at: None,
+            finished_at: None,
+            result_code: None,
+            safe_error: None,
+        },
+        true,
+        token,
+    ))
+}
+
+/// Confirm an `awaiting_confirmation` operation: the token must match its
+/// stored hash, the operation must belong to the confirming administrator,
+/// and it must still be inside its 15-minute window. On success the row
+/// moves to `queued` and the token is cleared (one-shot); the caller
+/// spawns the runner. The step-up check (TOTP or password) happens in the
+/// API layer, before this is called.
+pub async fn confirm_awaiting_operation(
+    db: &SqlitePool,
+    events: &EventBus,
+    id: &str,
+    actor_user_id: i64,
+    token: &str,
+) -> AppResult<OperationRow> {
+    let Some(op) = get_operation(db, id).await? else {
+        return Err(AppError::bad_request("unknown storage operation"));
+    };
+    if op.actor_user_id != actor_user_id {
+        return Err(AppError::bad_request(
+            "only the administrator who created the operation can confirm it",
+        ));
+    }
+    if op.state != "awaiting_confirmation" {
+        return Err(AppError::bad_request(format!(
+            "operation is {}, not awaiting confirmation",
+            op.state
+        )));
+    }
+    if confirmation_expired(op.created_at, crate::db::now_ms()) {
+        return Err(AppError::bad_request(
+            "confirmation expired; create the operation again from a fresh preview",
+        ));
+    }
+    let stored: Option<String> =
+        sqlx::query_scalar("SELECT confirmation_hash FROM storage_operations WHERE id = ?")
+            .bind(id)
+            .fetch_optional(db)
+            .await
+            .map_err(|e| AppError::internal(format!("cannot load storage operation: {e}")))?
+            .flatten();
+    let Some(stored) = stored else {
+        return Err(AppError::bad_request("operation has no confirmation token"));
+    };
+    if !ct_equal(&confirmation_hash(token), &stored) {
+        return Err(AppError::bad_request("confirmation does not match"));
+    }
+    sqlx::query(
+        "UPDATE storage_operations SET state = 'queued', confirmation_hash = NULL WHERE id = ?",
+    )
+    .bind(id)
+    .execute(db)
+    .await
+    .map_err(|e| AppError::internal(format!("cannot confirm storage operation: {e}")))?;
+    set_state(db, events, id, "queued", None, None).await;
+    let op = get_operation(db, id)
+        .await?
+        .ok_or_else(|| AppError::internal("confirmed storage operation vanished"))?;
+    Ok(op)
+}
+
+/// Maximum failed confirmation attempts (wrong token or wrong step-up)
+/// before the operation is failed outright, so a stolen session cannot
+/// brute-force the TOTP step-up or the one-shot token.
+pub const MAX_CONFIRM_ATTEMPTS: i64 = 5;
+
+/// Record a failed confirmation attempt for an `awaiting_confirmation`
+/// operation. Returns the new attempt count. At the limit the operation
+/// is failed (`confirmation_locked`) and the caller reports that instead
+/// of the underlying mismatch.
+pub async fn record_confirm_attempt(
+    db: &SqlitePool,
+    events: &EventBus,
+    id: &str,
+) -> AppResult<i64> {
+    let count: i64 = sqlx::query_scalar(
+        "UPDATE storage_operations SET confirm_attempts = confirm_attempts + 1 WHERE id = ? \
+         RETURNING confirm_attempts",
+    )
+    .bind(id)
+    .fetch_one(db)
+    .await
+    .map_err(|e| AppError::internal(format!("cannot record confirmation attempt: {e}")))?;
+    if count >= MAX_CONFIRM_ATTEMPTS {
+        set_state(
+            db,
+            events,
+            id,
+            "failed",
+            Some("confirmation_locked"),
+            Some("too many failed confirmation attempts"),
+        )
+        .await;
+    }
+    Ok(count)
+}
+
+/// Cancel an `awaiting_confirmation` operation. Nothing has run yet, so
+/// this only closes the journal row.
+pub async fn cancel_awaiting_operation(
+    db: &SqlitePool,
+    events: &EventBus,
+    id: &str,
+    actor_user_id: i64,
+) -> AppResult<OperationRow> {
+    let Some(op) = get_operation(db, id).await? else {
+        return Err(AppError::bad_request("unknown storage operation"));
+    };
+    if op.actor_user_id != actor_user_id {
+        return Err(AppError::bad_request(
+            "only the administrator who created the operation can cancel it",
+        ));
+    }
+    if op.state != "awaiting_confirmation" {
+        return Err(AppError::bad_request(format!(
+            "operation is {}, not awaiting confirmation",
+            op.state
+        )));
+    }
+    set_state(
+        db,
+        events,
+        id,
+        "cancelled",
+        Some("cancelled"),
+        Some("cancelled by the administrator"),
+    )
+    .await;
+    let op = get_operation(db, id)
+        .await?
+        .ok_or_else(|| AppError::internal("cancelled storage operation vanished"))?;
+    Ok(op)
+}
+
+/// Spawn the runner for a confirmed operation, by its `operation` name.
+/// Unknown names are never spawned — a forged journal row cannot run
+/// anything.
+pub fn spawn_runner(state: AppState, op: &OperationRow) {
+    match op.operation.as_str() {
+        "mount" => tokio::spawn(run_mount_job(state, op.id.clone())),
+        "unmount" => tokio::spawn(run_unmount_job(state, op.id.clone())),
+        "format" => tokio::spawn(run_format_job(state, op.id.clone())),
+        "partition-create" => tokio::spawn(run_partition_create_job(state, op.id.clone())),
+        "partition-delete" => tokio::spawn(run_partition_delete_job(state, op.id.clone())),
+        _ => tokio::spawn(async {}),
+    };
+}
+
+/// Fail a destructive operation and audit the outcome in one call, so
+/// the runner's preflight refusals stay uniform.
+async fn fail_destructive(
+    state: &AppState,
+    op: &OperationRow,
+    code: &str,
+    message: &str,
+    audit_detail: &str,
+) {
+    fail_operation(&state.db, &state.events, &op.id, code, message).await;
+    audit_outcome(
+        state,
+        op.actor_user_id,
+        &op.operation,
+        &op.id,
+        &op.target_identity,
+        false,
+        audit_detail,
+    )
+    .await;
+}
+
+/// The partition number of an inventory partition path, given its disk
+/// (`/dev/sdb` + `/dev/sdb1` → 1, `/dev/nvme0n1` + `/dev/nvme0n1p2` → 2).
+/// The `p` separator only exists when the disk name ends in a digit, so
+/// `/dev/sdbp1` is not partition 1 of `/dev/sdb`.
+fn partition_number_of(device_path: &str, partition_path: &str) -> Option<u32> {
+    let rest = partition_path.strip_prefix(device_path)?;
+    let rest = if device_path
+        .chars()
+        .last()
+        .is_some_and(|c| c.is_ascii_digit())
+    {
+        rest.strip_prefix('p')?
+    } else {
+        rest
+    };
+    if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    rest.parse().ok()
+}
+
+pub(crate) fn find_partition_by_number<'a>(
+    inventory: &'a host_storage::InventoryDto,
+    device_path: &str,
+    number: u32,
+) -> Option<(&'a host_storage::DeviceDto, &'a host_storage::PartitionDto)> {
+    for device in &inventory.devices {
+        if device.path != device_path {
+            continue;
+        }
+        for partition in &device.partitions {
+            if partition_number_of(device_path, &partition.path) == Some(number) {
+                return Some((device, partition));
+            }
+        }
+    }
+    None
+}
+
+/// Is `device_path` the disk that holds the running system? True when any
+/// of its partitions is mounted at `/`, `/boot` or `/boot/efi`, or covers
+/// one of RAST's own directories. Formatting or partitioning that disk is
+/// refused outright — the system disk is never a Tahap 4 target.
+pub(crate) fn device_is_system_disk(
+    inventory: &host_storage::InventoryDto,
+    config: &crate::config::Config,
+    device_path: &str,
+) -> bool {
+    let system_points = ["/", "/boot", "/boot/efi"];
+    let rast_dirs = [
+        config.data_dir.to_string_lossy().into_owned(),
+        config.storage_dir.to_string_lossy().into_owned(),
+    ];
+    for device in &inventory.devices {
+        if device.path != device_path {
+            continue;
+        }
+        for partition in &device.partitions {
+            let Some(mount_point) = partition.mount_point.as_deref() else {
+                continue;
+            };
+            if system_points.contains(&mount_point) {
+                return true;
+            }
+            if rast_dirs
+                .iter()
+                .any(|dir| dir == mount_point || dir.starts_with(&format!("{mount_point}/")))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Is this partition a managed mount (desired `mounted`) or the mount of a
+/// registered Host Files root? Both refuse a destructive operation.
+pub(crate) async fn partition_is_managed_or_root(
+    db: &SqlitePool,
+    partition: &host_storage::PartitionDto,
+) -> bool {
+    if let Some(uuid) = &partition.uuid {
+        let managed: Option<String> = sqlx::query_scalar(
+            "SELECT mount_point FROM managed_mounts WHERE desired_state = 'mounted' AND filesystem_uuid = ? LIMIT 1",
+        )
+        .bind(uuid)
+        .fetch_optional(db)
+        .await
+        .ok()
+        .flatten();
+        if managed.is_some() {
+            return true;
+        }
+        let root: Option<String> =
+            sqlx::query_scalar("SELECT id FROM host_roots WHERE filesystem_uuid = ? LIMIT 1")
+                .bind(uuid)
+                .fetch_optional(db)
+                .await
+                .ok()
+                .flatten();
+        if root.is_some() {
+            return true;
+        }
+    }
+    if let Some(mount_point) = &partition.mount_point {
+        let root: Option<String> =
+            sqlx::query_scalar("SELECT id FROM host_roots WHERE mount_point = ? LIMIT 1")
+                .bind(mount_point)
+                .fetch_optional(db)
+                .await
+                .ok()
+                .flatten();
+        if root.is_some() {
+            return true;
+        }
+    }
+    false
+}
+
 async fn set_state(
     db: &SqlitePool,
     events: &EventBus,
@@ -943,6 +1461,488 @@ pub async fn run_unmount_job(state: AppState, operation_id: String) {
 /// Startup reconciliation (proposal §9): stale operations fail closed, and
 /// desired mounts are brought back when their device is present and the
 /// helper answers. Never formats, repairs or deletes anything.
+/// Run a format operation to its terminal state. Never panics; every
+/// failure lands in the journal with a safe error. The helper does the
+/// `mkfs` call; this runner only re-derives the target from the live
+/// inventory, refuses system/managed/mounted targets, and verifies the
+/// new filesystem afterwards.
+pub async fn run_format_job(state: AppState, operation_id: String) {
+    let db = &state.db;
+    let events = &state.events;
+    let Some(op) = get_operation(db, &operation_id).await.ok().flatten() else {
+        return;
+    };
+    let request: FormatRequestBody = match serde_json::from_str(&op.request_summary) {
+        Ok(request) => request,
+        Err(_) => {
+            fail_destructive(
+                &state,
+                &op,
+                "helper_error",
+                "stored format request is invalid",
+                "invalid stored request",
+            )
+            .await;
+            return;
+        }
+    };
+    let target = request.target.target_identity();
+    set_state(db, events, &operation_id, "preflight", None, None).await;
+
+    let inventory = collect_inventory(&state.config);
+    let Some((device, partition)) = find_partition_by_number(
+        &inventory,
+        &request.target.device_path,
+        request.target.partition_number,
+    ) else {
+        fail_destructive(
+            &state,
+            &op,
+            "identity_conflict",
+            "no such partition in the live inventory",
+            "preflight: partition not found",
+        )
+        .await;
+        return;
+    };
+    if partition.size_bytes != request.target.size_bytes
+        || request
+            .target
+            .part_uuid
+            .as_ref()
+            .is_some_and(|uuid| partition.part_uuid.as_deref() != Some(uuid.as_str()))
+        || request
+            .target
+            .filesystem_uuid
+            .as_ref()
+            .is_some_and(|uuid| partition.uuid.as_deref() != Some(uuid.as_str()))
+    {
+        fail_destructive(
+            &state,
+            &op,
+            "identity_conflict",
+            "partition identity changed since the preview",
+            "preflight: identity changed",
+        )
+        .await;
+        return;
+    }
+    if partition.mount_point.is_some() {
+        fail_destructive(
+            &state,
+            &op,
+            "target_mounted",
+            "partition is mounted; unmount it before formatting",
+            "preflight: target mounted",
+        )
+        .await;
+        return;
+    }
+    if device_is_system_disk(&inventory, &state.config, &device.path) {
+        fail_destructive(
+            &state,
+            &op,
+            "target_in_use",
+            "disk holds the running system; it can never be formatted",
+            "preflight: system disk",
+        )
+        .await;
+        return;
+    }
+    if partition_is_managed_or_root(db, partition).await {
+        fail_destructive(
+            &state,
+            &op,
+            "target_in_use",
+            "partition is a managed mount or a Host Files root",
+            "preflight: target in use",
+        )
+        .await;
+        return;
+    }
+    let client = StorageHelperClient::default();
+    if !client.available().await {
+        fail_destructive(
+            &state,
+            &op,
+            "helper_unavailable",
+            "storage helper is not running; start it with `sudo rast storage enable`",
+            "preflight: helper unavailable",
+        )
+        .await;
+        return;
+    }
+
+    set_state(db, events, &operation_id, "applying", None, None).await;
+    let formatted = match client
+        .format(
+            &operation_id,
+            request.target.identity(),
+            &request.filesystem,
+            request.label.clone(),
+        )
+        .await
+    {
+        Ok(formatted) => formatted,
+        Err(crate::host_storage::client::HelperError::Failed { code, message }) => {
+            fail_destructive(&state, &op, &code, &message, "helper refused the format").await;
+            return;
+        }
+        Err(e) => {
+            fail_destructive(&state, &op, "helper_error", &e.to_string(), "helper error").await;
+            return;
+        }
+    };
+
+    // Verify against a fresh inventory: the partition must now carry the
+    // requested filesystem and the UUID the helper reported.
+    set_state(db, events, &operation_id, "verified", None, None).await;
+    let after = collect_inventory(&state.config);
+    let verified = find_partition_by_number(
+        &after,
+        &request.target.device_path,
+        request.target.partition_number,
+    )
+    .is_some_and(|(_, partition)| {
+        partition.filesystem.as_deref() == Some(request.filesystem.as_str())
+            && partition.uuid.as_deref() == Some(formatted.filesystem_uuid.as_str())
+    });
+    if !verified {
+        fail_destructive(
+            &state,
+            &op,
+            "format_failed",
+            "format reported success but the new filesystem is not visible",
+            "verify: new filesystem not visible",
+        )
+        .await;
+        return;
+    }
+    set_state(db, events, &operation_id, "succeeded", Some("ok"), None).await;
+    audit_outcome(
+        &state,
+        op.actor_user_id,
+        "format",
+        &operation_id,
+        &target,
+        true,
+        &format!(
+            "formatted to {} with new UUID {}",
+            request.filesystem, formatted.filesystem_uuid
+        ),
+    )
+    .await;
+}
+
+/// Run a partition-create operation to its terminal state.
+pub async fn run_partition_create_job(state: AppState, operation_id: String) {
+    let db = &state.db;
+    let events = &state.events;
+    let Some(op) = get_operation(db, &operation_id).await.ok().flatten() else {
+        return;
+    };
+    let request: PartitionCreateRequestBody = match serde_json::from_str(&op.request_summary) {
+        Ok(request) => request,
+        Err(_) => {
+            fail_destructive(
+                &state,
+                &op,
+                "helper_error",
+                "stored partition-create request is invalid",
+                "invalid stored request",
+            )
+            .await;
+            return;
+        }
+    };
+    let target = format!("{} +{} bytes", request.device_path, request.size_bytes);
+    set_state(db, events, &operation_id, "preflight", None, None).await;
+
+    let inventory = collect_inventory(&state.config);
+    let Some(device) = inventory
+        .devices
+        .iter()
+        .find(|device| device.path == request.device_path)
+    else {
+        fail_destructive(
+            &state,
+            &op,
+            "identity_conflict",
+            "no such device in the live inventory",
+            "preflight: device not found",
+        )
+        .await;
+        return;
+    };
+    if device.size_bytes != request.device_size_bytes
+        || request
+            .device_serial
+            .as_ref()
+            .is_some_and(|serial| device.serial.as_deref() != Some(serial.as_str()))
+    {
+        fail_destructive(
+            &state,
+            &op,
+            "identity_conflict",
+            "disk identity changed since the preview",
+            "preflight: identity changed",
+        )
+        .await;
+        return;
+    }
+    if device.readonly {
+        fail_destructive(
+            &state,
+            &op,
+            "device_readonly",
+            "disk is read-only",
+            "preflight: device read-only",
+        )
+        .await;
+        return;
+    }
+    if device_is_system_disk(&inventory, &state.config, &device.path) {
+        fail_destructive(
+            &state,
+            &op,
+            "target_in_use",
+            "disk holds the running system; it can never be partitioned",
+            "preflight: system disk",
+        )
+        .await;
+        return;
+    }
+    let client = StorageHelperClient::default();
+    if !client.available().await {
+        fail_destructive(
+            &state,
+            &op,
+            "helper_unavailable",
+            "storage helper is not running; start it with `sudo rast storage enable`",
+            "preflight: helper unavailable",
+        )
+        .await;
+        return;
+    }
+
+    set_state(db, events, &operation_id, "applying", None, None).await;
+    let created = match client
+        .partition_create(&operation_id, request.identity(), request.size_bytes)
+        .await
+    {
+        Ok(created) => created,
+        Err(crate::host_storage::client::HelperError::Failed { code, message }) => {
+            fail_destructive(&state, &op, &code, &message, "helper refused the create").await;
+            return;
+        }
+        Err(e) => {
+            fail_destructive(&state, &op, "helper_error", &e.to_string(), "helper error").await;
+            return;
+        }
+    };
+
+    set_state(db, events, &operation_id, "verified", None, None).await;
+    let after = collect_inventory(&state.config);
+    let verified = find_partition_by_number(&after, &request.device_path, created.partition_number)
+        .is_some_and(|(_, partition)| partition.size_bytes == created.size_bytes);
+    if !verified {
+        fail_destructive(
+            &state,
+            &op,
+            "partition_failed",
+            "partition was created but is not visible in the inventory",
+            "verify: new partition not visible",
+        )
+        .await;
+        return;
+    }
+    set_state(db, events, &operation_id, "succeeded", Some("ok"), None).await;
+    audit_outcome(
+        &state,
+        op.actor_user_id,
+        "partition-create",
+        &operation_id,
+        &target,
+        true,
+        &format!(
+            "created partition {} ({} bytes)",
+            created.partition_number, created.size_bytes
+        ),
+    )
+    .await;
+}
+
+/// Run a partition-delete operation to its terminal state.
+pub async fn run_partition_delete_job(state: AppState, operation_id: String) {
+    let db = &state.db;
+    let events = &state.events;
+    let Some(op) = get_operation(db, &operation_id).await.ok().flatten() else {
+        return;
+    };
+    let request: PartitionDeleteRequestBody = match serde_json::from_str(&op.request_summary) {
+        Ok(request) => request,
+        Err(_) => {
+            fail_destructive(
+                &state,
+                &op,
+                "helper_error",
+                "stored partition-delete request is invalid",
+                "invalid stored request",
+            )
+            .await;
+            return;
+        }
+    };
+    let target = request.target.target_identity();
+    set_state(db, events, &operation_id, "preflight", None, None).await;
+
+    let inventory = collect_inventory(&state.config);
+    let Some((device, partition)) = find_partition_by_number(
+        &inventory,
+        &request.target.device_path,
+        request.target.partition_number,
+    ) else {
+        fail_destructive(
+            &state,
+            &op,
+            "identity_conflict",
+            "no such partition in the live inventory",
+            "preflight: partition not found",
+        )
+        .await;
+        return;
+    };
+    if partition.size_bytes != request.target.size_bytes
+        || request
+            .target
+            .part_uuid
+            .as_ref()
+            .is_some_and(|uuid| partition.part_uuid.as_deref() != Some(uuid.as_str()))
+        || request
+            .target
+            .filesystem_uuid
+            .as_ref()
+            .is_some_and(|uuid| partition.uuid.as_deref() != Some(uuid.as_str()))
+    {
+        fail_destructive(
+            &state,
+            &op,
+            "identity_conflict",
+            "partition identity changed since the preview",
+            "preflight: identity changed",
+        )
+        .await;
+        return;
+    }
+    if partition.mount_point.is_some() {
+        fail_destructive(
+            &state,
+            &op,
+            "target_mounted",
+            "partition is mounted; unmount it before deleting",
+            "preflight: target mounted",
+        )
+        .await;
+        return;
+    }
+    if device_is_system_disk(&inventory, &state.config, &device.path) {
+        fail_destructive(
+            &state,
+            &op,
+            "target_in_use",
+            "disk holds the running system; its partitions can never be deleted",
+            "preflight: system disk",
+        )
+        .await;
+        return;
+    }
+    if partition_is_managed_or_root(db, partition).await {
+        fail_destructive(
+            &state,
+            &op,
+            "target_in_use",
+            "partition is a managed mount or a Host Files root",
+            "preflight: target in use",
+        )
+        .await;
+        return;
+    }
+    let client = StorageHelperClient::default();
+    if !client.available().await {
+        fail_destructive(
+            &state,
+            &op,
+            "helper_unavailable",
+            "storage helper is not running; start it with `sudo rast storage enable`",
+            "preflight: helper unavailable",
+        )
+        .await;
+        return;
+    }
+
+    set_state(db, events, &operation_id, "applying", None, None).await;
+    if let Err(e) = client
+        .partition_delete(&operation_id, request.target.identity())
+        .await
+    {
+        match e {
+            crate::host_storage::client::HelperError::Failed { code, message } => {
+                fail_destructive(&state, &op, &code, &message, "helper refused the delete").await;
+            }
+            _ => {
+                fail_destructive(&state, &op, "helper_error", &e.to_string(), "helper error").await;
+            }
+        }
+        return;
+    }
+
+    // Verify against a fresh inventory: the partition must be gone. Any
+    // stale managed-mount or Host Files row for it is removed — preflight
+    // already refused the live ones, so these can only be leftovers.
+    set_state(db, events, &operation_id, "verified", None, None).await;
+    let after = collect_inventory(&state.config);
+    if find_partition_by_number(
+        &after,
+        &request.target.device_path,
+        request.target.partition_number,
+    )
+    .is_some()
+    {
+        fail_destructive(
+            &state,
+            &op,
+            "partition_failed",
+            "partition delete reported success but the partition is still there",
+            "verify: partition still present",
+        )
+        .await;
+        return;
+    }
+    let _ = sqlx::query(
+        "DELETE FROM managed_mounts WHERE last_device_path = ? OR (filesystem_uuid IS NOT NULL AND filesystem_uuid = ?)",
+    )
+    .bind(&partition.path)
+    .bind(partition.uuid.as_deref().unwrap_or(""))
+    .execute(db)
+    .await;
+    let _ = sqlx::query("DELETE FROM host_roots WHERE filesystem_uuid = ? OR mount_point = ?")
+        .bind(partition.uuid.as_deref().unwrap_or(""))
+        .bind(partition.mount_point.as_deref().unwrap_or(""))
+        .execute(db)
+        .await;
+    set_state(db, events, &operation_id, "succeeded", Some("ok"), None).await;
+    audit_outcome(
+        &state,
+        op.actor_user_id,
+        "partition-delete",
+        &operation_id,
+        &target,
+        true,
+        "deleted the partition",
+    )
+    .await;
+}
+
 pub async fn reconcile_on_startup(state: AppState) {
     let db = &state.db;
     let events = &state.events;
@@ -1035,6 +2035,37 @@ mod tests {
             idempotency_key("mount", &summary),
             idempotency_key("unmount", &summary)
         );
+    }
+
+    #[test]
+    fn confirmation_token_is_one_shot_and_time_boxed() {
+        let token = new_confirmation_token();
+        assert_eq!(token.len(), 64);
+        assert_ne!(new_confirmation_token(), token);
+        let hash = confirmation_hash(&token);
+        assert_eq!(hash, confirmation_hash(&token));
+        assert_ne!(hash, confirmation_hash("other"));
+        assert!(ct_equal(&hash, &hash));
+        assert!(!ct_equal(&hash, "0"));
+        assert!(!confirmation_expired(1_000_000, 1_000_000 + 899_000));
+        assert!(confirmation_expired(1_000_000, 1_000_000 + 901_000));
+    }
+
+    #[test]
+    fn partition_number_parses_kernel_naming() {
+        assert_eq!(partition_number_of("/dev/sdb", "/dev/sdb1"), Some(1));
+        assert_eq!(partition_number_of("/dev/sdb", "/dev/sdb12"), Some(12));
+        assert_eq!(
+            partition_number_of("/dev/nvme0n1", "/dev/nvme0n1p2"),
+            Some(2)
+        );
+        assert_eq!(
+            partition_number_of("/dev/mmcblk0", "/dev/mmcblk0p1"),
+            Some(1)
+        );
+        assert_eq!(partition_number_of("/dev/sdb", "/dev/sdb"), None);
+        assert_eq!(partition_number_of("/dev/sdb", "/dev/sdc1"), None);
+        assert_eq!(partition_number_of("/dev/sdb", "/dev/sdbp1"), None);
     }
 
     #[test]

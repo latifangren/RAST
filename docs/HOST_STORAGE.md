@@ -1,10 +1,13 @@
 # Host Storage (admin-only)
 
-Implements Tahap 0–3 of
+Implements Tahap 0–4 of
 `RAST-ADMIN-HOST-MANAGEMENT-ARCHITECTURE` (the Hermes research doc): a
 read-only host inventory, an admin-only Host Files browser, writes on
-admin-approved data roots, and mount/unmount of existing filesystems as
-jobs through a privileged helper. Tahap 4 (partition/format/pool) is
+admin-approved data roots, mount/unmount of existing filesystems as
+jobs through a privileged helper, and format / partition-create /
+partition-delete as confirmed jobs through the same helper. Pool
+creation is deliberately out of scope (proposal §14.3: no pool until
+recovery is defined). Tahap 5 (CasaOS coexistence/migration) is
 **not** implemented yet — see
 [What is not implemented yet](#what-is-not-implemented-yet).
 
@@ -145,6 +148,67 @@ negative cases, and must be exercised once on real hardware (see
 `tests/host-storage-smoke.sh`, which runs the full mount/unmount cycle
 when a loop device exists).
 
+### Tahap 4 — format / partition-create / partition-delete
+
+These are the only operations that destroy data, so they are the only
+ones with a second gate: a preview, a one-shot confirmation token and a
+step-up.
+
+**Flow.** `POST /api/admin/storage/operations`
+`{operation: "format" | "partition-create" | "partition-delete", ...}`
+validates the request against the live inventory (the target must exist,
+must not be mounted, must not be on the system disk, must not be a
+managed mount or a Host Files root) and creates a row in
+`storage_operations` in state `awaiting_confirmation`, returning `201`
+with the operation, a preview (device, partition, size, current
+filesystem, the new filesystem or size, and what will be destroyed),
+the one-shot confirmation token (shown once — only its SHA-256 hash is
+stored), the word the UI asks the admin to type (the target path), the
+step-up method (`totp` when the admin has 2FA, otherwise `password`)
+and the expiry (15 minutes). `POST
+/api/admin/storage/operations/{id}/confirm` `{confirmation, totp? |
+password?}` checks the token and the step-up, then moves the operation
+to `queued` and spawns the runner; `POST .../cancel` closes it without
+running anything. Every confirm call counts as an attempt: at 5 failed
+attempts the operation is failed (`confirmation_locked`), so a stolen
+session cannot brute-force the token or the TOTP step-up. A restart
+fails every non-terminal operation, including unconfirmed ones.
+
+**Format.** `mkfs.<fs>` for `ext4`, `xfs`, `btrfs`, `vfat` or `exfat`
+(the same allowlist as mounting), with an optional label (per-filesystem
+length limit). The helper re-verifies the partition identity from the
+disk itself (size, PARTUUID, filesystem UUID, disk serial), refuses a
+mounted target, runs `mkfs` with fixed argv, then reads the new
+filesystem and UUID back with `blkid` before answering. The runner
+verifies the result against a fresh inventory.
+
+**Partition-create.** One Linux-filesystem partition in the largest
+free gap of a partitioned disk (`sfdisk`, fixed argv, script on stdin).
+The disk must have a GPT or MBR table (MBR refuses a disk with 4
+primaries or an extended partition), must not be the system disk or
+read-only, and the size must be a whole number of MiB that fits the
+largest gap at a 1 MiB boundary. The new partition is found again by
+its start sector after `sfdisk` rewrites the table.
+
+**Partition-delete.** `sfdisk --delete` after the same identity and
+mounted/system/managed checks as format. The runner verifies the
+partition is gone from a fresh inventory and removes any stale
+managed-mount or Host Files row for it.
+
+**Pool creation is out of scope** (proposal §14.3): no pool is created
+from the UI until capacity simulation, degraded status, disk
+replace/recovery, member removal, backup preflight and recovery tests
+are defined per backend. Existing pools (mergerfs, multi-device Btrfs)
+already show up as mounts in the inventory.
+
+**Residual risks.** `sfdisk` and `mkfs.*` must be installed on the host
+(`util-linux` and the filesystem tools); a missing binary is reported
+as `tool_missing` with the binary name. The live format/partition
+cycle is not verifiable in a VM without loop devices — it is covered
+by unit tests (including the `sfdisk --dump` parser), by the helper
+protocol test and by the smoke script's negative cases, and the smoke
+script runs the full cycle when a loop device and `sfdisk` exist.
+
 ## Security model
 
 - **Admin only, enforced in the backend.** Every route extracts
@@ -174,9 +238,6 @@ when a loop device exists).
 
 ## What is not implemented yet
 
-- **Tahap 4 — partition/format/pool.** Same helper, plus step-up
-  authentication, typed confirmation, and recovery tests per backend
-  (mergerfs is not RAID; Btrfs/LVM have their own failure semantics).
 - **Tahap 5 — CasaOS coexistence/migration.** Read-only reporting of
   CasaOS mounts, Compose stacks and AppData paths; no importer yet.
 - Host trash, archive extract, and sharing a host subfolder to RAST users
@@ -189,3 +250,7 @@ Migration `0034_host_storage.sql` (additive):
 - `host_roots(id, label, path UNIQUE, mode, mount_point, filesystem_uuid, created_by, created_at, updated_at)`
 - `managed_mounts(id, filesystem_uuid, partition_uuid, device_wwn, last_device_path, mount_point UNIQUE, filesystem_type, mount_options, desired_state, created_by, created_at, updated_at, last_error)`
 - `storage_operations(id, actor_user_id, operation, target_identity, request_summary, state, idempotency_key UNIQUE, confirmation_hash, created_at, started_at, finished_at, result_code, safe_error)`
+- `storage_operations.confirm_attempts` (migration `0035`): failed
+  confirmation attempts for a destructive operation; at 5 the operation
+  is failed (`confirmation_locked`) instead of allowing a brute-force of
+  the token or the step-up.

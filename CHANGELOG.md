@@ -27,8 +27,16 @@ this file by `scripts/changelog-section.sh`.
   `storage_operations` journal (`queued → preflight → applying → verified
   → succeeded/failed`, idempotent while live, audited), with reboot
   reconciliation for desired mounts and automatic Host Files roots for
-  mounted volumes. Format, partition and pool operations (Tahap 4) are not
-  implemented yet.
+  mounted volumes.
+- Admin-only format, partition-create and partition-delete (Tahap 4):
+  destructive operations are created in `awaiting_confirmation` with a
+  preview, a one-shot confirmation token (only its hash is stored) and a
+  step-up (TOTP code when the admin has 2FA, else the admin password),
+  expiring after 15 minutes and locking after 5 failed attempts; the
+  helper re-verifies the target identity from the disk itself and runs
+  `mkfs` / `sfdisk` with fixed argv, refusing mounted targets, the
+  system disk, managed mounts and Host Files roots. Pool creation stays
+  out of scope (proposal §14.3).
 
 ### Changed
 

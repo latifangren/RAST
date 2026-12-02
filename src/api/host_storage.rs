@@ -1,6 +1,7 @@
 //! Admin host-storage API: read-only inventory (Tahap 0), Host Files browsing
-//! (Tahap 1), writes on admin-approved data roots (Tahap 2), and
-//! mount/unmount of existing filesystems as jobs (Tahap 3).
+//! (Tahap 1), writes on admin-approved data roots (Tahap 2), mount/unmount
+//! of existing filesystems as jobs (Tahap 3), and format / partition-create
+//! / partition-delete as confirmed jobs (Tahap 4).
 //!
 //! Every handler extracts [`AdminUser`]; a non-admin calling any of these
 //! routes directly gets 403 from the extractor, and the responses never
@@ -9,9 +10,6 @@
 //! `hoststorage.*` actions. Mounts run through the privileged helper and
 //! the `storage_operations` journal; the HTTP server itself never mounts
 //! anything.
-//!
-//! Partition/format/pool operations (Tahap 4) are NOT implemented: there is
-//! no endpoint here that formats or partitions a disk.
 
 use std::path::PathBuf;
 
@@ -48,8 +46,19 @@ pub fn routes() -> Router<AppState> {
             "/api/admin/storage/mounts/{id}/unmount",
             post(unmount_mount),
         )
-        .route("/api/admin/storage/operations", get(list_operations))
+        .route(
+            "/api/admin/storage/operations",
+            get(list_operations).post(create_destructive_operation),
+        )
         .route("/api/admin/storage/operations/{id}", get(get_operation))
+        .route(
+            "/api/admin/storage/operations/{id}/confirm",
+            post(confirm_operation),
+        )
+        .route(
+            "/api/admin/storage/operations/{id}/cancel",
+            post(cancel_operation),
+        )
         .route("/api/admin/files/roots", get(list_roots).post(create_root))
         .route("/api/admin/files/roots/{id}", delete(delete_root))
         .route("/api/admin/files/entries", get(list_entries))
@@ -258,6 +267,364 @@ async fn unmount_mount(
             "deduped": !created,
         })),
     ))
+}
+
+// ---------------------------------------------------------------------------
+// Tahap 4 — destructive operations: format / partition-create /
+// partition-delete. Each one is created in `awaiting_confirmation` with a
+// preview, a one-shot confirmation token and a step-up requirement; the
+// runner only starts after POST .../confirm with the token plus a TOTP
+// code (when the admin has 2FA) or the admin password (otherwise).
+// Pool creation stays out of scope (proposal §14.3: no pool until
+// recovery is defined).
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct CreateDestructiveBody {
+    operation: String,
+    #[serde(default)]
+    target: Option<jobs::PartitionTargetBody>,
+    #[serde(default)]
+    filesystem: Option<String>,
+    #[serde(default)]
+    label: Option<String>,
+    #[serde(rename = "devicePath", default)]
+    device_path: Option<String>,
+    #[serde(rename = "deviceSizeBytes", default)]
+    device_size_bytes: Option<u64>,
+    #[serde(rename = "deviceSerial", default)]
+    device_serial: Option<String>,
+    #[serde(rename = "sizeBytes", default)]
+    size_bytes: Option<u64>,
+}
+
+/// Which step-up a confirm needs: a TOTP code when the admin has 2FA,
+/// otherwise the admin password.
+async fn step_up_method(state: &AppState, admin_id: i64) -> AppResult<&'static str> {
+    if crate::auth::totp::is_enabled(&state.db, admin_id).await? {
+        Ok("totp")
+    } else {
+        Ok("password")
+    }
+}
+
+async fn audit_destructive_created(state: &AppState, admin: &AdminUser, op: &jobs::OperationRow) {
+    let mut log = AuditLog::new(format!("hoststorage.{}.create", op.operation))
+        .object("storage_operation", op.id.clone())
+        .path(op.target_identity.clone())
+        .detail("created, awaiting confirmation");
+    log.user_id = Some(admin.0.id);
+    log.username = admin.0.username.clone();
+    audit::record_with_events(&state.db, &state.events, log.success()).await;
+}
+
+/// POST /api/admin/storage/operations — create a destructive operation in
+/// `awaiting_confirmation` (201 + the operation, a preview, the one-shot
+/// confirmation token, the word the UI asks the admin to type, the step-up
+/// method and the expiry). Nothing is written to any disk here; the
+/// runner only starts after a confirm. A live duplicate returns the
+/// existing operation without a token (it was shown once, at creation).
+async fn create_destructive_operation(
+    State(state): State<AppState>,
+    admin: AdminUser,
+    Json(body): Json<CreateDestructiveBody>,
+) -> AppResult<(StatusCode, Json<serde_json::Value>)> {
+    let inventory = host_storage::collect_inventory(&state.config);
+    let step_up = step_up_method(&state, admin.0.id).await?;
+    let (op, created, token, confirm_word, preview) = match body.operation.as_str() {
+        "format" => {
+            let target = body
+                .target
+                .ok_or_else(|| AppError::bad_request("target is required"))?;
+            let filesystem = body
+                .filesystem
+                .ok_or_else(|| AppError::bad_request("filesystem is required"))?;
+            if !host_storage::policy::SUPPORTED_FILESYSTEMS.contains(&filesystem.as_str()) {
+                return Err(AppError::bad_request(format!(
+                    "filesystem not supported for formatting: {filesystem}"
+                )));
+            }
+            let label = host_storage::policy::validate_format_label(
+                &filesystem,
+                body.label.as_deref().unwrap_or(""),
+            )
+            .map_err(AppError::bad_request)?;
+            let (device, partition) = jobs::find_partition_by_number(
+                &inventory,
+                &target.device_path,
+                target.partition_number,
+            )
+            .ok_or_else(|| AppError::bad_request("no such partition in the live inventory"))?;
+            if partition.mount_point.is_some() {
+                return Err(AppError::bad_request(
+                    "partition is mounted; unmount it before formatting",
+                ));
+            }
+            if jobs::device_is_system_disk(&inventory, &state.config, &device.path) {
+                return Err(AppError::bad_request(
+                    "disk holds the running system; it can never be formatted",
+                ));
+            }
+            if jobs::partition_is_managed_or_root(&state.db, partition).await {
+                return Err(AppError::bad_request(
+                    "partition is a managed mount or a Host Files root",
+                ));
+            }
+            let request = jobs::FormatRequestBody {
+                target: target.clone(),
+                filesystem: filesystem.clone(),
+                label,
+            };
+            let (op, created, token) = jobs::create_awaiting_operation(
+                &state.db,
+                admin.0.id,
+                "format",
+                &request.target.target_identity(),
+                &request.summary(),
+            )
+            .await?;
+            let preview = json!({
+                "devicePath": device.path,
+                "deviceModel": device.model,
+                "partitionPath": partition.path,
+                "partitionNumber": target.partition_number,
+                "sizeBytes": partition.size_bytes,
+                "currentFilesystem": partition.filesystem,
+                "currentFilesystemUuid": partition.uuid,
+                "filesystem": filesystem,
+                "label": request.label,
+                "warning": format!("All data on {} will be destroyed.", partition.path),
+            });
+            (op, created, token, partition.path.clone(), preview)
+        }
+        "partition-create" => {
+            let device_path = body
+                .device_path
+                .ok_or_else(|| AppError::bad_request("devicePath is required"))?;
+            let device_size = body
+                .device_size_bytes
+                .ok_or_else(|| AppError::bad_request("deviceSizeBytes is required"))?;
+            let size = body
+                .size_bytes
+                .ok_or_else(|| AppError::bad_request("sizeBytes is required"))?;
+            let device = inventory
+                .devices
+                .iter()
+                .find(|device| device.path == device_path)
+                .ok_or_else(|| AppError::bad_request("no such device in the live inventory"))?;
+            if device.size_bytes != device_size
+                || body
+                    .device_serial
+                    .as_ref()
+                    .is_some_and(|serial| device.serial.as_deref() != Some(serial.as_str()))
+            {
+                return Err(AppError::bad_request(
+                    "disk identity changed since the preview",
+                ));
+            }
+            if device.readonly {
+                return Err(AppError::bad_request("disk is read-only"));
+            }
+            if jobs::device_is_system_disk(&inventory, &state.config, &device.path) {
+                return Err(AppError::bad_request(
+                    "disk holds the running system; it can never be partitioned",
+                ));
+            }
+            let used: u64 = device.partitions.iter().map(|p| p.size_bytes).sum();
+            let estimated_free = device.size_bytes.saturating_sub(used);
+            host_storage::policy::validate_partition_size(size, estimated_free)
+                .map_err(AppError::bad_request)?;
+            let request = jobs::PartitionCreateRequestBody {
+                device_path: device_path.clone(),
+                device_size_bytes: device_size,
+                device_serial: body.device_serial.clone(),
+                size_bytes: size,
+            };
+            let (op, created, token) = jobs::create_awaiting_operation(
+                &state.db,
+                admin.0.id,
+                "partition-create",
+                &format!("{device_path} +{size} bytes"),
+                &request.summary(),
+            )
+            .await?;
+            let preview = json!({
+                "devicePath": device.path,
+                "deviceModel": device.model,
+                "deviceSizeBytes": device.size_bytes,
+                "estimatedFreeBytes": estimated_free,
+                "sizeBytes": size,
+                "warning": "A new partition is created in the largest free gap; existing data is not touched, but the partition table is rewritten.",
+            });
+            (op, created, token, device_path.clone(), preview)
+        }
+        "partition-delete" => {
+            let target = body
+                .target
+                .ok_or_else(|| AppError::bad_request("target is required"))?;
+            let (device, partition) = jobs::find_partition_by_number(
+                &inventory,
+                &target.device_path,
+                target.partition_number,
+            )
+            .ok_or_else(|| AppError::bad_request("no such partition in the live inventory"))?;
+            if partition.mount_point.is_some() {
+                return Err(AppError::bad_request(
+                    "partition is mounted; unmount it before deleting",
+                ));
+            }
+            if jobs::device_is_system_disk(&inventory, &state.config, &device.path) {
+                return Err(AppError::bad_request(
+                    "disk holds the running system; its partitions can never be deleted",
+                ));
+            }
+            if jobs::partition_is_managed_or_root(&state.db, partition).await {
+                return Err(AppError::bad_request(
+                    "partition is a managed mount or a Host Files root",
+                ));
+            }
+            let request = jobs::PartitionDeleteRequestBody {
+                target: target.clone(),
+            };
+            let (op, created, token) = jobs::create_awaiting_operation(
+                &state.db,
+                admin.0.id,
+                "partition-delete",
+                &request.target.target_identity(),
+                &request.summary(),
+            )
+            .await?;
+            let preview = json!({
+                "devicePath": device.path,
+                "deviceModel": device.model,
+                "partitionPath": partition.path,
+                "partitionNumber": target.partition_number,
+                "sizeBytes": partition.size_bytes,
+                "currentFilesystem": partition.filesystem,
+                "currentFilesystemUuid": partition.uuid,
+                "warning": format!("All data on {} will be destroyed.", partition.path),
+            });
+            (op, created, token, partition.path.clone(), preview)
+        }
+        other => {
+            return Err(AppError::bad_request(format!(
+                "operation must be format, partition-create or partition-delete, not {other}"
+            )));
+        }
+    };
+    if created {
+        audit_destructive_created(&state, &admin, &op).await;
+    }
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "operation": jobs::operation_json(&op),
+            "deduped": !created,
+            "confirmation": if created { Some(token) } else { None },
+            "confirmWord": confirm_word,
+            "stepUp": step_up,
+            "expiresAt": op.created_at + jobs::CONFIRMATION_TTL_SECS * 1000,
+            "preview": preview,
+        })),
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+struct ConfirmBody {
+    confirmation: String,
+    #[serde(default)]
+    totp: Option<String>,
+    #[serde(default)]
+    password: Option<String>,
+}
+
+/// POST /api/admin/storage/operations/{id}/confirm — confirm a destructive
+/// operation with its one-shot token plus the step-up (TOTP code when the
+/// admin has 2FA, else the admin password). Every call counts as an
+/// attempt: at 5 the operation is failed (`confirmation_locked`), so a
+/// stolen session cannot brute-force the token or the step-up. On success
+/// the runner starts and the operation is returned.
+async fn confirm_operation(
+    State(state): State<AppState>,
+    admin: AdminUser,
+    Path(id): Path<String>,
+    Json(body): Json<ConfirmBody>,
+) -> AppResult<Json<serde_json::Value>> {
+    let op = jobs::get_operation(&state.db, &id)
+        .await?
+        .ok_or(AppError::NotFound("storage operation not found"))?;
+    if op.state != "awaiting_confirmation" {
+        return Err(AppError::bad_request(format!(
+            "operation is {}, not awaiting confirmation",
+            op.state
+        )));
+    }
+    if op.actor_user_id != admin.0.id {
+        return Err(AppError::bad_request(
+            "only the administrator who created the operation can confirm it",
+        ));
+    }
+    let attempts = jobs::record_confirm_attempt(&state.db, &state.events, &id).await?;
+    if attempts >= jobs::MAX_CONFIRM_ATTEMPTS {
+        return Err(AppError::bad_request(
+            "too many failed confirmation attempts; create the operation again",
+        ));
+    }
+    if crate::auth::totp::is_enabled(&state.db, admin.0.id).await? {
+        let code = body.totp.as_deref().unwrap_or("");
+        let verified = crate::auth::totp::verify_user_second_factor(
+            &state.db,
+            &state.secrets,
+            admin.0.id,
+            code,
+        )
+        .await?;
+        if verified.is_none() {
+            return Err(AppError::bad_request("invalid second-factor code"));
+        }
+    } else {
+        let password = body.password.as_deref().unwrap_or("");
+        let hash: Option<String> =
+            sqlx::query_scalar("SELECT password_hash FROM users WHERE id = ?")
+                .bind(admin.0.id)
+                .fetch_optional(&state.db)
+                .await
+                .map_err(|e| AppError::internal(format!("cannot load admin account: {e}")))?;
+        let Some(hash) = hash else {
+            return Err(AppError::internal("admin account not found"));
+        };
+        if !crate::auth::password::verify_password(password, &hash)? {
+            return Err(AppError::bad_request("invalid password"));
+        }
+    }
+    let op = jobs::confirm_awaiting_operation(
+        &state.db,
+        &state.events,
+        &id,
+        admin.0.id,
+        &body.confirmation,
+    )
+    .await?;
+    jobs::spawn_runner(state.clone(), &op);
+    let mut log = AuditLog::new(format!("hoststorage.{}.confirm", op.operation))
+        .object("storage_operation", op.id.clone())
+        .path(op.target_identity.clone())
+        .detail("confirmed with step-up; runner started");
+    log.user_id = Some(admin.0.id);
+    log.username = admin.0.username.clone();
+    audit::record_with_events(&state.db, &state.events, log.success()).await;
+    Ok(Json(json!({ "operation": jobs::operation_json(&op) })))
+}
+
+/// POST /api/admin/storage/operations/{id}/cancel — cancel a destructive
+/// operation that is still awaiting confirmation. Nothing has run yet.
+async fn cancel_operation(
+    State(state): State<AppState>,
+    admin: AdminUser,
+    Path(id): Path<String>,
+) -> AppResult<Json<serde_json::Value>> {
+    let op = jobs::cancel_awaiting_operation(&state.db, &state.events, &id, admin.0.id).await?;
+    Ok(Json(json!({ "operation": jobs::operation_json(&op) })))
 }
 
 // ---------------------------------------------------------------------------
