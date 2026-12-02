@@ -19,7 +19,15 @@ this file by `scripts/changelog-section.sh`.
   (audited); the server stays unprivileged and every host path is resolved
   through a symlink-refusing resolver with a mount-identity check, so a
   missing disk fails closed instead of writing into its mount directory.
-  Mount, format, partition and pool operations (Tahap 3–4) are not
+- Admin-only mount/unmount of existing filesystems (Tahap 3): the
+  `rast-storage-helper.service` root helper (`sudo rast storage enable`)
+  mounts allowlisted filesystems by UUID at `/mnt/<name>` with data-safe
+  options (read-only by default, always `noexec`/`nosuid`/`nodev`) and
+  verifies the mount table before answering; mounts run as jobs in the
+  `storage_operations` journal (`queued → preflight → applying → verified
+  → succeeded/failed`, idempotent while live, audited), with reboot
+  reconciliation for desired mounts and automatic Host Files roots for
+  mounted volumes. Format, partition and pool operations (Tahap 4) are not
   implemented yet.
 
 ### Changed

@@ -1,7 +1,14 @@
 #!/usr/bin/env bash
-# Live smoke test for the host-storage feature (Tahap 0-2).
+# Live smoke test for the host-storage feature (Tahap 0-3).
 # Run from the repo root after `cargo build` and `npm run build` in frontend/.
 set -u
+
+# Run mounts in a private namespace when possible, so a test mount never
+# leaks into the host's mount table (and vanishes when the script exits).
+if [ -z "${RAST_SMOKE_NS:-}" ] && [ "$(id -u)" = 0 ] && unshare -m true 2>/dev/null; then
+  exec env RAST_SMOKE_NS=1 unshare --mount --propagation private bash "$0" "$@"
+fi
+
 BASE="http://127.0.0.1:8877"
 WORK="/home/hatch/tmp/rast-smoke"
 BIN="$PWD/target/debug/rast"
@@ -30,10 +37,30 @@ ln -s /etc/passwd "$WORK/hostdata/passwd-link"
 export RAST_DATA_DIR="$WORK/data" RAST_STORAGE_DIR="$WORK/storage"
 export RAST_BIND="127.0.0.1:8877" RAST_PUBLIC_URL="http://127.0.0.1:8877"
 export RAST_SETUP_TOKEN_REQUIRED=false
+# The helper runs as root in this test, so the peer account is root too.
+export RAST_STORAGE_HELPER_SOCKET="$WORK/helper.sock" RAST_STORAGE_HELPER_PEER_USER=root
+
+SRVPID=""; HELPERPID=""; LOOPDEV=""; TEST_MOUNT=""
+cleanup() {
+  [ -n "$HELPERPID" ] && kill "$HELPERPID" 2>/dev/null
+  [ -n "$SRVPID" ] && kill "$SRVPID" 2>/dev/null
+  wait "$SRVPID" 2>/dev/null
+  if [ -n "$TEST_MOUNT" ] && grep -q " $TEST_MOUNT " /proc/self/mountinfo 2>/dev/null; then
+    umount "$TEST_MOUNT" 2>/dev/null
+  fi
+  [ -n "$TEST_MOUNT" ] && rmdir "$TEST_MOUNT" 2>/dev/null
+  [ -n "$LOOPDEV" ] && losetup -d "$LOOPDEV" 2>/dev/null
+}
+trap cleanup EXIT
 
 "$BIN" serve > "$WORK/server.log" 2>&1 &
 SRVPID=$!
-trap 'kill $SRVPID 2>/dev/null; wait $SRVPID 2>/dev/null' EXIT
+
+# Storage helper (Tahap 3): the privileged sidecar the server calls for
+# mount/unmount. Started here directly; on a real host it is a service
+# (`sudo rast storage enable`).
+"$BIN" storage helper > "$WORK/helper.log" 2>&1 &
+HELPERPID=$!
 
 for _ in $(seq 1 30); do
   curl -fsS "$BASE/healthz" >/dev/null 2>&1 && break
@@ -41,6 +68,11 @@ for _ in $(seq 1 30); do
 done
 curl -fsS "$BASE/healthz" >/dev/null || { fail "server did not start"; tail -20 "$WORK/server.log"; exit 1; }
 pass "server started"
+for _ in $(seq 1 50); do
+  "$BIN" storage status >/dev/null 2>&1 && break
+  sleep 0.2
+done
+"$BIN" storage status >/dev/null 2>&1 && pass "storage helper started" || { fail "storage helper did not start"; tail -20 "$WORK/helper.log"; exit 1; }
 
 # Admin via CLI, then login for session + CSRF.
 printf '%s' 'Smoke-Admin-123!' | "$BIN" user create-admin admin --password-stdin >/dev/null 2>&1
@@ -57,6 +89,23 @@ api() { # api <jar> <method> <path> [json] [csrf] -> status, body in $WORK/body
   [ -n "$body" ] && args+=(-H 'Content-Type: application/json' -d "$body")
   [ -n "$csrf" ] && args+=(-H "X-CSRF-Token: $csrf")
   curl "${args[@]}" -X "$method" "$BASE$path"
+}
+
+# wait_op <id> [timeout-secs] -> final state in $WORK/opstate
+wait_op() {
+  local id="$1" timeout="${2:-30}"
+  for _ in $(seq 1 "$timeout"); do
+    api "$ADMIN_JAR" GET "/api/admin/storage/operations/$id" >/dev/null
+    local state
+    state=$(python3 -c "import json;print(json.load(open('$WORK/body')).get('state',''))" 2>/dev/null)
+    if [ "$state" = "succeeded" ] || [ "$state" = "failed" ] || [ "$state" = "cancelled" ]; then
+      printf '%s' "$state" > "$WORK/opstate"
+      return 0
+    fi
+    sleep 1
+  done
+  printf 'timeout' > "$WORK/opstate"
+  return 1
 }
 
 # --- Tahap 0: inventory + mounts -------------------------------------------
@@ -139,6 +188,64 @@ S=$(api "$ADMIN_JAR" GET "/api/admin/files/entries?rootId=$ROOT_ID&path=%2F")
 check "degraded root refuses entries" 503 "$S"
 S=$(api "$ADMIN_JAR" DELETE "/api/admin/files/roots/$ROOT_ID" "" "$CSRF")
 check "unregister root" 200 "$S" '"ok":true' "$WORK/body"
+
+# --- Tahap 3: mount/unmount jobs -------------------------------------------
+S=$(api "$ADMIN_JAR" GET /api/admin/storage/mounts)
+check "GET mounts helper available" 200 "$S" '"available":true' "$WORK/body"
+"$BIN" storage status > "$WORK/status-out" 2>&1
+if grep -q "storage helper: on" "$WORK/status-out"; then pass "storage status CLI"; else fail "storage status CLI"; fi
+
+# Mountpoint outside the policy is rejected before any job exists.
+S=$(api "$ADMIN_JAR" POST /api/admin/storage/mounts '{"filesystemUuid":"a1b2c3d4-e5f6-4789-abcd-ef0123456789","mountPoint":"/tmp/escape","readOnly":true,"options":[]}' "$CSRF")
+check "mount outside /mnt rejected" 400 "$S"
+
+# Unknown UUID: accepted as a job, then fails in preflight.
+S=$(api "$ADMIN_JAR" POST /api/admin/storage/mounts '{"filesystemUuid":"a1b2c3d4-e5f6-4789-abcd-ef0123456789","mountPoint":"/mnt/smoke-ghost","readOnly":true,"options":[]}' "$CSRF")
+check "mount unknown UUID accepted as job" 202 "$S" '"state":"queued"' "$WORK/body"
+OP_ID=$(python3 -c "import json;print(json.load(open('$WORK/body'))['operation']['id'])")
+wait_op "$OP_ID" 15
+check "mount unknown UUID failed" "failed" "$(cat "$WORK/opstate")"
+S=$(api "$ADMIN_JAR" GET "/api/admin/storage/operations/$OP_ID")
+check "operation reports identity conflict" 200 "$S" 'identity_conflict' "$WORK/body"
+
+# Non-admin cannot mount.
+S=$(api "$ALICE_JAR" POST /api/admin/storage/mounts '{"filesystemUuid":"a1b2c3d4-e5f6-4789-abcd-ef0123456789","mountPoint":"/mnt/smoke-no","readOnly":true,"options":[]}' "$ALICE_CSRF")
+check "non-admin mount rejected" 403 "$S"
+
+# --- Tahap 3 live mount (only where a loop device exists) -------------------
+# This VM has no /dev/loop* nodes and mknod is refused, so the live mount
+# runs on a host that has them (the user's Ubuntu server). Everything above
+# already proves the helper protocol, the job journal and the preflight.
+truncate -s 64M "$WORK/disk.img"
+mkfs.ext4 -q -F "$WORK/disk.img"
+TEST_UUID=$(blkid -o value -s UUID "$WORK/disk.img")
+if LOOPDEV=$(losetup -f --show "$WORK/disk.img" 2>/dev/null); then
+  TEST_MOUNT=/mnt/rast-smoke-test
+  S=$(api "$ADMIN_JAR" POST /api/admin/storage/mounts "{\"filesystemUuid\":\"$TEST_UUID\",\"mountPoint\":\"$TEST_MOUNT\",\"readOnly\":true,\"options\":[]}" "$CSRF")
+  check "mount loop ext4 accepted" 202 "$S" '"state":"queued"' "$WORK/body"
+  OP_ID=$(python3 -c "import json;print(json.load(open('$WORK/body'))['operation']['id'])")
+  wait_op "$OP_ID" 30
+  check "mount loop ext4 succeeded" "succeeded" "$(cat "$WORK/opstate")"
+  if grep -q " $TEST_MOUNT " /proc/self/mountinfo; then pass "mount visible in mountinfo"; else fail "mount visible in mountinfo"; fi
+  S=$(api "$ADMIN_JAR" GET /api/admin/files/roots)
+  check "auto root for mount" 200 "$S" "$TEST_MOUNT" "$WORK/body"
+  AUTO_ROOT=$(python3 -c "import json;print([r['id'] for r in json.load(open('$WORK/body')) if r.get('path')=='$TEST_MOUNT'][0])")
+  S=$(api "$ADMIN_JAR" POST /api/admin/files/actions "{\"action\":\"mkdir\",\"rootId\":\"$AUTO_ROOT\",\"path\":\"/\",\"name\":\"nope\"}" "$CSRF")
+  check "write to read-only mount rejected" 403 "$S"
+  # Unmount via the managed mount id.
+  S=$(api "$ADMIN_JAR" GET /api/admin/storage/mounts)
+  MOUNT_ID=$(python3 -c "import json;print([m['id'] for m in json.load(open('$WORK/body'))['desired'] if m['mountPoint']=='$TEST_MOUNT'][0])")
+  S=$(api "$ADMIN_JAR" POST "/api/admin/storage/mounts/$MOUNT_ID/unmount" "{}" "$CSRF")
+  check "unmount accepted" 202 "$S" '"state":"queued"' "$WORK/body"
+  OP_ID=$(python3 -c "import json;print(json.load(open('$WORK/body'))['operation']['id'])")
+  wait_op "$OP_ID" 30
+  check "unmount succeeded" "succeeded" "$(cat "$WORK/opstate")"
+  if grep -q " $TEST_MOUNT " /proc/self/mountinfo; then fail "mount gone from mountinfo"; else pass "mount gone from mountinfo"; fi
+  S=$(api "$ADMIN_JAR" GET /api/admin/files/roots)
+  if grep -q "$TEST_MOUNT" "$WORK/body"; then fail "auto root removed on unmount"; else pass "auto root removed on unmount"; fi
+else
+  echo "  SKIP live mount (no loop device in this VM)"
+fi
 
 # --- Frontend serves the new apps -------------------------------------------
 curl -sS "$BASE/" -o "$WORK/index.html"

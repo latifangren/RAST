@@ -107,6 +107,11 @@ enum Command {
         #[command(subcommand)]
         cmd: TerminalCommand,
     },
+    /// The storage helper: mount/unmount managed filesystems on this server
+    Storage {
+        #[command(subcommand)]
+        cmd: StorageCommand,
+    },
     /// Restore database (and optionally full server snapshot) from a local or S3/R2 backup archive (offline)
     Restore {
         /// Local backup archive produced by `rast backup`
@@ -144,6 +149,22 @@ enum TerminalCommand {
     /// Show whether the Terminal app is on
     Status,
     /// Internal: the root helper run by rast-terminal.service
+    #[command(hide = true)]
+    Helper,
+}
+
+#[derive(Subcommand, Debug)]
+enum StorageCommand {
+    /// Turn the storage helper on: install and start
+    /// rast-storage-helper.service, which mounts/unmounts managed
+    /// filesystems (needs root)
+    Enable,
+    /// Turn it off: stop and remove rast-storage-helper.service; mounted
+    /// filesystems stay mounted (needs root)
+    Disable,
+    /// Show whether the storage helper is on
+    Status,
+    /// Internal: the root helper run by rast-storage-helper.service
     #[command(hide = true)]
     Helper,
 }
@@ -537,6 +558,7 @@ async fn run(
                 } => packages_path(&cfg, cmd),
                 Command::Worker => rast::worker::run(cfg).await,
                 Command::Terminal { cmd } => terminal_command(&cfg, cmd).await,
+                Command::Storage { cmd } => storage_command(&cfg, cmd).await,
                 Command::Serve { .. }
                 | Command::Version
                 | Command::Package { .. }
@@ -576,6 +598,40 @@ async fn terminal_command(
             "terminal: {line}\nAdministrators can now open root shells in RAST: Start → Terminal."
         ),
         Err(line) => println!("terminal: {line}"),
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+async fn storage_command(
+    cfg: &Config,
+    cmd: StorageCommand,
+) -> Result<ExitCode, Box<dyn std::error::Error>> {
+    use rast::host_storage::{daemon, unit};
+    let done = match cmd {
+        StorageCommand::Helper => return daemon::run().await,
+        StorageCommand::Status => {
+            return Ok(match unit::describe().await {
+                Ok(line) => {
+                    println!("storage helper: {line}");
+                    ExitCode::SUCCESS
+                }
+                Err(line) => {
+                    println!("storage helper: {line}");
+                    ExitCode::from(3)
+                }
+            });
+        }
+        StorageCommand::Enable => unit::enable(cfg).await?,
+        StorageCommand::Disable => unit::disable()?,
+    };
+    for line in done {
+        println!("{line}");
+    }
+    match unit::describe().await {
+        Ok(line) => println!(
+            "storage helper: {line}\nAdministrators can now mount filesystems in RAST: Storage Manager."
+        ),
+        Err(line) => println!("storage helper: {line}"),
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -959,6 +1015,13 @@ async fn serve(
         })?;
 
     let state = AppState::new(cfg.clone()).await?;
+    // Host storage (Tahap 3): reconcile desired mounts with the live mount
+    // table (stale operations fail closed; automount rows are re-mounted
+    // when their device is present). Runs in the background; serving does
+    // not wait for it.
+    tokio::spawn(rast::host_storage::jobs::reconcile_on_startup(
+        state.clone(),
+    ));
     // Package Center apps: start them and follow package changes.
     rast::apphost::AppHost::spawn(state.clone());
     // Control Panel → Update: look for new releases, finish an install.
@@ -1187,6 +1250,12 @@ async fn doctor(cfg: Config) -> Result<ExitCode, Box<dyn std::error::Error>> {
     // Terminal app (optional, off until `sudo rast terminal enable`).
     print!("[    ] terminal ... ");
     match rast::terminal::unit::describe().await {
+        Ok(line) | Err(line) => println!("{line}"),
+    }
+
+    // Storage helper (optional, off until `sudo rast storage enable`).
+    print!("[    ] storage helper ... ");
+    match rast::host_storage::unit::describe().await {
         Ok(line) | Err(line) => println!("{line}"),
     }
 

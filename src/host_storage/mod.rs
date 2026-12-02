@@ -1,13 +1,12 @@
 //! Host storage (admin-only): read-only inventory of block devices and mounts,
 //! admin-approved host roots, and a hardened host-file resolver.
 //!
-//! Implements Tahap 0 (read-only inventory) and Tahap 1 (read-only Host Files)
-//! plus the Tahap 2 write path on admin-approved data roots of the
-//! RAST-ADMIN-HOST-MANAGEMENT-ARCHITECTURE proposal. Tahap 3 (mount/unmount
-//! via a privileged helper) and Tahap 4 (partition/format/pool) are NOT
-//! implemented here: the `managed_mounts` / `storage_operations` tables exist
-//! as their journal, but no endpoint performs a mount, format or pool
-//! operation yet. See `docs/HOST_STORAGE.md`.
+//! Implements Tahap 0 (read-only inventory), Tahap 1 (read-only Host Files),
+//! the Tahap 2 write path on admin-approved data roots, and Tahap 3
+//! (mount/unmount of existing filesystems via the privileged helper in
+//! [`daemon`], journalled in `storage_operations` and driven by [`jobs`]).
+//! Tahap 4 (partition/format/pool) is NOT implemented here. See
+//! `docs/HOST_STORAGE.md`.
 //!
 //! Security model (mirrors `src/storage`):
 //! * every handler extracts `AdminUser`; the desktop hiding the apps is not
@@ -25,6 +24,13 @@
 //!   writing into the underlying directory.
 //!
 //! OWNER: teammate `backend-storage`.
+
+pub mod client;
+pub mod daemon;
+pub mod jobs;
+pub mod policy;
+pub mod protocol;
+pub mod unit;
 
 use std::{
     collections::HashMap,

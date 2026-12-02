@@ -1,20 +1,24 @@
 //! Admin host-storage API: read-only inventory (Tahap 0), Host Files browsing
-//! (Tahap 1) and writes on admin-approved data roots (Tahap 2).
+//! (Tahap 1), writes on admin-approved data roots (Tahap 2), and
+//! mount/unmount of existing filesystems as jobs (Tahap 3).
 //!
 //! Every handler extracts [`AdminUser`]; a non-admin calling any of these
 //! routes directly gets 403 from the extractor, and the responses never
 //! leak host paths to non-admin accounts (there is no non-admin route here
-//! at all). Mutations are audited with `hostfile.*` / `hostroot.*` actions.
+//! at all). Mutations are audited with `hostfile.*` / `hostroot.*` /
+//! `hoststorage.*` actions. Mounts run through the privileged helper and
+//! the `storage_operations` journal; the HTTP server itself never mounts
+//! anything.
 //!
-//! Mount/format/pool operations (Tahap 3-4) are NOT implemented: there is no
-//! endpoint here that mounts, formats or partitions a disk.
+//! Partition/format/pool operations (Tahap 4) are NOT implemented: there is
+//! no endpoint here that formats or partitions a disk.
 
 use std::path::PathBuf;
 
 use axum::{
     body::Bytes,
     extract::{Path, Query, State},
-    http::header,
+    http::{header, StatusCode},
     response::{IntoResponse, Response},
     routing::{delete, get, post},
     Json, Router,
@@ -28,7 +32,7 @@ use crate::{
     audit::{self, AuditLog},
     auth::{AdminUser, AuthUser, ClientIp},
     error::{AppError, AppResult},
-    host_storage::{self, HostRootDto, InventoryDto},
+    host_storage::{self, client::StorageHelperClient, jobs, HostRootDto, InventoryDto},
     state::AppState,
     storage::safe_path,
 };
@@ -36,7 +40,16 @@ use crate::{
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/admin/storage/inventory", get(inventory))
-        .route("/api/admin/storage/mounts", get(list_mounts))
+        .route(
+            "/api/admin/storage/mounts",
+            get(list_mounts).post(create_mount),
+        )
+        .route(
+            "/api/admin/storage/mounts/{id}/unmount",
+            post(unmount_mount),
+        )
+        .route("/api/admin/storage/operations", get(list_operations))
+        .route("/api/admin/storage/operations/{id}", get(get_operation))
         .route("/api/admin/files/roots", get(list_roots).post(create_root))
         .route("/api/admin/files/roots/{id}", delete(delete_root))
         .route("/api/admin/files/entries", get(list_entries))
@@ -87,7 +100,164 @@ async fn list_mounts(
         })
         .collect();
     let observed = host_storage::collect_inventory(&state.config).mounts;
-    Ok(Json(json!({ "desired": desired, "observed": observed })))
+    // The helper is optional: mounts still list when it is down, but the UI
+    // disables the mount/unmount buttons. The probe is capped so a hung
+    // helper cannot stall this read.
+    let helper_available = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        StorageHelperClient::default().available(),
+    )
+    .await
+    .unwrap_or(false);
+    Ok(Json(json!({
+        "desired": desired,
+        "observed": observed,
+        "helper": { "available": helper_available },
+    })))
+}
+
+// ---------------------------------------------------------------------------
+// Tahap 3 — mount/unmount jobs
+// ---------------------------------------------------------------------------
+
+/// POST /api/admin/storage/mounts — create a mount job for an existing
+/// filesystem (202 + the operation). The request only names a UUID and a
+/// policy mountpoint; the runner re-derives everything from the live
+/// inventory and the helper re-verifies it again before mounting.
+async fn create_mount(
+    State(state): State<AppState>,
+    admin: AdminUser,
+    Json(body): Json<jobs::MountRequestBody>,
+) -> AppResult<(StatusCode, Json<serde_json::Value>)> {
+    let uuid = host_storage::policy::validate_filesystem_uuid(&body.filesystem_uuid)
+        .map_err(AppError::bad_request)?;
+    let mount_point = host_storage::policy::validate_mount_point(&body.mount_point)
+        .map_err(AppError::bad_request)?;
+    let options = host_storage::policy::validate_mount_options(&body.options)
+        .map_err(AppError::bad_request)?;
+    let body = jobs::MountRequestBody {
+        filesystem_uuid: uuid,
+        mount_point: mount_point.to_string_lossy().into_owned(),
+        read_only: body.read_only,
+        options,
+        filesystem: None,
+    };
+    let (op, created) = jobs::create_operation(
+        &state.db,
+        admin.0.id,
+        "mount",
+        &body.filesystem_uuid,
+        &body.summary(),
+    )
+    .await?;
+    if created {
+        tokio::spawn(jobs::run_mount_job(state.clone(), op.id.clone()));
+    }
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(json!({
+            "operation": jobs::operation_json(&op),
+            "deduped": !created,
+            "preview": {
+                "filesystemUuid": body.filesystem_uuid,
+                "mountPoint": body.mount_point,
+                "readOnly": body.read_only,
+                "options": host_storage::policy::describe_flags(body.read_only, &body.options),
+            },
+        })),
+    ))
+}
+
+/// GET /api/admin/storage/operations — recent operations, newest first.
+async fn list_operations(
+    State(state): State<AppState>,
+    _admin: AdminUser,
+    Query(query): Query<OperationsQuery>,
+) -> AppResult<Json<Vec<serde_json::Value>>> {
+    let rows = jobs::list_operations(&state.db, query.limit.unwrap_or(20)).await?;
+    Ok(Json(rows.iter().map(jobs::operation_json).collect()))
+}
+
+#[derive(Debug, Deserialize)]
+struct OperationsQuery {
+    limit: Option<i64>,
+}
+
+/// GET /api/admin/storage/operations/{id} — one operation's state.
+async fn get_operation(
+    State(state): State<AppState>,
+    _admin: AdminUser,
+    Path(id): Path<String>,
+) -> AppResult<Json<serde_json::Value>> {
+    let op = jobs::get_operation(&state.db, &id)
+        .await?
+        .ok_or(AppError::NotFound("storage operation not found"))?;
+    Ok(Json(jobs::operation_json(&op)))
+}
+
+/// POST /api/admin/storage/mounts/{id}/unmount — create an unmount job for a
+/// managed mount (202 + the operation). `{id}` is the `managed_mounts` id.
+async fn unmount_mount(
+    State(state): State<AppState>,
+    admin: AdminUser,
+    Path(id): Path<String>,
+) -> AppResult<(StatusCode, Json<serde_json::Value>)> {
+    let row = sqlx::query(
+        "SELECT filesystem_uuid, mount_point, filesystem_type, mount_options, desired_state \
+         FROM managed_mounts WHERE id = ?",
+    )
+    .bind(&id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|e| AppError::internal(format!("cannot load managed mount: {e}")))?
+    .ok_or(AppError::NotFound("managed mount not found"))?;
+    use sqlx::Row;
+    let desired_state: String = row.get("desired_state");
+    if desired_state != "mounted" {
+        return Err(AppError::conflict(format!(
+            "managed mount is not mounted (desired state: {desired_state})"
+        )));
+    }
+    let filesystem_uuid: Option<String> = row.get("filesystem_uuid");
+    let mount_point: String = row.get("mount_point");
+    let Some(filesystem_uuid) = filesystem_uuid else {
+        return Err(AppError::conflict(
+            "managed mount has no filesystem UUID; unmount it by hand",
+        ));
+    };
+    let stored: serde_json::Value =
+        serde_json::from_str(&row.get::<String, _>("mount_options")).unwrap_or(json!({}));
+    let body = jobs::MountRequestBody {
+        filesystem_uuid: filesystem_uuid.clone(),
+        mount_point: mount_point.clone(),
+        read_only: stored
+            .get("readOnly")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(true),
+        options: stored
+            .get("options")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default(),
+        filesystem: Some(row.get("filesystem_type")),
+    };
+    let (op, created) = jobs::create_operation(
+        &state.db,
+        admin.0.id,
+        "unmount",
+        &filesystem_uuid,
+        &body.summary(),
+    )
+    .await?;
+    if created {
+        tokio::spawn(jobs::run_unmount_job(state.clone(), op.id.clone()));
+    }
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(json!({
+            "operation": jobs::operation_json(&op),
+            "deduped": !created,
+        })),
+    ))
 }
 
 // ---------------------------------------------------------------------------
