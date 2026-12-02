@@ -4,6 +4,7 @@ import type { AppDefinition } from "../core/app";
 import type { Permissions } from "../core/types";
 import { applicationsApp } from "./applications";
 import { backupApp } from "./backup";
+import { casaOsApp } from "./casaos";
 import { controlPanelApp } from "./controlpanel";
 import { filesApp } from "./files";
 import { hostFilesApp } from "./hostfiles";
@@ -24,6 +25,7 @@ export const APPS: AppDefinition[] = [
   applicationsApp,
   monitorApp,
   storageApp,
+  casaOsApp,
   backupApp,
   packagesApp,
   controlPanelApp,

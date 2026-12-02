@@ -1,13 +1,14 @@
 # Host Storage (admin-only)
 
-Implements Tahap 0–4 of
+Implements Tahap 0–5 (step 1) of
 `RAST-ADMIN-HOST-MANAGEMENT-ARCHITECTURE` (the Hermes research doc): a
 read-only host inventory, an admin-only Host Files browser, writes on
 admin-approved data roots, mount/unmount of existing filesystems as
-jobs through a privileged helper, and format / partition-create /
-partition-delete as confirmed jobs through the same helper. Pool
-creation is deliberately out of scope (proposal §14.3: no pool until
-recovery is defined). Tahap 5 (CasaOS coexistence/migration) is
+jobs through a privileged helper, format / partition-create /
+partition-delete as confirmed jobs through the same helper, and a
+read-only CasaOS coexistence report with a Compose import preview.
+Pool creation is deliberately out of scope (proposal §14.3: no pool
+until recovery is defined). Tahap 5 step 2 (ownership transition) is
 **not** implemented yet — see
 [What is not implemented yet](#what-is-not-implemented-yet).
 
@@ -209,6 +210,54 @@ by unit tests (including the `sfdisk --dump` parser), by the helper
 protocol test and by the smoke script's negative cases, and the smoke
 script runs the full cycle when a loop device and `sfdisk` exist.
 
+### Tahap 5 — CasaOS coexistence report + Compose import preview (step 1)
+
+Read-only. The long-term goal of this fork is to replace CasaOS, but
+the proposal (§12) orders the work: observe first, map second, move
+ownership only after the report and the importer are stable, and never
+delete CasaOS or move `/DATA` until backup and rollback are verified
+separately. This step implements the first two; ownership transition,
+dashboard/app-metadata/autostart migration and CasaOS removal are not
+implemented yet.
+
+**Report.** `GET /api/admin/storage/casaos` returns CasaOS detection
+(`/DATA/AppData` present as a directory), the AppData inventory (one
+entry per installed app with its Compose file, if any), every observed
+mount with an inferred owner (`casaos` for mounts under `/DATA`,
+`rast` for mounts under RAST's own dirs or in `managed_mounts`,
+`system` for `/`, `/boot`, `/boot/efi`, `unknown` otherwise — the
+report never guesses), whether `/DATA` is a mountpoint of its own
+(on the user's server it is a directory on the root filesystem, not a
+mount), and host-port conflicts (a port published by two CasaOS apps,
+or by a CasaOS app and RAST's own bind port).
+
+**Compose mapping.** For each app with a Compose file, the privileged
+Docker worker runs `docker compose config --format json` — read-only,
+nothing is started — through a new `compose-inspect` worker op that
+only ever reads files under `/DATA/AppData` (the worker re-checks the
+path after resolving symlinks). The server maps the normalized
+document into services, images, published ports, volumes and
+environment variable **names**: values are dropped at extraction time
+because `docker compose config` interpolates the app's `.env`, so
+values may be secrets. The preview also notes what a RAST-managed
+import would have to change: bind mounts from outside the app
+directory, host networking, privileged services, external named
+volumes, services that build from a local Dockerfile instead of an
+image. `GET /api/admin/storage/casaos/apps/{app}` returns the same
+preview for one app on demand.
+
+**Degradation.** When the Docker worker is disabled or down, the
+report still returns: detection, AppData listing and mount ownership
+never need Docker, and each app records `mappingSkipped` instead of
+failing the whole report. A bad Compose file is a per-app
+`mappingError`, not a report failure. The live mapping path is not
+verifiable in a VM without CasaOS or Docker — it is covered by unit
+tests over sample normalized documents, by the worker protocol test
+for the path validation, and by the smoke script's negative cases
+(report with no CasaOS, non-admin 403, unknown app 404, traversal
+400); the first real mapping must be observed on the user's Ubuntu
+server.
+
 ## Security model
 
 - **Admin only, enforced in the backend.** Every route extracts
@@ -238,8 +287,10 @@ script runs the full cycle when a loop device and `sfdisk` exist.
 
 ## What is not implemented yet
 
-- **Tahap 5 — CasaOS coexistence/migration.** Read-only reporting of
-  CasaOS mounts, Compose stacks and AppData paths; no importer yet.
+- **Tahap 5 step 2 — ownership transition.** Moving mount ownership,
+  dashboard, app metadata and autostart from CasaOS to RAST, and
+  removing CasaOS. Only after the report and the importer are stable,
+  and only after backup and rollback are verified separately.
 - Host trash, archive extract, and sharing a host subfolder to RAST users
   via `share_locations` (see the proposal §7).
 

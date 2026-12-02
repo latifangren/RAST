@@ -450,12 +450,26 @@ else
   echo "  SKIP live format/partition (needs a loop device and sfdisk)"
 fi
 
+# --- Tahap 5: CasaOS report (read-only) --------------------------------------
+# No CasaOS on this VM: the report must still answer 200 with detected=false
+# and an empty app list, and the Docker worker being off must not fail it.
+S=$(api "$ADMIN_JAR" GET /api/admin/storage/casaos)
+check "GET casaos report" 200 "$S" '"detected":false' "$WORK/body"
+python3 -c "import json;d=json.load(open('$WORK/body'));assert d['apps']==[] and d['dockerAvailable']==False, d" && pass "casaos report empty without CasaOS" || fail "casaos report empty without CasaOS"
+S=$(api "$ALICE_JAR" GET /api/admin/storage/casaos)
+check "non-admin casaos report rejected" 403 "$S"
+S=$(api "$ADMIN_JAR" GET /api/admin/storage/casaos/apps/does-not-exist)
+check "casaos preview unknown app rejected" 404 "$S"
+S=$(api "$ADMIN_JAR" GET "/api/admin/storage/casaos/apps/..%2F..%2Fetc")
+check "casaos preview traversal rejected" 400 "$S"
+
 # --- Frontend serves the new apps -------------------------------------------
 curl -sS "$BASE/" -o "$WORK/index.html"
 JS=$(grep -o 'src="[^"]*\.js"' "$WORK/index.html" | head -1 | sed 's/src="//;s/"$//')
 curl -sS "$BASE$JS" -o "$WORK/app.js"
 grep -q "Host Files" "$WORK/app.js" && pass "frontend bundle contains Host Files" || fail "frontend bundle contains Host Files"
 grep -q "Storage Manager" "$WORK/app.js" && pass "frontend bundle contains Storage Manager" || fail "frontend bundle contains Storage Manager"
+grep -q "CasaOS Migration" "$WORK/app.js" && pass "frontend bundle contains CasaOS Migration" || fail "frontend bundle contains CasaOS Migration"
 
 echo "----"
 echo "PASS=$PASS FAIL=$FAIL"

@@ -56,6 +56,20 @@ pub const MAX_IMAGE_REF_LEN: usize = 255;
 /// Longest accepted volume name.
 pub const MAX_VOLUME_NAME_LEN: usize = 255;
 
+/// CasaOS keeps its installed applications here: one directory per app,
+/// each with its own Compose file. [`WorkerOp::ComposeInspect`] only ever
+/// reads Compose files under this root; the worker additionally resolves
+/// symlinks and refuses anything that escapes it.
+pub const CASAOS_APPDATA_ROOT: &str = "/DATA/AppData";
+
+/// Filenames a CasaOS application Compose file may have.
+pub const CASAOS_COMPOSE_FILENAMES: &[&str] = &[
+    "docker-compose.yml",
+    "docker-compose.yaml",
+    "compose.yml",
+    "compose.yaml",
+];
+
 /// How long a worker operation may take, by kind. The client and the worker
 /// map each class onto their own configured deadline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,6 +99,11 @@ pub enum WorkerOp {
     AppContainers,
     /// `docker compose config` sanity check without touching the daemon.
     ComposeValidate,
+    /// Read-only `docker compose config --format json` for one CasaOS compose
+    /// file under [`CASAOS_APPDATA_ROOT`]. The normalized document is only
+    /// ever mapped into a report (service/image/port/volume names); it is
+    /// never executed and its environment values are never surfaced.
+    ComposeInspect,
     /// `docker compose up -d --remove-orphans`.
     ComposeUp,
     /// `docker compose down --remove-orphans` (never `-v`).
@@ -148,6 +167,7 @@ impl WorkerOp {
             Self::Ps => "ps",
             Self::AppContainers => "app-containers",
             Self::ComposeValidate => "compose-validate",
+            Self::ComposeInspect => "compose-inspect",
             Self::ComposeUp => "compose-up",
             Self::ComposeDown => "compose-down",
             Self::ComposeStop => "compose-stop",
@@ -183,6 +203,7 @@ impl WorkerOp {
             | Self::Ps
             | Self::AppContainers
             | Self::ComposeValidate
+            | Self::ComposeInspect
             | Self::Stats
             | Self::Inspect
             | Self::RemoveVolumes
@@ -256,6 +277,10 @@ pub struct WorkerRequest {
     /// Image reference or image id (image ops only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<String>,
+    /// Compose file path (`compose-inspect` only): an absolute path under
+    /// [`CASAOS_APPDATA_ROOT`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
     /// Volume name (volume ops only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub volume: Option<String>,
@@ -277,6 +302,7 @@ impl WorkerRequest {
             ids: None,
             since_secs: None,
             image: None,
+            path: None,
             volume: None,
             cols: None,
             rows: None,
@@ -305,6 +331,11 @@ impl WorkerRequest {
 
     pub fn image(mut self, image: impl Into<String>) -> Self {
         self.image = Some(image.into());
+        self
+    }
+
+    pub fn path(mut self, path: impl Into<String>) -> Self {
+        self.path = Some(path.into());
         self
     }
 
@@ -371,6 +402,10 @@ pub struct WorkerErrorBody {
 pub enum ValidatedAction {
     /// No application context (version/info/ps-all/stats).
     Plain(WorkerOp),
+    /// Read-only Compose inspection of one CasaOS compose file. The path
+    /// was validated to sit under [`CASAOS_APPDATA_ROOT`]; the worker
+    /// re-checks after resolving symlinks.
+    ComposeFile { op: WorkerOp, compose_path: PathBuf },
     /// One managed application directory.
     App {
         op: WorkerOp,
@@ -407,7 +442,10 @@ impl ValidatedAction {
             Self::Plain(op) => *op,
             Self::App { op, .. } => *op,
             Self::Inspect(_) => WorkerOp::Inspect,
-            Self::Containers { op, .. } | Self::Image { op, .. } | Self::Volume { op, .. } => *op,
+            Self::Containers { op, .. }
+            | Self::Image { op, .. }
+            | Self::Volume { op, .. }
+            | Self::ComposeFile { op, .. } => *op,
             Self::ContainerLogs { .. } => WorkerOp::ContainerLogs,
             Self::Exec { .. } => WorkerOp::ContainerExec,
         }
@@ -486,6 +524,14 @@ pub fn validate_request(req: &WorkerRequest, apps_dir: &Path) -> Result<Validate
                 name: name.to_string(),
             })
         }
+        WorkerOp::ComposeInspect => {
+            accept_only(req, &["path"])?;
+            let compose_path = validated_compose_path(req)?;
+            Ok(ValidatedAction::ComposeFile {
+                op: req.op,
+                compose_path,
+            })
+        }
         WorkerOp::Inspect => {
             accept_only(req, &["ids"])?;
             Ok(ValidatedAction::Inspect(validated_ids(req)?))
@@ -543,6 +589,7 @@ fn reject_extra_args(req: &WorkerRequest) -> Result<(), String> {
         || req.ids.is_some()
         || req.since_secs.is_some()
         || req.image.is_some()
+        || req.path.is_some()
         || req.volume.is_some()
         || req.cols.is_some()
         || req.rows.is_some()
@@ -560,6 +607,7 @@ fn accept_only(req: &WorkerRequest, allowed: &[&str]) -> Result<(), String> {
         ("ids", req.ids.is_some()),
         ("sinceSecs", req.since_secs.is_some()),
         ("image", req.image.is_some()),
+        ("path", req.path.is_some()),
         ("volume", req.volume.is_some()),
         ("cols", req.cols.is_some()),
         ("rows", req.rows.is_some()),
@@ -598,6 +646,41 @@ fn validated_ids(req: &WorkerRequest) -> Result<Vec<String>, String> {
 }
 
 /// A log cursor in Unix seconds: not negative, not far in the future.
+fn validated_compose_path(req: &WorkerRequest) -> Result<PathBuf, String> {
+    let raw = req
+        .path
+        .as_deref()
+        .ok_or_else(|| "compose-inspect requires `path`".to_string())?;
+    let path = Path::new(raw);
+    if !path.is_absolute() {
+        return Err("compose-inspect requires an absolute path".into());
+    }
+    let normalized = super::compose::normalize_lexical(path)
+        .ok_or_else(|| "compose-inspect path escapes its root".to_string())?;
+    let root = Path::new(CASAOS_APPDATA_ROOT);
+    if !normalized.starts_with(root) {
+        return Err(format!(
+            "compose-inspect only reads Compose files under {CASAOS_APPDATA_ROOT}"
+        ));
+    }
+    // One app directory below the root, then the file itself — never the
+    // root, never an app directory, never a deeper nesting.
+    let rest = normalized.strip_prefix(root).expect("prefix checked");
+    if rest.components().count() != 2 {
+        return Err("compose-inspect path must be <app>/<compose file>".into());
+    }
+    let filename = normalized
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("");
+    if !CASAOS_COMPOSE_FILENAMES.contains(&filename) {
+        return Err(format!(
+            "compose-inspect requires one of {}",
+            CASAOS_COMPOSE_FILENAMES.join(", ")
+        ));
+    }
+    Ok(normalized)
+}
 fn validated_since(since: Option<i64>) -> Result<Option<i64>, String> {
     if let Some(secs) = since {
         if secs < 0 {
@@ -1171,5 +1254,52 @@ mod tests {
         let cut = truncate_message(long, 8);
         assert!(cut.len() <= 8 + '…'.len_utf8());
         assert_eq!(truncate_message("a\u{0}b", 10), "ab");
+    }
+
+    #[test]
+    fn compose_inspect_only_reads_casaos_compose_files() {
+        let ok = validate_request(
+            &WorkerRequest::new(WorkerOp::ComposeInspect)
+                .path("/DATA/AppData/nextcloud/docker-compose.yml"),
+            &apps_dir(),
+        )
+        .expect("valid compose path");
+        assert_eq!(
+            ok,
+            ValidatedAction::ComposeFile {
+                op: WorkerOp::ComposeInspect,
+                compose_path: PathBuf::from("/DATA/AppData/nextcloud/docker-compose.yml"),
+            }
+        );
+        for bad in [
+            "/DATA/AppData/nextcloud/docker-compose.json",
+            "/DATA/AppData/nextcloud/compose.yaml.bak",
+            "/DATA/AppData/docker-compose.yml",
+            "/DATA/AppData/a/b/docker-compose.yml",
+            "/etc/passwd",
+            "/DATA/AppData/../etc/passwd",
+            "relative/path/docker-compose.yml",
+            "/DATA/Other/app/docker-compose.yml",
+        ] {
+            assert!(
+                validate_request(
+                    &WorkerRequest::new(WorkerOp::ComposeInspect).path(bad),
+                    &apps_dir(),
+                )
+                .is_err(),
+                "{bad} should be rejected"
+            );
+        }
+        // No path at all, and no extra arguments.
+        assert!(
+            validate_request(&WorkerRequest::new(WorkerOp::ComposeInspect), &apps_dir()).is_err()
+        );
+        assert!(validate_request(
+            &WorkerRequest::new(WorkerOp::ComposeInspect)
+                .path("/DATA/AppData/a/docker-compose.yml")
+                .slug("x"),
+            &apps_dir(),
+        )
+        .is_err());
     }
 }

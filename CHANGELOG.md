@@ -37,6 +37,18 @@ this file by `scripts/changelog-section.sh`.
   `mkfs` / `sfdisk` with fixed argv, refusing mounted targets, the
   system disk, managed mounts and Host Files roots. Pool creation stays
   out of scope (proposal §14.3).
+- Admin-only CasaOS coexistence report and Compose import preview
+  (Tahap 5, step 1 — read-only): `GET /api/admin/storage/casaos`
+  reports CasaOS detection, the AppData inventory, mount ownership
+  (casaos / rast / system / unknown) and host-port conflicts, and a
+  new CasaOS Migration desktop app shows the report with a per-app
+  import preview; the privileged Docker worker gains a read-only
+  `compose-inspect` op (`docker compose config --format json` under
+  `/DATA/AppData` only) whose normalized document is mapped into
+  services, images, published ports, volumes and environment variable
+  names — values are never kept. Ownership transition and CasaOS
+  removal stay out of scope until the report and importer are stable
+  and backup/rollback are verified.
 
 ### Changed
 

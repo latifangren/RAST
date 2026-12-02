@@ -25,6 +25,7 @@
 //!
 //! OWNER: teammate `backend-storage`.
 
+pub mod casaos;
 pub mod client;
 pub mod daemon;
 pub mod jobs;

@@ -62,8 +62,8 @@ use crate::{
         protocol::{
             truncate_message, validate_container_id, validate_image_ref, validate_request,
             validate_volume_name, ValidatedAction, WorkerOp, WorkerRequest, WorkerResponse,
-            COMPOSE_OP_TIMEOUT, MAX_LINE_BYTES, MAX_LOG_TAIL, PROTOCOL_VERSION, PULL_OP_TIMEOUT,
-            QUICK_OP_TIMEOUT,
+            CASAOS_APPDATA_ROOT, CASAOS_COMPOSE_FILENAMES, COMPOSE_OP_TIMEOUT, MAX_LINE_BYTES,
+            MAX_LOG_TAIL, PROTOCOL_VERSION, PULL_OP_TIMEOUT, QUICK_OP_TIMEOUT,
         },
     },
 };
@@ -521,6 +521,13 @@ async fn dispatch(action: ValidatedAction, options: &WorkerOptions) -> Result<Va
                 op.as_str()
             ))),
         },
+        ValidatedAction::ComposeFile { op, compose_path } => match op {
+            WorkerOp::ComposeInspect => inspect_compose(options, &compose_path).await,
+            _ => Err(WorkerError::invalid(format!(
+                "operation '{}' does not take a compose file",
+                op.as_str()
+            ))),
+        },
         // Terminals are served by `terminal::serve` on their own connection.
         ValidatedAction::Exec { .. } => Err(WorkerError::invalid(
             "container-exec opens a terminal session and cannot be dispatched",
@@ -659,6 +666,75 @@ impl AppContext {
         }
         Ok(())
     }
+}
+
+/// Read-only `docker compose config --format json` for one CasaOS compose
+/// file. The path was already validated to sit under the CasaOS AppData
+/// root; the worker re-checks after resolving symlinks, then runs Compose
+/// in the app's own directory. Nothing is started, stopped or written.
+/// The returned document may contain environment values interpolated from
+/// the app's `.env` — callers must never surface those values, only names.
+async fn inspect_compose(
+    options: &WorkerOptions,
+    compose_path: &Path,
+) -> Result<Value, WorkerError> {
+    let canonical = std::fs::canonicalize(compose_path)
+        .map_err(|error| WorkerError::invalid(format!("cannot resolve compose file: {error}")))?;
+    let root = std::fs::canonicalize(CASAOS_APPDATA_ROOT)
+        .map_err(|_| WorkerError::invalid("CasaOS AppData directory is not present".to_string()))?;
+    if !canonical.starts_with(&root) {
+        return Err(WorkerError::invalid(
+            "compose file escapes the CasaOS AppData directory".to_string(),
+        ));
+    }
+    let filename = canonical
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("");
+    if !CASAOS_COMPOSE_FILENAMES.contains(&filename) {
+        return Err(WorkerError::invalid("not a Compose file".to_string()));
+    }
+    let meta = std::fs::symlink_metadata(&canonical)
+        .map_err(|error| WorkerError::invalid(format!("cannot stat compose file: {error}")))?;
+    if !meta.file_type().is_file() || meta.len() > MAX_COMPOSE_READ {
+        return Err(WorkerError::invalid(
+            "compose file is not a regular file or is too large".to_string(),
+        ));
+    }
+    let app_dir = canonical
+        .parent()
+        .ok_or_else(|| WorkerError::invalid("compose file has no parent directory".to_string()))?;
+    let args = vec![
+        OsString::from("compose"),
+        OsString::from("-f"),
+        canonical.clone().into_os_string(),
+        OsString::from("--project-directory"),
+        app_dir.as_os_str().to_os_string(),
+        OsString::from("--ansi"),
+        OsString::from("never"),
+        OsString::from("config"),
+        OsString::from("--format"),
+        OsString::from("json"),
+    ];
+    let output = run_docker(
+        options,
+        args,
+        Some(app_dir),
+        options.quick_timeout,
+        MAX_CMD_OUTPUT,
+    )
+    .await?;
+    if !output.success {
+        return Err(WorkerError::invalid(format!(
+            "compose inspection failed: {}",
+            stderr_summary(&output)
+        )));
+    }
+    serde_json::from_str(&output.stdout).map_err(|error| {
+        WorkerError::invalid(format!(
+            "docker compose config did not return JSON (is docker compose v2 installed?): {error}"
+        ))
+    })
 }
 
 /// Validate the Compose file: raw checks, then `docker compose config --format

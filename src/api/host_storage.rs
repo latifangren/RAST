@@ -1,7 +1,8 @@
 //! Admin host-storage API: read-only inventory (Tahap 0), Host Files browsing
 //! (Tahap 1), writes on admin-approved data roots (Tahap 2), mount/unmount
-//! of existing filesystems as jobs (Tahap 3), and format / partition-create
-//! / partition-delete as confirmed jobs (Tahap 4).
+//! of existing filesystems as jobs (Tahap 3), format / partition-create
+//! / partition-delete as confirmed jobs (Tahap 4), and the CasaOS
+//! coexistence report + Compose import preview (Tahap 5, read-only).
 //!
 //! Every handler extracts [`AdminUser`]; a non-admin calling any of these
 //! routes directly gets 403 from the extractor, and the responses never
@@ -9,7 +10,8 @@
 //! at all). Mutations are audited with `hostfile.*` / `hostroot.*` /
 //! `hoststorage.*` actions. Mounts run through the privileged helper and
 //! the `storage_operations` journal; the HTTP server itself never mounts
-//! anything.
+//! anything. Tahap 5 never deletes CasaOS or moves `/DATA`: it reports
+//! and maps, and ownership moves only by an explicit later step.
 
 use std::path::PathBuf;
 
@@ -30,7 +32,7 @@ use crate::{
     audit::{self, AuditLog},
     auth::{AdminUser, AuthUser, ClientIp},
     error::{AppError, AppResult},
-    host_storage::{self, client::StorageHelperClient, jobs, HostRootDto, InventoryDto},
+    host_storage::{self, casaos, client::StorageHelperClient, jobs, HostRootDto, InventoryDto},
     state::AppState,
     storage::safe_path,
 };
@@ -65,6 +67,11 @@ pub fn routes() -> Router<AppState> {
         .route("/api/admin/files/download", get(download))
         .route("/api/admin/files/upload", post(upload))
         .route("/api/admin/files/actions", post(file_action))
+        .route("/api/admin/storage/casaos", get(casaos_report))
+        .route(
+            "/api/admin/storage/casaos/apps/{app}",
+            get(casaos_app_preview),
+        )
 }
 
 // ---------------------------------------------------------------------------
@@ -1128,4 +1135,73 @@ async fn audit_file(state: &AppState, user: &AuthUser, ip: &ClientIp, action: &s
             .ip(ip.as_string()),
     )
     .await;
+}
+
+// ---------------------------------------------------------------------------
+// Tahap 5 — CasaOS coexistence report + Compose import preview (read-only)
+// ---------------------------------------------------------------------------
+
+/// GET /api/admin/storage/casaos — the coexistence report: CasaOS detection,
+/// AppData inventory with per-app Compose mappings, mount ownership, and
+/// port conflicts. Nothing here moves, deletes or starts anything.
+async fn casaos_report(
+    State(state): State<AppState>,
+    _admin: AdminUser,
+) -> AppResult<Json<casaos::CasaOsReport>> {
+    use sqlx::Row;
+    let managed: Vec<String> = sqlx::query("SELECT mount_point FROM managed_mounts")
+        .fetch_all(&state.db)
+        .await
+        .map_err(|e| AppError::internal(format!("cannot list managed mounts: {e}")))?
+        .iter()
+        .map(|row| row.get::<String, _>("mount_point"))
+        .collect();
+    Ok(Json(
+        casaos::build_report(&state.config, &state.docker, &managed).await,
+    ))
+}
+
+/// A CasaOS application name as it appears under `/DATA/AppData`: one safe
+/// component, no traversal, no hidden entries.
+fn valid_casa_app_name(name: &str) -> bool {
+    if name.is_empty() || name.len() > 128 || name.starts_with('.') {
+        return false;
+    }
+    let mut chars = name.chars();
+    let first = chars.next().unwrap_or(' ');
+    if !(first.is_ascii_alphanumeric() || first == '_') {
+        return false;
+    }
+    name.chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+}
+
+/// GET /api/admin/storage/casaos/apps/{app} — the import preview for one
+/// CasaOS application: its services, images, published ports, volumes and
+/// environment variable names, plus what a RAST-managed import would have
+/// to change. Read-only; nothing is imported or started.
+async fn casaos_app_preview(
+    State(state): State<AppState>,
+    _admin: AdminUser,
+    Path(app): Path<String>,
+) -> AppResult<Json<casaos::ComposeMapping>> {
+    if !valid_casa_app_name(&app) {
+        return Err(AppError::bad_request("invalid CasaOS application name"));
+    }
+    let scan = casaos::scan_appdata();
+    let Some(found) = scan.apps.iter().find(|entry| entry.name == app) else {
+        return Err(AppError::NotFound("CasaOS application not found"));
+    };
+    let Some(compose) = &found.compose else {
+        return Err(AppError::NotFound("CasaOS application has no Compose file"));
+    };
+    let compose_path = std::path::Path::new(&found.path).join(&compose.filename);
+    let normalized = state
+        .docker
+        .compose_inspect(&compose_path.display().to_string())
+        .await?;
+    Ok(Json(casaos::map_compose(
+        &normalized,
+        std::path::Path::new(&found.path),
+    )))
 }

@@ -258,6 +258,16 @@ impl DockerManager {
         self.call(WorkerRequest::new(WorkerOp::Stats)).await
     }
 
+    /// Convenience: normalized Compose document for one CasaOS compose file.
+    /// Read-only — the worker runs `docker compose config` and returns the
+    /// JSON; nothing is started. The document may carry environment values
+    /// interpolated from the app's `.env`; callers map it through
+    /// [`crate::host_storage::casaos::map_compose`], which keeps names only.
+    pub async fn compose_inspect(&self, path: &str) -> Result<Value, DockerError> {
+        self.call(WorkerRequest::new(WorkerOp::ComposeInspect).path(path))
+            .await
+    }
+
     /// Send a request over the worker socket and parse the response.
     async fn send(&self, request: &WorkerRequest) -> Result<Value, DockerError> {
         let timeout = match request.op {
