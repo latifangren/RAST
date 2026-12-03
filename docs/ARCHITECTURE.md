@@ -147,6 +147,48 @@ keeps it inactive in that case.
 5. Responses that carry cookies set `Secure` automatically when `public_url` is
    HTTPS; static HTML is served with a strict Content-Security-Policy.
 
+### Trace a feature: CasaOS adoption
+
+To find a feature, start with its label under `frontend/src/apps/`. Follow the
+request through the shared [`ApiClient`](../frontend/src/core/api.ts) and the
+route registration in [`src/api/mod.rs`](../src/api/mod.rs). From the handler,
+check what it writes to SQLite or disk, which worker operations it calls, and
+which tests use the same entry point.
+
+1. **Browser.** **Adopt to Store** starts in the
+   [CasaOS migration UI](../frontend/src/apps/casaos/index.ts), in `adoptToStore`.
+   It fetches `GET /api/admin/casa-store/adopt/{app}/plan` and posts to
+   `/api/admin/casa-store/adopt/{app}` only after confirmation. The separate
+   [CasaOS Store UI](../frontend/src/apps/casaos_store/index.ts) lists the
+   resulting registration and offers **Detach from RAST**.
+2. **Source and policy.** The Store routes in
+   [`src/api/casaos_store.rs`](../src/api/casaos_store.rs) delegate to the
+   [adoption handlers](../src/api/casaos_store/adoption.rs), which read the
+   original Compose file and optional `.env` under `/DATA/AppData/{app}`.
+   [`prepare_adoption`](../src/casaos_store/template.rs) builds the staged plan.
+   The handlers use `ComposeIdentity` to inspect Docker labels through the
+   [worker client](../src/docker/mod.rs). The
+   [Docker worker](../src/worker/mod.rs) returns the labels; the handler checks
+   that they identify the same project, Compose source, and services. Those
+   labels do not prove that the running configuration matches the current file.
+3. **Registration and lifecycle.** On confirmation, `install_casa_instance`
+   stages and validates a RAST-owned copy via
+   [`stage_and_validate_casa_app`](../src/api/apps.rs), then writes the `apps`
+   and `casa_app_instances` records in one SQLite transaction. Adoption does
+   not queue a deployment or modify the original files. CasaOS keeps lifecycle
+   control; the guards in the managed-app and Store handlers enforce that.
+   `detach_instance` removes the registration and attempts to clean up the
+   RAST-owned staging files without calling the Docker worker.
+
+Start verification with `adopts_tempdir_app_with_encrypted_env_and_validation_only_worker`
+in the [CasaOS adoption tests](../src/api/casaos_store/adoption.rs) and
+`adopted_app_is_registration_only_and_detach_preserves_source_and_data` in the
+[HTTP integration tests](../tests/casaos_api_e2e.rs). The former exercises
+registration with a mock worker; the latter seeds a registration and checks
+lifecycle guards and detach. Neither verifies labels from a real CasaOS
+installation. The [CasaOS replacement roadmap](RAST-CASAOS-REPLACEMENT-PLAN.md)
+describes the separate Phase 5 VM check.
+
 ### Background work
 
 * **Jobs** (`src/jobs.rs`): persisted rows in `jobs`, bounded concurrency
