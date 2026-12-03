@@ -2,8 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [dev-rastplus]
   pull_request:
+    branches: [dev-rastplus]
   workflow_dispatch:
 
 permissions:

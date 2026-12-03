@@ -40,6 +40,9 @@ jobs:
   # ---------------------------------------------------------------------------
   prepare:
     name: Resolve version and release notes
+    # The inherited installer and updater still use the upstream release channel.
+    # Do not publish fork binaries until the release channels are separated.
+    if: github.repository == 'Enricko/rast'
     runs-on: ubuntu-24.04
     outputs:
       version: ${{ steps.version.outputs.version }}
@@ -156,6 +159,7 @@ jobs:
   # ---------------------------------------------------------------------------
   frontend:
     name: Frontend build
+    needs: prepare
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4

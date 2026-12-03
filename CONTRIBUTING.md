@@ -8,6 +8,23 @@ By participating you agree to the [Code of Conduct](CODE_OF_CONDUCT.md). Report
 security issues privately per [SECURITY.md](SECURITY.md) — never in a public
 issue.
 
+## Fork workflow
+
+RAST+ is developed in this fork. Target `dev-rastplus` for pull requests here;
+an upstream PR is not part of the CasaOS replacement plan. Keep upstream
+attribution when carrying code or documentation across.
+
+CI runs on pushes to `dev-rastplus`, on pull requests into it, and on manual
+runs. It builds and tests on GitHub-hosted runners; it does not deploy to a
+RAST host. If Actions are disabled for the fork, enable them in the fork's
+**Actions** tab. Repository traffic badges are optional: set the repository
+Actions variable `RAST_ENABLE_REPO_STATS` to `true` and provide the fork's
+`RAST_TRAFFIC_TOKEN` secret for read access to repository traffic.
+
+Do not publish fork tags or run the inherited release workflow to distribute
+RAST+. The fork's installer download URLs, update source and release
+attestations must all use the fork before its first published release.
+
 ## Development setup
 
 Prerequisites:
@@ -22,7 +39,7 @@ Prerequisites:
 * `sqlite3` CLI (optional, useful for inspecting dev databases).
 
 ```bash
-git clone https://github.com/Enricko/rast.git
+git clone --branch dev-rastplus https://github.com/latifangren/RAST.git rast
 cd rast
 rustup show                        # installs the pinned toolchain if needed
 

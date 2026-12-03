@@ -1456,7 +1456,8 @@ pub async fn test_restore(archive: &Path) -> AppResult<Value> {
                 }
                 report.finalize();
                 Ok((report.total_entries, report.uncompressed_bytes, report))
-            })();
+            })(
+            );
             match inspect_res {
                 Ok((entries_count, total_bytes, casaos_rollback)) => {
                     let meta_json = extract_dir.join("system/meta.json");
@@ -1672,9 +1673,7 @@ fn inspect_server_tar_for_casaos(sys_tar: &Path) -> Result<CasaosRollbackInspect
                 && entry.header().size().unwrap_or(0) <= 1024 * 1024
             {
                 let mut text = String::new();
-                if entry.read_to_string(&mut text).is_ok()
-                    && text.contains("smb.casa.conf")
-                {
+                if entry.read_to_string(&mut text).is_ok() && text.contains("smb.casa.conf") {
                     report.smb_conf_includes_casa = true;
                 }
             }
@@ -2295,7 +2294,10 @@ pub async fn restore_system_snapshot(
             "database restore staging directory must be beneath the full restore staging root",
         ));
     }
-    validate_outer_restore_archive(archive, opts.staging_root.as_deref().map(|_| restore_root.as_path()))?;
+    validate_outer_restore_archive(
+        archive,
+        opts.staging_root.as_deref().map(|_| restore_root.as_path()),
+    )?;
     let file = File::open(archive)?;
     let reader = BufReader::with_capacity(256 * 1024, file);
     let mut tar = tar::Archive::new(GzDecoder::new(reader));
@@ -3452,7 +3454,11 @@ mod tests {
                 "config/evil-link",
                 tar::EntryType::Symlink,
             ),
-            ("outer-fifo.tar.gz", "config/evil-fifo", tar::EntryType::Fifo),
+            (
+                "outer-fifo.tar.gz",
+                "config/evil-fifo",
+                tar::EntryType::Fifo,
+            ),
         ] {
             let archive = dir.path().join(name);
             build_outer_restore_archive_with_special_entry(&archive, special_path, kind);

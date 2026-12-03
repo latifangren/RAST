@@ -6,15 +6,17 @@ GitHub Traffic SVG badges (`clones.svg` and `views.svg`) to a dedicated
 `repo-stats` branch. It never pushes to the default branch. Do not merge the
 stats branch.
 
-Public repository metrics in `README.md` (Stars, Forks, Watchers, Contributors,
-Last commit, and cumulative Release Downloads across all release assets) are
-served live via Shields.io.
+The README labels upstream activity separately from the fork's CI and last
+commit. The fork's optional traffic badges are not displayed until the
+`repo-stats` branch is populated and their links are added to the README.
 
-## Enable after merging
+## Enable on the fork
 
 1. Confirm Actions is enabled and repository rules allow the workflow's built-in
    token to create and update `repo-stats`. The workflow requests `contents: write`
    for that publication step. No personal write token is needed for publication.
+   Set the repository Actions variable `RAST_ENABLE_REPO_STATS` to `true`;
+   otherwise the workflow skips publication, including manual runs.
 2. For the traffic badges (`clones.svg` and `views.svg`), create a fine-grained
    personal access token scoped only to this repository with **Administration: read**.
    The account must have push access to the repo. Save it in

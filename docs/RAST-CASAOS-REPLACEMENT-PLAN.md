@@ -64,7 +64,7 @@ Dokumen ini menjadi roadmap teknis untuk mengembangkan fork **`dev-rastplus`** a
 | **Phase 4** | Kelengkapan NAS Storage & Manajemen Samba (SMB) Aman | Phase 0 (`dev-rastplus` Tahap 0–4) |
 | **Phase 5** | Adopsi & Migrasi Live Container/Mount CasaOS di PC Ini | Phase 3, Phase 4 |
 | **Phase 6** | Backup Scope `/DATA`, Verifikasi Integritas, & Mekanisme Rollback | Phase 4, Phase 5 |
-| **Phase 7** | Staged Cutover, Pelepasan CasaOS (`remove`), & PR ke `main` | Phase 5, Phase 6 |
+| **Phase 7** | Staged Cutover, Pelepasan CasaOS (`remove`), & Kesiapan Rilis Fork | Phase 5, Phase 6 |
 
 ---
 
@@ -305,9 +305,9 @@ Dokumen ini menjadi roadmap teknis untuk mengembangkan fork **`dev-rastplus`** a
 
 ---
 
-## Phase 7 — Staged Cutover, Decommissioning CasaOS & Merge Readiness
+## Phase 7 — Staged Cutover, Decommissioning CasaOS & Kesiapan Rilis Fork
 
-**Tujuan:** Mengalihkan operasional harian sepenuhnya ke RAST+, menonaktifkan/melepas CasaOS secara terkendali, memverifikasi sistem end-to-end, dan menyiapkan branch untuk PR ke `main`.
+**Tujuan:** Mengalihkan operasional harian sepenuhnya ke RAST+, menonaktifkan/melepas CasaOS secara terkendali, dan memverifikasi sistem end-to-end. `dev-rastplus` adalah branch default fork ini; tidak ada target PR ke upstream.
 
 **Dependensi:** Phase 5, Phase 6.
 
@@ -324,9 +324,9 @@ Dokumen ini menjadi roadmap teknis untuk mengembangkan fork **`dev-rastplus`** a
   - `npm --prefix frontend run build` dan browser tests (`frontend/tests/browser/`) lolos.
   - `tests/host-storage-smoke.sh` + smoke test CasaOS Store & Samba lolos.
   - Verifikasi reboot: setelah reboot PC, seluruh mount RAST, SMB shares, dan app Docker dari CasaOS Store berjalan otomatis sesuai konfigurasi tanpa ada service CasaOS yang hidup.
-- [ ] **Dokumentasi & PR ke `main`:**
-  - Perbarui `CHANGELOG.md`, `docs/API.md`, `docs/HOST_STORAGE.md`, dan dokumen baru untuk `CasaOS App Store` & `SMB Shares`.
-  - Siapkan PR bersih dari `dev-rastplus` ke `main` (perhatikan histori rebase `948b0b1` terhadap `main`).
+- [ ] **Dokumentasi & kesiapan rilis fork:**
+  - Perbarui `CHANGELOG.md`, `docs/API.md`, `docs/HOST_STORAGE.md`, dan dokumentasi `CasaOS App Store` & `SMB Shares`.
+  - Pastikan CI berjalan di `dev-rastplus`. Sebelum rilis fork pertama, selaraskan installer, updater, dan attestation dengan repo fork, lalu uji artefak di staging. Ini bukan persetujuan deploy ke host aktif.
 
 ### Kriteria Penerimaan (Acceptance Criteria)
 - [ ] PC beroperasi 100% di atas RAST+ (Dual App Store berjalan berdampingan, NAS Storage & Samba berfungsi aman, seluruh container lama & baru dikelola RAST) tanpa ketergantungan CasaOS.

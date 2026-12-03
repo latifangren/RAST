@@ -1616,7 +1616,9 @@ async fn import_casaos_smb_share(
     let casa_text = match tokio::fs::read_to_string(smb::CASA_SMB_CONF_PATH).await {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Err(AppError::NotFound("CasaOS SMB configuration file not found"));
+            return Err(AppError::NotFound(
+                "CasaOS SMB configuration file not found",
+            ));
         }
         Err(e) => {
             return Err(AppError::internal(format!(

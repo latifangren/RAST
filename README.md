@@ -8,11 +8,13 @@
 
 Manage files, monitor live metrics, run Docker Compose stacks, configure NAS-style permissions, open browser terminals, and install apps — all from one lightweight web UI with no Node.js or external database required on the server.
 
-[![CI](https://github.com/Enricko/rast/actions/workflows/ci.yml/badge.svg)](https://github.com/Enricko/rast/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/Enricko/rast?filter=v%2A&style=flat)](https://github.com/Enricko/rast/releases/latest)
+[![Fork CI](https://github.com/latifangren/RAST/actions/workflows/ci.yml/badge.svg?branch=dev-rastplus)](https://github.com/latifangren/RAST/actions/workflows/ci.yml)
+[![Upstream release](https://img.shields.io/github/v/release/Enricko/rast?filter=v%2A&style=flat)](https://github.com/Enricko/rast/releases/latest)
 [![Platforms](https://img.shields.io/badge/platforms-linux%20x86__64%20%7C%20aarch64-informational?style=flat)](docs/COMPATIBILITY.md)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg?style=flat)](LICENSE)
-[![Last commit](https://img.shields.io/github/last-commit/Enricko/rast?style=flat&color=10b981)](https://github.com/Enricko/rast/commits/main)
+[![Last fork commit](https://img.shields.io/github/last-commit/latifangren/RAST/dev-rastplus?style=flat&color=10b981)](https://github.com/latifangren/RAST/commits/dev-rastplus)
+
+**Upstream activity**
 
 [![Stars](https://img.shields.io/github/stars/Enricko/rast?style=flat&color=eab308)](https://github.com/Enricko/rast/stargazers)
 [![Forks](https://img.shields.io/github/forks/Enricko/rast?style=flat&color=3b82f6)](https://github.com/Enricko/rast/network/members)
@@ -22,7 +24,7 @@ Manage files, monitor live metrics, run Docker Compose stacks, configure NAS-sty
 [![Clones in the last 14 days](https://raw.githubusercontent.com/Enricko/rast/repo-stats/clones.svg)](#project-activity)
 [![Repository views in the last 14 days](https://raw.githubusercontent.com/Enricko/rast/repo-stats/views.svg)](#project-activity)
 
-[Website](https://runrast.com) · [Quick Start](#quick-start) · [Screenshots](#screenshots) · [Features](#built-in-apps--capabilities) · [Changelog](CHANGELOG.md) · [Support](#support) · [Report an Issue](https://github.com/Enricko/rast/issues/new/choose)
+[Upstream website](https://runrast.com) · [Build RAST+](CONTRIBUTING.md#development-setup) · [Screenshots](#screenshots) · [Features](#built-in-apps--capabilities) · [Changelog](CHANGELOG.md) · [Support upstream](#support)
 
 </div>
 
@@ -30,7 +32,7 @@ Manage files, monitor live metrics, run Docker Compose stacks, configure NAS-sty
 
 ![RAST Desktop](docs/screenshots/desktop.jpg)
 
-> **Status:** Pre-1.0 active development (latest release linked above). APIs and data formats may still evolve before v1.0 — check [CHANGELOG.md](CHANGELOG.md) and [OPERATIONS.md](docs/OPERATIONS.md) before upgrading production hosts.
+> **RAST+ fork:** This repository builds on [upstream RAST](https://github.com/Enricko/rast) to replace CasaOS. `dev-rastplus` is the default development branch; changes are not planned for submission upstream. The release badge and prebuilt installer below are for upstream RAST, **not** RAST+. To test this fork, use the [development setup](CONTRIBUTING.md#development-setup) with throwaway directories.
 
 ---
 
@@ -86,6 +88,8 @@ Manage files, monitor live metrics, run Docker Compose stacks, configure NAS-sty
 
 ## Quick Start
 
+**Upstream RAST only.** These commands do not install the RAST+ fork. For fork development, follow [CONTRIBUTING.md](CONTRIBUTING.md#development-setup).
+
 **Requirements:** Linux (`x86_64` or `aarch64`) with `systemd`. See [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md) for glibc versions. Docker is optional.
 
 ```bash
@@ -137,7 +141,7 @@ See [SECURITY.md](SECURITY.md) for reporting vulnerabilities and [docs/audit-har
 
 ## Project Activity
 
-The activity badges at the top of this README combine live GitHub stats with daily GitHub Traffic snapshots — **no third-party analytics or visitor tracking pixels**:
+The upstream activity badges show the original RAST repository, not RAST+. They combine live GitHub stats with daily GitHub Traffic snapshots:
 
 - **Stars, Forks, Watchers, Contributors, Last commit, Downloads:** Live badges via Shields.io backed directly by GitHub's public API. **Downloads** reflects cumulative GitHub release asset downloads across all published releases.
 - **Clones (14d):** GitHub Traffic's rolling 14-day clone count (total and unique cloners), updated daily by GitHub Actions into the `repo-stats` branch.
@@ -165,7 +169,7 @@ Default server paths (configured via `/etc/rast/rast.toml` or `RAST_*` environme
 Node.js and npm are required **for the frontend build only** — the installed server never needs Node.js.
 
 ```bash
-git clone https://github.com/Enricko/rast.git
+git clone --branch dev-rastplus https://github.com/latifangren/RAST.git rast
 cd rast
 npm --prefix frontend ci
 npm --prefix frontend run build
