@@ -780,6 +780,7 @@ class CasaOsApp {
         projectName: string;
         appdataDir: string;
         alreadyAdopted: boolean;
+        verifiedContainerCount: number | null;
         matchedStoreApp: { title: string } | null;
         envKeys: string[];
         compatibility: { status: string; reasons: string[] };
@@ -794,10 +795,11 @@ class CasaOsApp {
         message: [
           `App: ${plan.matchedStoreApp?.title ?? app.name}`,
           `Compose project: ${plan.projectName}`,
+          `Docker containers matching the source: ${plan.verifiedContainerCount ?? 0}`,
           `Existing data: ${plan.appdataDir}`,
-          `${plan.envKeys.length} environment value(s) will be encrypted.`,
+          `${plan.envKeys.length} environment value(s) will be encrypted in RAST storage.`,
           "This registers the app without starting, stopping, or recreating containers. Original files and data are not modified.",
-          "CasaOS must no longer be used to manage this app after adoption. Template updates for adopted apps are not enabled yet.",
+          "Continue to manage the app in CasaOS. RAST Store registration does not transfer control.",
           ...(requiresOverride ? ["Explicit policy override approval is required:", ...plan.compatibility.reasons] : []),
         ].join("\n"),
         confirmLabel: requiresOverride ? "Approve policy & adopt" : "Adopt to Store",

@@ -499,6 +499,7 @@ async fn dispatch(action: ValidatedAction, options: &WorkerOptions) -> Result<Va
             ))),
         },
         ValidatedAction::Inspect(ids) => docker_inspect(options, &ids).await,
+        ValidatedAction::ComposeIdentity { project } => compose_identity(options, &project).await,
         ValidatedAction::Containers { op, ids } => docker_container_action(options, op, &ids).await,
         ValidatedAction::ContainerLogs {
             id,
@@ -909,6 +910,43 @@ async fn project_or_all_containers(
         .map_err(|error| WorkerError::command_failed(format!("cannot parse docker ps: {error}")))?;
     items.truncate(MAX_CONTAINERS);
     Ok(items)
+}
+
+async fn compose_identity(options: &WorkerOptions, project: &str) -> Result<Value, WorkerError> {
+    // Read individual label values: the regular ps Labels field joins them with
+    // commas and cannot distinguish a multi-file Compose project reliably.
+    let filter = format!("label=com.docker.compose.project={project}");
+    let format = r#"{"project":{{json (.Label "com.docker.compose.project")}},"service":{{json (.Label "com.docker.compose.service")}},"workingDir":{{json (.Label "com.docker.compose.project.working_dir")}},"configFiles":{{json (.Label "com.docker.compose.project.config_files")}},"oneoff":{{json (.Label "com.docker.compose.oneoff")}}}"#;
+    let args = os_args(&[
+        "ps",
+        "-a",
+        "--no-trunc",
+        "--filter",
+        &filter,
+        "--format",
+        format,
+    ]);
+    let output = run_docker(options, args, None, options.quick_timeout, MAX_CMD_OUTPUT).await?;
+    ensure_success("Docker Compose identity lookup", &output)?;
+    if output.stdout.len() >= MAX_CMD_OUTPUT {
+        return Err(WorkerError::command_failed(
+            "Compose identity output exceeded its limit",
+        ));
+    }
+    let items = output
+        .stdout
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(serde_json::from_str::<Value>)
+        .take(MAX_CONTAINERS + 1)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| WorkerError::command_failed("cannot parse Docker Compose identity labels"))?;
+    if items.len() > MAX_CONTAINERS {
+        return Err(WorkerError::command_failed(
+            "too many containers to verify Compose identity",
+        ));
+    }
+    Ok(json!({"items": items}))
 }
 
 async fn docker_stats(options: &WorkerOptions) -> Result<Value, WorkerError> {
@@ -1932,6 +1970,40 @@ exit 0
             .await;
         assert!(inspect.ok, "{inspect:?}");
         assert_eq!(inspect.data.unwrap()["items"][0]["name"], "legacy");
+    }
+
+    #[tokio::test]
+    async fn compose_identity_uses_read_only_project_filter_and_preserves_label_delimiters() {
+        let env = TestEnv::start(r#"#!/bin/sh
+printf '%s\n' "$@" > __ARGS_LOG__
+printf '%s\n' '{"project":"original_project","service":"web","workingDir":"/fixture","configFiles":"/fixture/compose.yaml,/fixture/override.yaml","oneoff":"False"}'
+"#).await;
+        let bad = env
+            .call(WorkerRequest::new(WorkerOp::ComposeIdentity).project("--all"))
+            .await;
+        assert!(!bad.ok);
+        let response = env
+            .call(WorkerRequest::new(WorkerOp::ComposeIdentity).project("original_project"))
+            .await;
+        assert!(response.ok, "{response:?}");
+        assert_eq!(
+            response.data.unwrap()["items"][0]["configFiles"],
+            "/fixture/compose.yaml,/fixture/override.yaml"
+        );
+        let args = std::fs::read_to_string(&env.args_log).unwrap();
+        let args: Vec<_> = args.lines().collect();
+        assert_eq!(
+            &args[..6],
+            &[
+                "ps",
+                "-a",
+                "--no-trunc",
+                "--filter",
+                "label=com.docker.compose.project=original_project",
+                "--format"
+            ]
+        );
+        assert!(args[6].contains(r#".Label "com.docker.compose.project.config_files""#));
     }
 
     #[tokio::test]

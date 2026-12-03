@@ -781,7 +781,7 @@ class CasaOsStoreView {
               h("span", { class: statusBadgeClass(inst.status) }, inst.status),
               h("span", { class: "badge" }, inst.sourceName),
               inst.adoptedFromCasaos
-                ? h("span", { class: "badge badge-ok" }, "Adopted")
+                ? h("span", { class: "badge" }, "Registered · Managed in CasaOS")
                 : null,
             ),
             h(
@@ -812,7 +812,7 @@ class CasaOsStoreView {
                 "Open",
               )
             : null,
-          running
+          inst.adoptedFromCasaos ? null : running
             ? h(
                 "button",
                 {
@@ -833,7 +833,7 @@ class CasaOsStoreView {
                 },
                 "Start",
               ),
-          h(
+          inst.adoptedFromCasaos ? null : h(
             "button",
             {
               type: "button",
@@ -866,11 +866,13 @@ class CasaOsStoreView {
             "button",
             {
               type: "button",
-              class: "btn btn-sm btn-danger",
+              class: inst.adoptedFromCasaos ? "btn btn-sm" : "btn btn-sm btn-danger",
               disabled: busy,
-              onClick: () => void this.confirmDeleteInstance(inst),
+              onClick: () => inst.adoptedFromCasaos
+                ? this.confirmDetachInstance(inst)
+                : void this.confirmDeleteInstance(inst),
             },
-            "Uninstall",
+            inst.adoptedFromCasaos ? "Detach from RAST" : "Uninstall",
           ),
         ),
       );
@@ -1134,6 +1136,20 @@ class CasaOsStoreView {
       config = await this.ctx.api.get<CasaInstanceConfig>(
         `/api/admin/casa-store/instances/${encodeURIComponent(inst.id)}/config`,
       );
+      if (inst.adoptedFromCasaos) {
+        modal({
+          title: `Registered configuration — ${inst.title}`,
+          within: this.ctx.root,
+          body: h(
+            "div",
+            { class: "casa-modal-body" },
+            h("p", {}, "This is a copy from registration, not a live view. Change settings in CasaOS."),
+            h("pre", { class: "casa-logs-pre" }, config.composeTemplate || config.compose),
+          ),
+          actions: [{ label: "Close", onClick: (close) => close() }],
+        });
+        return;
+      }
       const composeSrc = config.composeTemplate || config.compose;
       schemaRes = await this.ctx.api.post<SchemaResponse>(
         "/api/admin/casa-store/preview-compose",
@@ -1607,6 +1623,39 @@ class CasaOsStoreView {
     } catch (error) {
       pre.textContent = `Could not load logs: ${errorMessage(error)}`;
     }
+  }
+
+  private confirmDetachInstance(inst: CasaInstance): void {
+    modal({
+      title: `Detach ${inst.title} from RAST?`,
+      within: this.ctx.root,
+      body: h("p", {}, "This removes the RAST Store registration only. Containers, volumes, and original CasaOS files stay as they are."),
+      actions: [
+        { label: "Cancel", variant: "ghost", onClick: (close) => close() },
+        {
+          label: "Detach from RAST",
+          onClick: async (close) => {
+            close();
+            this.busyInstances.add(inst.id);
+            this.renderBody();
+            try {
+              const result = await this.ctx.api.post<{ warnings: string[] }>(
+                `/api/admin/casa-store/instances/${encodeURIComponent(inst.id)}/detach`,
+                { confirm: true },
+              );
+              if (result.warnings.length) this.ctx.toast.info(result.warnings.join("; "));
+              else this.ctx.toast.success(`${inst.title} detached. Containers and data were not changed.`);
+              await this.loadInstances();
+            } catch (error) {
+              this.ctx.toast.error(errorMessage(error));
+            } finally {
+              this.busyInstances.delete(inst.id);
+              this.renderBody();
+            }
+          },
+        },
+      ],
+    });
   }
 
   private async confirmDeleteInstance(inst: CasaInstance): Promise<void> {

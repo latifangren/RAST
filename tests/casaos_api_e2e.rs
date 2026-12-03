@@ -148,6 +148,11 @@ async fn casa_store_endpoints_enforce_admin_policy_and_stay_separate_from_packag
             "/api/admin/casa-store/adopt/demo",
             Some(json!({"confirm": true})),
         ),
+        (
+            "POST",
+            "/api/admin/casa-store/instances/demo/detach",
+            Some(json!({"confirm": true})),
+        ),
     ] {
         let (status, _, _) = srv.request(method, path, body, user.clone()).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
@@ -166,6 +171,16 @@ async fn casa_store_endpoints_enforce_admin_policy_and_stay_separate_from_packag
             "GET",
             "/api/admin/casa-store/adopt/.hidden/plan",
             None,
+            admin.clone(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let (status, _, _) = srv
+        .request(
+            "POST",
+            "/api/admin/casa-store/instances/demo/detach",
+            Some(json!({"confirm": false})),
             admin.clone(),
         )
         .await;
@@ -320,6 +335,114 @@ services:
         )
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{err_hostnet}");
+}
+
+#[tokio::test]
+async fn adopted_app_is_registration_only_and_detach_preserves_source_and_data() {
+    let srv = TestServer::start().await;
+    srv.create_user("admin", "AdminPass!1234", Role::Admin)
+        .await;
+    let admin = srv.login("admin", "AdminPass!1234").await;
+    let original = srv._dir.path().join("AppData/demo");
+    let staged = srv.state.config.apps_dir().join("adopted-demo");
+    std::fs::create_dir_all(&original).unwrap();
+    std::fs::create_dir_all(&staged).unwrap();
+    std::fs::write(original.join("compose.yaml"), "original compose").unwrap();
+    std::fs::write(original.join(".env"), "SOURCE=untouched").unwrap();
+    std::fs::write(staged.join("compose.yaml"), "staged compose").unwrap();
+    std::fs::write(staged.join(".env"), "STAGING=secret").unwrap();
+    std::fs::write(staged.join("keep.txt"), "user data").unwrap();
+    sqlx::query(
+        "INSERT INTO apps (id, name, slug, compose, status, created_at, updated_at)
+                 VALUES ('managed-demo', 'Demo', 'adopted-demo', '', 'stopped', 1, 1),
+                        ('managed-normal', 'Normal', 'normal', '', 'stopped', 1, 1)",
+    )
+    .execute(&srv.state.db)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO casa_app_instances
+                 (id, managed_app_id, app_id, title, project_name, appdata_dir, adopted_from_casaos, created_at, updated_at)
+                 VALUES ('demo', 'managed-demo', 'demo', 'Demo', 'original_demo', ?, 1, 1, 1),
+                        ('normal', 'managed-normal', 'normal', 'Normal', 'normal', '', 0, 1, 1)")
+        .bind(original.to_str().unwrap()).execute(&srv.state.db).await.unwrap();
+
+    for prefix in [
+        "/api/apps/managed-demo",
+        "/api/admin/casa-store/instances/demo",
+    ] {
+        for action in ["start", "stop", "restart"] {
+            let (status, _, body) = srv
+                .request("POST", &format!("{prefix}/{action}"), None, admin.clone())
+                .await;
+            assert_eq!(status, StatusCode::CONFLICT, "{prefix}/{action}: {body}");
+        }
+        let (status, _, body) = srv
+            .request(
+                "DELETE",
+                &format!("{prefix}?removeVolumes=true&removeAppData=true"),
+                None,
+                admin.clone(),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{prefix}: {body}");
+    }
+    let (status, _, body) = srv
+        .request(
+            "POST",
+            "/api/apps/managed-demo/redeploy",
+            Some(json!({})),
+            admin.clone(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM app_deployments")
+        .fetch_one(&srv.state.db)
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+
+    for (id, want) in [
+        ("normal", StatusCode::NOT_FOUND),
+        ("demo", StatusCode::OK),
+        ("demo", StatusCode::NOT_FOUND),
+    ] {
+        let (status, _, body) = srv
+            .request(
+                "POST",
+                &format!("/api/admin/casa-store/instances/{id}/detach"),
+                Some(json!({"confirm": true})),
+                admin.clone(),
+            )
+            .await;
+        assert_eq!(status, want, "{id}: {body}");
+        if status == StatusCode::OK {
+            assert_eq!(body["warnings"], json!([]));
+        }
+    }
+    let app_ids: Vec<String> = sqlx::query_scalar("SELECT id FROM apps")
+        .fetch_all(&srv.state.db)
+        .await
+        .unwrap();
+    let instance_ids: Vec<String> = sqlx::query_scalar("SELECT id FROM casa_app_instances")
+        .fetch_all(&srv.state.db)
+        .await
+        .unwrap();
+    assert_eq!(app_ids, ["managed-normal"]);
+    assert_eq!(instance_ids, ["normal"]);
+    assert!(!staged.join("compose.yaml").exists());
+    assert!(!staged.join(".env").exists());
+    assert_eq!(
+        std::fs::read_to_string(staged.join("keep.txt")).unwrap(),
+        "user data"
+    );
+    assert_eq!(
+        std::fs::read_to_string(original.join("compose.yaml")).unwrap(),
+        "original compose"
+    );
+    assert_eq!(
+        std::fs::read_to_string(original.join(".env")).unwrap(),
+        "SOURCE=untouched"
+    );
 }
 
 #[tokio::test]

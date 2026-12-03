@@ -515,8 +515,7 @@ pub async fn start_app(
     admin: AdminUser,
     AxumPath(id): AxumPath<String>,
 ) -> AppResult<Json<Value>> {
-    state.docker.ensure_available().await?;
-    let app = load_app(&state, &id).await?;
+    let app = load_app_for_lifecycle(&state, &id).await?;
     let job_id = enqueue_for_existing(&state, &app, AppAction::Start, &admin.0).await?;
     audit::record_with_events(
         &state.db,
@@ -538,8 +537,7 @@ pub async fn stop_app(
     admin: AdminUser,
     AxumPath(id): AxumPath<String>,
 ) -> AppResult<Json<Value>> {
-    state.docker.ensure_available().await?;
-    let app = load_app(&state, &id).await?;
+    let app = load_app_for_lifecycle(&state, &id).await?;
     let job_id = enqueue_for_existing(&state, &app, AppAction::Stop, &admin.0).await?;
     audit::record_with_events(
         &state.db,
@@ -561,8 +559,7 @@ pub async fn restart_app(
     admin: AdminUser,
     AxumPath(id): AxumPath<String>,
 ) -> AppResult<Json<Value>> {
-    state.docker.ensure_available().await?;
-    let app = load_app(&state, &id).await?;
+    let app = load_app_for_lifecycle(&state, &id).await?;
     let job_id = enqueue_for_existing(&state, &app, AppAction::Restart, &admin.0).await?;
     audit::record_with_events(
         &state.db,
@@ -586,8 +583,9 @@ pub async fn redeploy_app(
     AxumPath(id): AxumPath<String>,
     Json(request): Json<RedeployRequest>,
 ) -> AppResult<Json<Value>> {
+    let app = load_app_for_lifecycle(&state, &id).await?;
+    ensure_lifecycle_allowed(&state.db, &app.id).await?;
     state.docker.ensure_available().await?;
-    let app = load_app(&state, &id).await?;
 
     let compose_text = match request.compose {
         Some(text) => {
@@ -1204,6 +1202,7 @@ pub(crate) async fn delete_managed_app_with_override(
     worker_override: &AppWorkerOverride,
 ) -> AppResult<Json<Value>> {
     let app = load_app(state, id).await?;
+    ensure_lifecycle_allowed(&state.db, &app.id).await?;
     state.docker.ensure_available().await?;
 
     // `down` never removes volumes; a missing compose file simply means the app
@@ -1536,12 +1535,42 @@ impl AppAction {
     }
 }
 
+/// Preserve the generic lifecycle API's unavailable response for unknown apps
+/// while allowing registration-only apps to be rejected without contacting Docker.
+async fn load_app_for_lifecycle(state: &AppState, id: &str) -> AppResult<AppRecord> {
+    let result = load_app(state, id).await;
+    if matches!(result, Err(AppError::NotFound(_))) {
+        state.docker.ensure_available().await?;
+    }
+    result
+}
+
+/// Adopted projects remain under CasaOS lifecycle control until a verified cutover.
+async fn ensure_lifecycle_allowed(db: &sqlx::SqlitePool, app_id: &str) -> AppResult<()> {
+    let adopted: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM casa_app_instances WHERE managed_app_id = a.id AND adopted_from_casaos = 1)
+         FROM apps a WHERE a.id = ?",
+    )
+    .bind(app_id)
+    .fetch_optional(db)
+    .await?
+    .ok_or(AppError::NotFound("app not found"))?;
+    if adopted {
+        return Err(AppError::conflict(
+            "This is a registration-only CasaOS app. Manage its containers in CasaOS or detach it in RAST Store.",
+        ));
+    }
+    Ok(())
+}
+
 async fn enqueue_for_existing(
     state: &AppState,
     app: &AppRecord,
     action: AppAction,
     user: &AuthUser,
 ) -> AppResult<String> {
+    ensure_lifecycle_allowed(&state.db, &app.id).await?;
+    state.docker.ensure_available().await?;
     let now = db::now_ms();
     sqlx::query(
         "UPDATE apps SET status = 'deploying', last_error = '', updated_at = ? WHERE id = ?",
@@ -1585,6 +1614,7 @@ async fn run_app_job(
     action: AppAction,
     ctx: JobContext,
 ) -> Result<Value, AppError> {
+    ensure_lifecycle_allowed(&state.db, &app_id).await?;
     let deployment_id = begin_deployment(&state, &app_id, action.as_str()).await?;
     ctx.progress(1, 3, "validating").await;
     if let Err(error) = ctx.check_cancelled() {
@@ -2431,6 +2461,49 @@ pub(crate) fn cleanup_staged_casa_app_dir(state: &AppState, slug: &str) {
     remove_app_dir(state, slug, true);
 }
 
+/// Remove only RAST's generated files, not bind mounts or any other content.
+pub(crate) fn cleanup_detached_casa_app(state: &AppState, slug: &str) -> std::io::Result<()> {
+    use std::{
+        io,
+        os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
+    };
+    validate_slug(slug).map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+    let path = app_dir_path(state, slug);
+    let dir = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+        .open(&path)
+    {
+        Ok(dir) => dir,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let fd = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
+    let mut first_error = None;
+    for file in [".env", "compose.yaml"] {
+        if let Err(error) = std::fs::remove_file(fd.join(file)) {
+            if error.kind() != io::ErrorKind::NotFound {
+                first_error.get_or_insert(error);
+            }
+        }
+    }
+    if let Some(error) = first_error {
+        return Err(error);
+    }
+    match std::fs::remove_dir(path) {
+        Ok(()) => Ok(()),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::DirectoryNotEmpty
+            ) =>
+        {
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
+}
+
 pub(crate) async fn update_staged_casa_app(
     state: &AppState,
     app_id: &str,
@@ -2480,7 +2553,6 @@ pub(crate) async fn enqueue_casa_app_action(
     action_name: &str,
     user: &AuthUser,
 ) -> AppResult<String> {
-    state.docker.ensure_available().await?;
     let app = load_app(state, app_id).await?;
     let action = match action_name {
         "deploy" => AppAction::Deploy,

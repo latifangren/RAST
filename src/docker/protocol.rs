@@ -104,6 +104,8 @@ pub enum WorkerOp {
     /// ever mapped into a report (service/image/port/volume names); it is
     /// never executed and its environment values are never surfaced.
     ComposeInspect,
+    /// Read-only exact Compose labels for every container in one project.
+    ComposeIdentity,
     /// `docker compose up -d --remove-orphans`.
     ComposeUp,
     /// `docker compose down --remove-orphans` (never `-v`).
@@ -168,6 +170,7 @@ impl WorkerOp {
             Self::AppContainers => "app-containers",
             Self::ComposeValidate => "compose-validate",
             Self::ComposeInspect => "compose-inspect",
+            Self::ComposeIdentity => "compose-identity",
             Self::ComposeUp => "compose-up",
             Self::ComposeDown => "compose-down",
             Self::ComposeStop => "compose-stop",
@@ -204,6 +207,7 @@ impl WorkerOp {
             | Self::AppContainers
             | Self::ComposeValidate
             | Self::ComposeInspect
+            | Self::ComposeIdentity
             | Self::Stats
             | Self::Inspect
             | Self::RemoveVolumes
@@ -423,7 +427,13 @@ pub enum ValidatedAction {
     /// Read-only Compose inspection of one CasaOS compose file. The path
     /// was validated to sit under [`CASAOS_APPDATA_ROOT`]; the worker
     /// re-checks after resolving symlinks.
-    ComposeFile { op: WorkerOp, compose_path: PathBuf },
+    ComposeFile {
+        op: WorkerOp,
+        compose_path: PathBuf,
+    },
+    ComposeIdentity {
+        project: String,
+    },
     /// One managed application directory.
     App {
         op: WorkerOp,
@@ -440,7 +450,10 @@ pub enum ValidatedAction {
     /// Container inspection by id.
     Inspect(Vec<String>),
     /// Start/stop/restart/remove of validated container ids.
-    Containers { op: WorkerOp, ids: Vec<String> },
+    Containers {
+        op: WorkerOp,
+        ids: Vec<String>,
+    },
     /// Logs of one container.
     ContainerLogs {
         id: String,
@@ -448,11 +461,21 @@ pub enum ValidatedAction {
         since_secs: Option<i64>,
     },
     /// Pull/remove of one validated image reference or id.
-    Image { op: WorkerOp, reference: String },
+    Image {
+        op: WorkerOp,
+        reference: String,
+    },
     /// Removal of one validated volume name.
-    Volume { op: WorkerOp, name: String },
+    Volume {
+        op: WorkerOp,
+        name: String,
+    },
     /// Terminal into one container, with a clamped initial size.
-    Exec { id: String, cols: u16, rows: u16 },
+    Exec {
+        id: String,
+        cols: u16,
+        rows: u16,
+    },
 }
 
 impl ValidatedAction {
@@ -461,6 +484,7 @@ impl ValidatedAction {
             Self::Plain(op) => *op,
             Self::App { op, .. } => *op,
             Self::Inspect(_) => WorkerOp::Inspect,
+            Self::ComposeIdentity { .. } => WorkerOp::ComposeIdentity,
             Self::Containers { op, .. }
             | Self::Image { op, .. }
             | Self::Volume { op, .. }
@@ -541,6 +565,17 @@ pub fn validate_request(req: &WorkerRequest, apps_dir: &Path) -> Result<Validate
             Ok(ValidatedAction::Volume {
                 op: req.op,
                 name: name.to_string(),
+            })
+        }
+        WorkerOp::ComposeIdentity => {
+            accept_only(req, &["project"])?;
+            let project = req
+                .project
+                .as_deref()
+                .ok_or_else(|| "compose-identity requires `project`".to_string())?;
+            validate_project_name(project)?;
+            Ok(ValidatedAction::ComposeIdentity {
+                project: project.to_string(),
             })
         }
         WorkerOp::ComposeInspect => {
