@@ -845,22 +845,51 @@ pub async fn detect_port_conflicts(
     docker: &DockerManager,
     ports: &[u16],
 ) -> Vec<PortConflict> {
+    if ports.is_empty() {
+        return Vec::new();
+    }
+    let containers_payload = docker.all_containers().await.ok();
+    collect_port_conflicts(config.bind.port(), containers_payload.as_ref(), ports)
+}
+
+fn collect_port_conflicts(
+    rast_port: u16,
+    containers_payload: Option<&Value>,
+    ports: &[u16],
+) -> Vec<PortConflict> {
     let mut conflicts = Vec::new();
     if ports.is_empty() {
         return conflicts;
     }
     let wanted: BTreeSet<u16> = ports.iter().copied().collect();
+    let mut seen: BTreeSet<(u16, String, String)> = BTreeSet::new();
 
-    let rast_port = config.bind.port();
-    if wanted.contains(&rast_port) {
-        conflicts.push(PortConflict {
-            port: rast_port,
-            protocol: "tcp".into(),
-            owner: "RAST web server".into(),
-        });
-    }
+    let mut push_conflict = |port: u16, protocol: &str, owner: String| {
+        if wanted.contains(&port) {
+            let proto = protocol.trim().to_ascii_lowercase();
+            let proto = if proto.is_empty() {
+                "tcp".to_string()
+            } else {
+                proto
+            };
+            if seen.insert((port, proto.clone(), owner.clone())) {
+                conflicts.push(PortConflict {
+                    port,
+                    protocol: proto,
+                    owner,
+                });
+            }
+        }
+    };
 
-    if let Ok(Value::Array(containers)) = docker.all_containers().await {
+    push_conflict(rast_port, "tcp", "RAST web server".into());
+
+    let containers = match containers_payload {
+        Some(Value::Object(map)) => map.get("items").and_then(Value::as_array),
+        Some(Value::Array(items)) => Some(items),
+        _ => None,
+    };
+    if let Some(containers) = containers {
         for c in containers {
             let name = c
                 .get("names")
@@ -868,23 +897,36 @@ pub async fn detect_port_conflicts(
                 .and_then(Value::as_str)
                 .unwrap_or("docker container")
                 .to_string();
-            let ports_str = c.get("ports").and_then(Value::as_str).unwrap_or("");
-            for segment in ports_str.split(',') {
-                let seg = segment.trim();
-                if let Some((host_side, _)) = seg.split_once("->") {
-                    if let Some((_, p)) = host_side.rsplit_once(':') {
-                        if let Ok(port_num) = p.parse::<u16>() {
-                            if wanted.contains(&port_num) {
-                                let proto = if seg.contains("/udp") { "udp" } else { "tcp" };
-                                conflicts.push(PortConflict {
-                                    port: port_num,
-                                    protocol: proto.into(),
-                                    owner: name.clone(),
-                                });
+            match c.get("ports") {
+                Some(Value::Array(port_objs)) => {
+                    for entry in port_objs {
+                        if let Some(host_port) = entry
+                            .get("hostPort")
+                            .and_then(Value::as_u64)
+                            .and_then(|p| u16::try_from(p).ok())
+                        {
+                            let proto = entry
+                                .get("protocol")
+                                .and_then(Value::as_str)
+                                .unwrap_or("tcp");
+                            push_conflict(host_port, proto, name.clone());
+                        }
+                    }
+                }
+                Some(Value::String(ports_str)) => {
+                    for segment in ports_str.split(',') {
+                        let seg = segment.trim();
+                        if let Some((host_side, _)) = seg.split_once("->") {
+                            if let Some((_, p)) = host_side.rsplit_once(':') {
+                                if let Ok(port_num) = p.parse::<u16>() {
+                                    let proto = if seg.contains("/udp") { "udp" } else { "tcp" };
+                                    push_conflict(port_num, proto, name.clone());
+                                }
                             }
                         }
                     }
                 }
+                _ => {}
             }
         }
     }
@@ -1147,5 +1189,37 @@ services:
         assert!(compose::check_compose_text(&plan.compose_yaml, &plan.project_name).is_ok());
         let parsed = yaml::parse_yaml(&plan.compose_yaml).unwrap();
         assert_eq!(parsed["services"]["web"]["ports"][0], "3100:3000/tcp");
+    }
+
+    #[test]
+    fn detects_port_conflicts_against_rast_and_docker_items_payload() {
+        let payload = serde_json::json!({
+            "items": [
+                {
+                    "name": "alist",
+                    "ports": [
+                        {"containerPort": 5244, "hostPort": 5244, "protocol": "tcp"},
+                        {"containerPort": 5244, "hostPort": 5244, "protocol": "tcp"}
+                    ]
+                },
+                {
+                    "name": "adguard",
+                    "ports": [
+                        {"containerPort": 53, "hostPort": 53, "protocol": "udp"}
+                    ]
+                }
+            ]
+        });
+
+        let conflicts = collect_port_conflicts(8080, Some(&payload), &[8080, 5244, 53, 9999]);
+        assert_eq!(conflicts.len(), 3);
+        assert_eq!(conflicts[0].port, 8080);
+        assert_eq!(conflicts[0].owner, "RAST web server");
+        assert_eq!(conflicts[1].port, 5244);
+        assert_eq!(conflicts[1].owner, "alist");
+        assert_eq!(conflicts[1].protocol, "tcp");
+        assert_eq!(conflicts[2].port, 53);
+        assert_eq!(conflicts[2].owner, "adguard");
+        assert_eq!(conflicts[2].protocol, "udp");
     }
 }

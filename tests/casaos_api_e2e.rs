@@ -1,0 +1,402 @@
+//! End-to-end HTTP tests for the CasaOS App Store (separate from Package Center),
+//! safe Samba (SMB) share management, and CasaOS migration guardrails.
+
+use axum::{
+    body::Body,
+    http::{header, HeaderMap, Request, StatusCode},
+};
+use http_body_util::BodyExt;
+use serde_json::{json, Value};
+use tower::ServiceExt;
+
+use rast::{
+    api,
+    auth::Role,
+    config::{Config, FileConfig},
+    state::AppState,
+    users,
+};
+
+struct TestServer {
+    _dir: tempfile::TempDir,
+    state: AppState,
+    app: axum::Router,
+}
+
+impl TestServer {
+    async fn start() -> Self {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let cfg = Config::from_parts(
+            None,
+            FileConfig {
+                data_dir: Some(dir.path().join("data")),
+                storage_dir: Some(dir.path().join("storage")),
+                public_url: Some("https://rast.test".into()),
+                secure_cookies: Some(false),
+                setup_token_required: Some(true),
+                trusted_proxies: Some(vec!["127.0.0.1/32".into()]),
+                packages_check_interval_minutes: Some(0),
+                docker_enabled: Some(false),
+                ..Default::default()
+            },
+            |_| None,
+        )
+        .expect("config");
+        let state = AppState::new(cfg).await.expect("state");
+        let app = api::router(state.clone());
+        Self {
+            _dir: dir,
+            state,
+            app,
+        }
+    }
+
+    async fn create_user(&self, username: &str, password: &str, role: Role) {
+        users::create(
+            &self.state.db,
+            &self.state.config,
+            username,
+            password,
+            role,
+            None,
+            None,
+        )
+        .await
+        .expect("create user");
+    }
+
+    async fn request(
+        &self,
+        method: &str,
+        uri: &str,
+        body: Option<Value>,
+        extra_headers: HeaderMap,
+    ) -> (StatusCode, HeaderMap, Value) {
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("x-forwarded-for", "127.0.0.1");
+        for (k, v) in &extra_headers {
+            builder = builder.header(k, v);
+        }
+        let body = match body {
+            Some(value) => {
+                builder = builder.header(header::CONTENT_TYPE, "application/json");
+                Body::from(serde_json::to_vec(&value).expect("json"))
+            }
+            None => Body::empty(),
+        };
+        let request = builder.body(body).expect("request");
+        let response = self.app.clone().oneshot(request).await.expect("response");
+        let status = response.status();
+        let headers = response.headers().clone();
+        let bytes = response
+            .into_body()
+            .collect()
+            .await
+            .expect("body")
+            .to_bytes();
+        let value = if bytes.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&bytes)
+                .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).to_string()))
+        };
+        (status, headers, value)
+    }
+
+    async fn login(&self, username: &str, password: &str) -> HeaderMap {
+        let (status, headers, body) = self
+            .request(
+                "POST",
+                "/api/auth/login",
+                Some(json!({"username": username, "password": password})),
+                HeaderMap::new(),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "login failed: {body}");
+        let cookie = headers
+            .get(header::SET_COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .expect("session cookie")
+            .split(';')
+            .next()
+            .expect("cookie pair")
+            .to_string();
+        let csrf = body["csrfToken"].as_str().expect("csrf token").to_string();
+        let mut out = HeaderMap::new();
+        out.insert(header::COOKIE, cookie.parse().unwrap());
+        out.insert("x-csrf-token", csrf.parse().unwrap());
+        out
+    }
+}
+
+#[tokio::test]
+async fn casa_store_endpoints_enforce_admin_policy_and_stay_separate_from_packages() {
+    let srv = TestServer::start().await;
+    srv.create_user("admin", "AdminPass!1234", Role::Admin).await;
+    srv.create_user("alice", "AlicePass!1234", Role::User).await;
+    let admin = srv.login("admin", "AdminPass!1234").await;
+    let user = srv.login("alice", "AlicePass!1234").await;
+
+    // Non-admin user is denied access to CasaOS Store and SMB admin APIs.
+    let (status, _, _) = srv
+        .request("GET", "/api/admin/casa-store/sources", None, user.clone())
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _, _) = srv
+        .request("GET", "/api/admin/smb/shares", None, user)
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Pre-seeded CasaOS store sources exist by default.
+    let (status, _, sources) = srv
+        .request("GET", "/api/admin/casa-store/sources", None, admin.clone())
+        .await;
+    assert_eq!(status, StatusCode::OK, "{sources}");
+    let items = sources.as_array().unwrap();
+    assert!(items.iter().any(|s| s["id"] == "official"));
+    assert!(items.iter().any(|s| s["id"] == "bigbear"));
+    assert!(items.iter().any(|s| s["id"] == "linuxserver"));
+
+    // Custom source URL validation blocks loopback/private/file URLs (SSRF).
+    let (status, _, _) = srv
+        .request(
+            "POST",
+            "/api/admin/casa-store/sources",
+            Some(json!({"name": "Local", "url": "http://127.0.0.1:8080/store.zip"})),
+            admin.clone(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Seed a synthetic store app into `casa_store_apps` and verify catalog + schema
+    // remain completely separate from Package Center (`/api/packages`).
+    let bind_port = srv.state.config.bind.port();
+    let compose_yaml = format!(
+        r#"
+name: demo-vault
+services:
+  app:
+    image: vaultwarden/server:latest
+    ports:
+      - "{bind_port}:80/tcp"
+    volumes:
+      - /DATA/AppData/$AppID/data:/data
+    environment:
+      - ADMIN_TOKEN=initial-secret
+"#
+    );
+    sqlx::query(
+        "INSERT INTO casa_store_apps
+         (id, source_id, app_id, title, tagline, description, category, developer, author,
+          icon_url, thumbnail_url, screenshots_json, architectures_json, main_service,
+          port_map, scheme, index_path, tips_json, compose_yaml, raw_metadata_json, featured, updated_at)
+         VALUES ('official:demo-vault', 'official', 'demo-vault', 'Demo Vault', 'Password vault',
+                 'Test entry', 'Tools', 'Vaultwarden', 'Vaultwarden', '', '', '[]', '[\"amd64\"]',
+                 'app', ?, 'http', '/', '{}', ?, '{}', 1, 1)",
+    )
+    .bind(bind_port.to_string())
+    .bind(compose_yaml)
+    .execute(&srv.state.db)
+    .await
+    .unwrap();
+
+    let (status, _, apps_list) = srv
+        .request(
+            "GET",
+            "/api/admin/casa-store/apps?q=vault",
+            None,
+            admin.clone(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(apps_list["total"], 1);
+    assert_eq!(apps_list["items"][0]["id"], "official:demo-vault");
+
+    let (status, _, packages_list) = srv
+        .request("GET", "/api/packages", None, admin.clone())
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        !packages_list.to_string().contains("demo-vault"),
+        "CasaOS store apps must stay isolated from Package Center: {packages_list}"
+    );
+
+    // Schema extraction resolves $AppID, marks ADMIN_TOKEN secret, and flags RAST's bind port conflict.
+    let (status, _, schema_res) = srv
+        .request(
+            "GET",
+            "/api/admin/casa-store/apps/official:demo-vault/schema",
+            None,
+            admin.clone(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{schema_res}");
+    assert_eq!(
+        schema_res["schema"]["defaultAppdataDir"],
+        "/DATA/AppData/demo-vault"
+    );
+    assert_eq!(schema_res["schema"]["compatibility"]["status"], "supported");
+    assert!(schema_res["portConflicts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c["port"] == bind_port));
+
+    // Preview + custom-install refuse unsupported templates (`privileged: true`, `docker.sock`).
+    let (status, _, preview_bad) = srv
+        .request(
+            "POST",
+            "/api/admin/casa-store/preview-compose",
+            Some(json!({
+                "appId": "bad-priv",
+                "compose": "services:\n  web:\n    image: nginx:alpine\n    privileged: true\n"
+            })),
+            admin.clone(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        preview_bad["schema"]["compatibility"]["status"],
+        "unsupported"
+    );
+
+    // Custom-install returns 400 for unsupported templates and missing override approval even before Docker worker check.
+    let (status, _, err_priv) = srv
+        .request(
+            "POST",
+            "/api/admin/casa-store/custom-install",
+            Some(json!({
+                "title": "Bad Priv",
+                "compose": "services:\n  web:\n    image: nginx:alpine\n    privileged: true\n"
+            })),
+            admin.clone(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{err_priv}");
+
+    let (status, _, err_hostnet) = srv
+        .request(
+            "POST",
+            "/api/admin/casa-store/custom-install",
+            Some(json!({
+                "title": "Host Net",
+                "compose": "services:\n  web:\n    image: nginx:alpine\n    network_mode: host\n"
+            })),
+            admin,
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{err_hostnet}");
+}
+
+#[tokio::test]
+async fn smb_and_casaos_migration_gates_behave_safely() {
+    let srv = TestServer::start().await;
+    srv.create_user("admin", "AdminPass!1234", Role::Admin).await;
+    let admin = srv.login("admin", "AdminPass!1234").await;
+
+    // SMB status degrades cleanly when storage helper is not running.
+    let (status, _, smb_status) = srv
+        .request("GET", "/api/admin/smb/status", None, admin.clone())
+        .await;
+    assert_eq!(status, StatusCode::OK, "{smb_status}");
+    assert_eq!(smb_status["helperAvailable"], false);
+
+    // Register a safe temporary directory as a read-write host root and create a subfolder for SMB sharing.
+    let root_dir = tempfile::tempdir().unwrap();
+    let share_dir = root_dir.path().join("Media");
+    std::fs::create_dir_all(&share_dir).unwrap();
+    let (status, _, root_res) = srv
+        .request(
+            "POST",
+            "/api/admin/files/roots",
+            Some(json!({
+                "label": "TestPool",
+                "path": root_dir.path().to_string_lossy(),
+                "mode": "read-write"
+            })),
+            admin.clone(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{root_res}");
+    let root_id = root_res["id"].as_str().unwrap().to_string();
+
+    // Non-guest SMB share without validUsers is rejected.
+    let (status, _, bad_smb) = srv
+        .request(
+            "POST",
+            "/api/admin/smb/shares",
+            Some(json!({
+                "shareName": "Media",
+                "hostRootId": root_id,
+                "relativePath": "/Media",
+                "readOnly": true,
+                "guestOk": false,
+                "validUsers": []
+            })),
+            admin.clone(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{bad_smb}");
+
+    // Valid least-privilege SMB share is stored in DB cleanly and flags `applied: false` while helper is off.
+    let (status, _, created_smb) = srv
+        .request(
+            "POST",
+            "/api/admin/smb/shares",
+            Some(json!({
+                "shareName": "Media",
+                "hostRootId": root_id,
+                "relativePath": "/Media",
+                "comment": "Family media",
+                "readOnly": true,
+                "guestOk": false,
+                "validUsers": ["ubuntu"]
+            })),
+            admin.clone(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{created_smb}");
+    assert_eq!(created_smb["share"]["shareName"], "Media");
+    assert_eq!(created_smb["applied"], false);
+    let share_id = created_smb["share"]["id"].as_str().unwrap().to_string();
+
+    let (status, _, list_smb) = srv
+        .request("GET", "/api/admin/smb/shares", None, admin.clone())
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(list_smb["shares"].as_array().unwrap().len(), 1);
+
+    let (status, _, del_smb) = srv
+        .request(
+            "DELETE",
+            &format!("/api/admin/smb/shares/{share_id}"),
+            None,
+            admin.clone(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{del_smb}");
+
+    // CasaOS removal readiness and remove endpoint stay safely blocked until backup/rollback gates pass.
+    let (status, _, readiness) = srv
+        .request(
+            "GET",
+            "/api/admin/storage/casaos/removal-readiness",
+            None,
+            admin.clone(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{readiness}");
+    assert_eq!(readiness["ready"], false);
+
+    let (status, _, remove_res) = srv
+        .request(
+            "POST",
+            "/api/admin/storage/casaos/remove",
+            Some(json!({"confirm": true, "typed": "casaos"})),
+            admin,
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{remove_res}");
+}
