@@ -1615,6 +1615,7 @@ async fn restore(
             backup::FullRestoreOptions {
                 restore_databases,
                 reinstall_packages,
+                ..Default::default()
             },
         )
         .await;

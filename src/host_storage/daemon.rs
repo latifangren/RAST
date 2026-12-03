@@ -1745,7 +1745,7 @@ fn hash_reader<R: std::io::Read>(reader: &mut R) -> std::io::Result<String> {
     Ok(format!("{:x}", hasher.finalize()))
 }
 
-fn create_data_archive(
+pub(crate) fn create_data_archive(
     source_root: &Path,
     output_dir: &Path,
     archive_name: &str,

@@ -491,142 +491,7 @@ async fn create_inner(
         }
 
         if let Some(path) = &data_archive {
-            let file = File::open(path)?;
-            let mut archive = tar::Archive::new(GzDecoder::new(BufReader::new(file)));
-            let data_entries = archive.entries().map_err(|e| {
-                AppError::internal(format!("cannot read helper /DATA archive: {e}"))
-            })?;
-            let mut data_manifest: Option<Value> = None;
-            let mut imported = std::collections::HashMap::new();
-            for entry in data_entries {
-                let mut entry = entry.map_err(|e| {
-                    AppError::internal(format!("invalid helper /DATA archive entry: {e}"))
-                })?;
-                if !entry.header().entry_type().is_file() {
-                    return Err(AppError::internal(
-                        "helper /DATA archive contains a non-file entry",
-                    ));
-                }
-                let path = entry
-                    .path()
-                    .map_err(|e| AppError::internal(format!("invalid helper path: {e}")))?
-                    .into_owned();
-                if path.is_absolute()
-                    || path
-                        .components()
-                        .any(|component| matches!(component, std::path::Component::ParentDir))
-                {
-                    return Err(AppError::internal(
-                        "helper /DATA archive contains an unsafe path",
-                    ));
-                }
-                let name = path
-                    .to_str()
-                    .ok_or_else(|| AppError::internal("non-UTF-8 helper archive path"))?
-                    .to_string();
-                if name == "manifest-data.json" {
-                    if data_manifest.is_some() {
-                        return Err(AppError::internal("duplicate helper /DATA manifest"));
-                    }
-                    let mut bytes = Vec::new();
-                    entry.read_to_end(&mut bytes)?;
-                    let value: Value = serde_json::from_slice(&bytes).map_err(|e| {
-                        AppError::internal(format!("invalid helper /DATA manifest: {e}"))
-                    })?;
-                    if value.get("scope").and_then(Value::as_str) != Some("data")
-                        || value.get("source").and_then(Value::as_str) != Some("/DATA")
-                    {
-                        return Err(AppError::internal(
-                            "helper /DATA manifest has unexpected scope/source",
-                        ));
-                    }
-                    data_manifest = Some(value);
-                    let mut header = tar::Header::new_gnu();
-                    header.set_size(bytes.len() as u64);
-                    header.set_mode(0o600);
-                    header.set_mtime((created_at / 1000) as u64);
-                    header.set_cksum();
-                    builder
-                        .append_data(&mut header, "manifest-data.json", bytes.as_slice())
-                        .map_err(|e| {
-                            AppError::internal(format!("cannot append /DATA manifest: {e}"))
-                        })?;
-                    continue;
-                }
-                if !name.starts_with("DATA/") || imported.contains_key(&name) {
-                    return Err(AppError::internal(
-                        "unexpected or duplicate helper /DATA path",
-                    ));
-                }
-                let size = entry
-                    .header()
-                    .size()
-                    .map_err(|e| AppError::internal(format!("invalid helper entry size: {e}")))?;
-                let mut hasher = Sha256::new();
-                let mut reader = BackupHashingReader::new(&mut entry, &mut hasher);
-                let target = format!("data/{name}");
-                let mut header = tar::Header::new_gnu();
-                header.set_size(size);
-                header.set_mode(0o600);
-                header.set_mtime((created_at / 1000) as u64);
-                header.set_cksum();
-                builder
-                    .append_data(&mut header, &target, &mut reader)
-                    .map_err(|e| AppError::internal(format!("cannot import /DATA entry: {e}")))?;
-                if reader.bytes_read != size {
-                    return Err(AppError::internal("short read while importing /DATA entry"));
-                }
-                let digest = hex::encode(hasher.finalize());
-                imported.insert(name.clone(), (size, digest.clone()));
-                entries.push(ManifestEntry {
-                    path: target,
-                    size,
-                    sha256: digest,
-                });
-            }
-            let manifest = data_manifest
-                .ok_or_else(|| AppError::internal("helper /DATA manifest is missing"))?;
-            let expected = manifest
-                .get("entries")
-                .and_then(Value::as_array)
-                .ok_or_else(|| AppError::internal("helper /DATA entries are missing"))?;
-            let mut expected_paths = HashSet::new();
-            for item in expected {
-                let rel = item
-                    .get("path")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| AppError::internal("helper manifest path is missing"))?;
-                if !expected_paths.insert(rel.to_string())
-                    || !rel.starts_with("DATA/")
-                    || Path::new(rel)
-                        .components()
-                        .any(|component| matches!(component, std::path::Component::ParentDir))
-                {
-                    return Err(AppError::internal(
-                        "unsafe or duplicate helper manifest path",
-                    ));
-                }
-                let size = item
-                    .get("size")
-                    .and_then(Value::as_u64)
-                    .ok_or_else(|| AppError::internal("helper manifest size is missing"))?;
-                let sha = item
-                    .get("sha256")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| AppError::internal("helper manifest hash is missing"))?;
-                if imported.get(rel).is_none_or(|(actual_size, actual_sha)| {
-                    *actual_size != size || actual_sha != sha
-                }) {
-                    return Err(AppError::internal(format!(
-                        "helper manifest verification failed for {rel}"
-                    )));
-                }
-            }
-            if imported.keys().cloned().collect::<HashSet<_>>() != expected_paths {
-                return Err(AppError::internal(
-                    "helper /DATA archive has missing or extra files",
-                ));
-            }
+            import_data_archive(&mut builder, &mut entries, path, created_at)?;
         }
 
         // User files (streamed one by one, bounded memory)
@@ -720,6 +585,153 @@ async fn create_inner(
         created_at,
         duration_ms: db::now_ms() - created_at,
     })
+}
+
+fn import_data_archive<W: Write>(
+    builder: &mut tar::Builder<W>,
+    entries: &mut Vec<ManifestEntry>,
+    path: &Path,
+    created_at: i64,
+) -> AppResult<()> {
+    let file = File::open(path)?;
+    let mut archive = tar::Archive::new(GzDecoder::new(BufReader::new(file)));
+    let data_entries = archive
+        .entries()
+        .map_err(|e| AppError::internal(format!("cannot read helper /DATA archive: {e}")))?;
+    let mut data_manifest: Option<Value> = None;
+    let mut imported = std::collections::HashMap::new();
+    for entry in data_entries {
+        let mut entry = entry
+            .map_err(|e| AppError::internal(format!("invalid helper /DATA archive entry: {e}")))?;
+        if !entry.header().entry_type().is_file() {
+            return Err(AppError::internal(
+                "helper /DATA archive contains a non-file entry",
+            ));
+        }
+        let path = entry
+            .path()
+            .map_err(|e| AppError::internal(format!("invalid helper path: {e}")))?
+            .into_owned();
+        if path.is_absolute()
+            || path
+                .components()
+                .any(|component| matches!(component, std::path::Component::ParentDir))
+        {
+            return Err(AppError::internal(
+                "helper /DATA archive contains an unsafe path",
+            ));
+        }
+        let name = path
+            .to_str()
+            .ok_or_else(|| AppError::internal("non-UTF-8 helper archive path"))?
+            .to_string();
+        if name == "manifest-data.json" {
+            if data_manifest.is_some() {
+                return Err(AppError::internal("duplicate helper /DATA manifest"));
+            }
+            let mut bytes = Vec::new();
+            entry.read_to_end(&mut bytes)?;
+            let value: Value = serde_json::from_slice(&bytes)
+                .map_err(|e| AppError::internal(format!("invalid helper /DATA manifest: {e}")))?;
+            if value.get("scope").and_then(Value::as_str) != Some("data")
+                || value.get("source").and_then(Value::as_str) != Some("/DATA")
+            {
+                return Err(AppError::internal(
+                    "helper /DATA manifest has unexpected scope/source",
+                ));
+            }
+            data_manifest = Some(value);
+            let mut header = tar::Header::new_gnu();
+            header.set_size(bytes.len() as u64);
+            header.set_mode(0o600);
+            header.set_mtime((created_at / 1000) as u64);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, "manifest-data.json", bytes.as_slice())
+                .map_err(|e| AppError::internal(format!("cannot append /DATA manifest: {e}")))?;
+            entries.push(ManifestEntry {
+                path: "manifest-data.json".to_string(),
+                size: bytes.len() as u64,
+                sha256: sha256_bytes(&bytes),
+            });
+            continue;
+        }
+        if !name.starts_with("DATA/") || imported.contains_key(&name) {
+            return Err(AppError::internal(
+                "unexpected or duplicate helper /DATA path",
+            ));
+        }
+        let size = entry
+            .header()
+            .size()
+            .map_err(|e| AppError::internal(format!("invalid helper entry size: {e}")))?;
+        let mut hasher = Sha256::new();
+        let mut reader = BackupHashingReader::new(&mut entry, &mut hasher);
+        let target = format!("data/{name}");
+        let mut header = tar::Header::new_gnu();
+        header.set_size(size);
+        header.set_mode(0o600);
+        header.set_mtime((created_at / 1000) as u64);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, &target, &mut reader)
+            .map_err(|e| AppError::internal(format!("cannot import /DATA entry: {e}")))?;
+        if reader.bytes_read != size {
+            return Err(AppError::internal("short read while importing /DATA entry"));
+        }
+        let digest = hex::encode(hasher.finalize());
+        imported.insert(name.clone(), (size, digest.clone()));
+        entries.push(ManifestEntry {
+            path: target,
+            size,
+            sha256: digest,
+        });
+    }
+    let manifest =
+        data_manifest.ok_or_else(|| AppError::internal("helper /DATA manifest is missing"))?;
+    let expected = manifest
+        .get("entries")
+        .and_then(Value::as_array)
+        .ok_or_else(|| AppError::internal("helper /DATA entries are missing"))?;
+    let mut expected_paths = HashSet::new();
+    for item in expected {
+        let rel = item
+            .get("path")
+            .and_then(Value::as_str)
+            .ok_or_else(|| AppError::internal("helper manifest path is missing"))?;
+        if !expected_paths.insert(rel.to_string())
+            || !rel.starts_with("DATA/")
+            || Path::new(rel)
+                .components()
+                .any(|component| matches!(component, std::path::Component::ParentDir))
+        {
+            return Err(AppError::internal(
+                "unsafe or duplicate helper manifest path",
+            ));
+        }
+        let size = item
+            .get("size")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| AppError::internal("helper manifest size is missing"))?;
+        let sha = item
+            .get("sha256")
+            .and_then(Value::as_str)
+            .ok_or_else(|| AppError::internal("helper manifest hash is missing"))?;
+        if imported
+            .get(rel)
+            .is_none_or(|(actual_size, actual_sha)| *actual_size != size || actual_sha != sha)
+        {
+            return Err(AppError::internal(format!(
+                "helper manifest verification failed for {rel}"
+            )));
+        }
+    }
+    if imported.keys().cloned().collect::<HashSet<_>>() != expected_paths {
+        return Err(AppError::internal(
+            "helper /DATA archive has missing or extra files",
+        ));
+    }
+    Ok(())
 }
 
 /// Verify an archive: checksums of every entry, manifest sanity and (when
@@ -1912,6 +1924,100 @@ chmod -R a+rX "$OUT" 2>/dev/null || true
 pub struct FullRestoreOptions {
     pub restore_databases: bool,
     pub reinstall_packages: bool,
+    /// Extract files beneath this directory for isolated tests. `None` restores
+    /// to the host root, as required for an actual full-server rollback.
+    pub staging_root: Option<PathBuf>,
+    /// Staging directory for imported external database dumps; never applied
+    /// unless `restore_databases` is explicitly enabled.
+    pub database_staging_dir: Option<PathBuf>,
+}
+
+fn is_safe_restore_entry(entry_type: tar::EntryType) -> bool {
+    entry_type.is_file() || entry_type.is_dir()
+}
+
+fn validate_nested_restore_archive(archive: &Path) -> AppResult<()> {
+    let file = File::open(archive)?;
+    let decoder = GzDecoder::new(BufReader::new(file));
+    let mut tar = tar::Archive::new(decoder);
+    for entry in tar
+        .entries()
+        .map_err(|e| AppError::bad_request(format!("cannot read nested restore archive: {e}")))?
+    {
+        let entry = entry
+            .map_err(|e| AppError::bad_request(format!("corrupt nested restore archive: {e}")))?;
+        let path = entry
+            .path()
+            .map_err(|e| AppError::bad_request(format!("invalid nested archive path: {e}")))?;
+        if path.is_absolute()
+            || path
+                .components()
+                .any(|component| matches!(component, std::path::Component::ParentDir))
+        {
+            return Err(AppError::bad_request(format!(
+                "unsafe path in nested restore archive: {}",
+                path.display()
+            )));
+        }
+        if !entry.header().entry_type().is_file() && !entry.header().entry_type().is_dir() {
+            return Err(AppError::bad_request(format!(
+                "full restore rejects links and special files: {}",
+                path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_outer_restore_archive(archive: &Path, staging_root: Option<&Path>) -> AppResult<()> {
+    let file = File::open(archive)?;
+    let reader = BufReader::with_capacity(256 * 1024, file);
+    let mut tar = tar::Archive::new(GzDecoder::new(reader));
+    for entry in tar
+        .entries()
+        .map_err(|e| AppError::internal(format!("cannot read archive: {e}")))?
+    {
+        let entry = entry.map_err(|e| AppError::internal(format!("corrupt archive: {e}")))?;
+        let rel = entry
+            .path()
+            .map(|p| p.to_path_buf())
+            .map_err(|e| AppError::internal(format!("invalid archive path: {e}")))?;
+        if rel.is_absolute()
+            || rel
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(AppError::bad_request(format!(
+                "unsafe path in backup archive: {}",
+                rel.display()
+            )));
+        }
+        if !is_safe_restore_entry(entry.header().entry_type()) {
+            return Err(AppError::bad_request(format!(
+                "full restore rejects links and special files: {}",
+                rel.display()
+            )));
+        }
+        if let Some(restore_root) = staging_root {
+            let mut parent = restore_root.to_path_buf();
+            if let Some(parent_rel) = rel.parent() {
+                for component in parent_rel.components() {
+                    if let std::path::Component::Normal(part) = component {
+                        parent.push(part);
+                        if parent.exists()
+                            && std::fs::symlink_metadata(&parent)?.file_type().is_symlink()
+                        {
+                            return Err(AppError::bad_request(format!(
+                                "staged restore refuses symlink parent: {}",
+                                parent.display()
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Restore the full server from a backup archive (`config/`, `users/`,
@@ -1923,7 +2029,12 @@ pub async fn restore_system_snapshot(
     archive: &Path,
     opts: FullRestoreOptions,
 ) -> AppResult<Value> {
-    if unsafe { libc::geteuid() != 0 } {
+    if opts.staging_root.is_some() && (opts.restore_databases || opts.reinstall_packages) {
+        return Err(AppError::bad_request(
+            "staged restores cannot import external databases or reinstall host packages",
+        ));
+    }
+    if opts.staging_root.is_none() && unsafe { libc::geteuid() != 0 } {
         return Err(AppError::Forbidden(
             "full server rollback must be run as root (sudo rast restore --from ... --system --yes)",
         ));
@@ -1938,14 +2049,55 @@ pub async fn restore_system_snapshot(
             "backup verification failed; full restore was not started: {verification}"
         )));
     }
-    let tmp_dir = cfg
-        .data_dir
-        .join("tmp")
-        .join(format!("restore-system-{}", uuid::Uuid::new_v4()));
+    let restore_root = if let Some(staging_root) = opts.staging_root.as_deref() {
+        if !staging_root.is_absolute() {
+            return Err(AppError::bad_request(
+                "full restore staging root must be an absolute directory",
+            ));
+        }
+        std::fs::create_dir_all(staging_root)?;
+        let canonical_root = std::fs::canonicalize(staging_root)?;
+        if std::fs::read_dir(&canonical_root)?.next().is_some() {
+            return Err(AppError::bad_request(
+                "full restore staging root must be empty",
+            ));
+        }
+        canonical_root
+    } else {
+        PathBuf::from("/")
+    };
+    let tmp_parent = if opts.staging_root.is_some() {
+        restore_root.join(".rast-restore-tmp")
+    } else {
+        cfg.data_dir.join("tmp")
+    };
+    std::fs::create_dir_all(&tmp_parent)?;
+    let tmp_dir = tmp_parent.join(format!("restore-system-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&tmp_dir)?;
     let _guard = TempDirGuard(tmp_dir.clone());
-
-    let db_restore_dir = cfg.data_dir.join("restored-databases");
+    let db_restore_dir = opts.database_staging_dir.clone().unwrap_or_else(|| {
+        if opts.staging_root.is_some() {
+            restore_root.join("var/lib/rast/restored-databases")
+        } else {
+            cfg.data_dir.join("restored-databases")
+        }
+    });
+    if !db_restore_dir.is_absolute() {
+        return Err(AppError::bad_request(
+            "database restore staging directory must be absolute",
+        ));
+    }
+    if opts.staging_root.is_some()
+        && (db_restore_dir != restore_root.join("var/lib/rast/restored-databases")
+            || db_restore_dir
+                .components()
+                .any(|component| matches!(component, std::path::Component::ParentDir)))
+    {
+        return Err(AppError::bad_request(
+            "database restore staging directory must be beneath the full restore staging root",
+        ));
+    }
+    validate_outer_restore_archive(archive, opts.staging_root.as_deref().map(|_| restore_root.as_path()))?;
     let file = File::open(archive)?;
     let reader = BufReader::with_capacity(256 * 1024, file);
     let mut tar = tar::Archive::new(GzDecoder::new(reader));
@@ -1958,6 +2110,7 @@ pub async fn restore_system_snapshot(
     let mut found_pkgs = false;
     let mut restored_configs: Vec<String> = Vec::new();
     let mut restored_user_files: u64 = 0;
+    let mut restored_data_files: u64 = 0;
     let mut extracted_db_files: Vec<String> = Vec::new();
 
     for entry in tar
@@ -1978,6 +2131,30 @@ pub async fn restore_system_snapshot(
                 "unsafe path in backup archive: {}",
                 rel.display()
             )));
+        }
+        if !is_safe_restore_entry(entry.header().entry_type()) {
+            return Err(AppError::bad_request(format!(
+                "full restore rejects links and special files: {}",
+                rel.display()
+            )));
+        }
+        if opts.staging_root.is_some() {
+            let mut parent = restore_root.to_path_buf();
+            if let Some(parent_rel) = rel.parent() {
+                for component in parent_rel.components() {
+                    if let std::path::Component::Normal(part) = component {
+                        parent.push(part);
+                        if parent.exists()
+                            && std::fs::symlink_metadata(&parent)?.file_type().is_symlink()
+                        {
+                            return Err(AppError::bad_request(format!(
+                                "staged restore refuses symlink parent: {}",
+                                parent.display()
+                            )));
+                        }
+                    }
+                }
+            }
         }
         let path_str = rel.to_string_lossy().to_string();
 
@@ -2007,9 +2184,9 @@ pub async fn restore_system_snapshot(
             }
         } else if let Some(cfg_name) = path_str.strip_prefix("config/") {
             let dest = match cfg_name {
-                "rast.toml" => Some(PathBuf::from("/etc/rast/rast.toml")),
-                "rast.env" => Some(PathBuf::from("/etc/rast/rast.env")),
-                "secret.key" => Some(cfg.secret_path()),
+                "rast.toml" => Some(restore_root.join("etc/rast/rast.toml")),
+                "rast.env" => Some(restore_root.join("etc/rast/rast.env")),
+                "secret.key" => Some(restore_root.join("etc/rast/secret.key")),
                 _ => None,
             };
             if let Some(dest) = dest {
@@ -2023,7 +2200,7 @@ pub async fn restore_system_snapshot(
             }
         } else if let Some(rest) = path_str.strip_prefix("users/homes/") {
             if !rest.is_empty() {
-                let dest = cfg.homes_dir().join(rest);
+                let dest = restore_root.join("home").join(rest);
                 if let Some(parent) = dest.parent() {
                     std::fs::create_dir_all(parent)?;
                 }
@@ -2033,7 +2210,7 @@ pub async fn restore_system_snapshot(
             }
         } else if let Some(rest) = path_str.strip_prefix("users/shared/") {
             if !rest.is_empty() {
-                let dest = cfg.shared_dir().join(rest);
+                let dest = restore_root.join("srv/rast/shared").join(rest);
                 if let Some(parent) = dest.parent() {
                     std::fs::create_dir_all(parent)?;
                 }
@@ -2043,7 +2220,7 @@ pub async fn restore_system_snapshot(
             }
         } else if let Some(rest) = path_str.strip_prefix("users/mail/") {
             if !rest.is_empty() {
-                let dest = cfg.data_dir.join("mail").join(rest);
+                let dest = restore_root.join("var/lib/rast/mail").join(rest);
                 if let Some(parent) = dest.parent() {
                     std::fs::create_dir_all(parent)?;
                 }
@@ -2051,14 +2228,31 @@ pub async fn restore_system_snapshot(
                 std::io::copy(&mut entry, &mut out)?;
                 restored_user_files += 1;
             }
+        } else if let Some(rest) = path_str.strip_prefix("data/DATA/") {
+            if !rest.is_empty() {
+                let dest = restore_root.join("DATA").join(rest);
+                if entry.header().entry_type().is_dir() {
+                    std::fs::create_dir_all(&dest)?;
+                } else {
+                    if let Some(parent) = dest.parent() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                    let mut out = File::create(&dest)?;
+                    std::io::copy(&mut entry, &mut out)?;
+                    out.sync_all().ok();
+                    restored_data_files += 1;
+                }
+            }
         }
     }
 
     if found_sys {
+        validate_nested_restore_archive(&extracted_sys)?;
         let output = tokio::process::Command::new("tar")
             .args(["--numeric-owner", "--xattrs", "--acls", "-xzf"])
             .arg(&extracted_sys)
-            .args(["-C", "/"])
+            .args(["-C"])
+            .arg(&restore_root)
             .output()
             .await
             .map_err(|e| {
@@ -2075,11 +2269,14 @@ pub async fn restore_system_snapshot(
 
     let mut docker_volumes_restored = false;
     if found_docker_vol {
-        std::fs::create_dir_all("/var/lib/docker/volumes")?;
+        validate_nested_restore_archive(&extracted_docker_vol)?;
+        let docker_volumes_dir = restore_root.join("var/lib/docker/volumes");
+        std::fs::create_dir_all(&docker_volumes_dir)?;
         let output = tokio::process::Command::new("tar")
             .args(["--numeric-owner", "-xzf"])
             .arg(&extracted_docker_vol)
-            .args(["-C", "/var/lib/docker/volumes"])
+            .args(["-C"])
+            .arg(&docker_volumes_dir)
             .output()
             .await
             .map_err(|e| {
@@ -2159,9 +2356,14 @@ fi
         packages_reinstalled = out.status.success();
     }
 
-    if !found_sys && restored_configs.is_empty() && restored_user_files == 0 && !found_docker_vol {
+    if !found_sys
+        && restored_configs.is_empty()
+        && restored_user_files == 0
+        && restored_data_files == 0
+        && !found_docker_vol
+    {
         return Err(AppError::bad_request(
-            "archive does not contain system, config, users or Docker volume data",
+            "archive does not contain system, config, users, /DATA or Docker volume data",
         ));
     }
 
@@ -2169,6 +2371,8 @@ fi
         "systemRestored": found_sys,
         "configsRestored": restored_configs,
         "userFilesRestored": restored_user_files,
+        "dataRestored": restored_data_files > 0,
+        "dataFilesRestored": restored_data_files,
         "dockerVolumesRestored": docker_volumes_restored,
         "extractedDatabaseDumps": extracted_db_files,
         "databasesImported": databases_imported,
@@ -2759,6 +2963,186 @@ mod tests {
         assert!(result.is_err());
     }
 
+    #[test]
+    fn nested_restore_archive_rejects_traversal_and_links_in_staging() {
+        let dir = tempfile::tempdir().unwrap();
+        let traversal = dir.path().join("nested-traversal.tar.gz");
+        write_restore_fixture(
+            &traversal,
+            &[("../escape", b"bad", tar::EntryType::Regular)],
+        );
+        assert!(validate_nested_restore_archive(&traversal).is_err());
+
+        let symlink = dir.path().join("nested-symlink.tar.gz");
+        write_restore_fixture(&symlink, &[("link", b"target", tar::EntryType::Symlink)]);
+        assert!(validate_nested_restore_archive(&symlink).is_err());
+    }
+
+    fn build_system_restore_archive(
+        dir: &Path,
+        system_entries: &[(&str, &[u8], tar::EntryType)],
+    ) -> PathBuf {
+        let system_tar = dir.join("server-fixture.tar.gz");
+        let file = File::create(&system_tar).unwrap();
+        let encoder = GzEncoder::new(file, Compression::fast());
+        let mut tar = tar::Builder::new(encoder);
+        for (path, bytes, kind) in system_entries {
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(*kind);
+            header.set_size(bytes.len() as u64);
+            header.set_mode(0o600);
+            header.set_cksum();
+            if *kind == tar::EntryType::Symlink {
+                header
+                    .set_link_name(std::str::from_utf8(bytes).unwrap())
+                    .unwrap();
+                tar.append(&header, std::io::empty()).unwrap();
+            } else {
+                tar.append_data(&mut header, *path, *bytes).unwrap();
+            }
+        }
+        let encoder = tar.into_inner().unwrap();
+        encoder.finish().unwrap();
+        let system_bytes = std::fs::read(&system_tar).unwrap();
+        let manifest = serde_json::to_vec(&Manifest {
+            scopes: vec!["system".into()],
+            ..serde_json::from_slice::<Manifest>(&restore_manifest(vec![fixture_manifest_entry(
+                "system/server.tar.gz",
+                &system_bytes,
+            )]))
+            .unwrap()
+        })
+        .unwrap();
+        let archive_path = dir.join("rollback-fixture.tar.gz");
+        write_restore_fixture(
+            &archive_path,
+            &[
+                (
+                    "system/server.tar.gz",
+                    &system_bytes,
+                    tar::EntryType::Regular,
+                ),
+                ("manifest.json", &manifest, tar::EntryType::Regular),
+            ],
+        );
+        archive_path
+    }
+
+    #[tokio::test]
+    async fn full_restore_rejects_nested_symlink_entries_before_extraction() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = test_cfg(dir.path());
+        cfg.ensure_dirs().unwrap();
+        let archive = build_system_restore_archive(
+            dir.path(),
+            &[("link", b"../../outside", tar::EntryType::Symlink)],
+        );
+        assert_eq!(verify(&archive).await.unwrap()["ok"], true);
+        let staging_root = dir.path().join("restore-root");
+        let result = restore_system_snapshot(
+            &cfg,
+            &archive,
+            FullRestoreOptions {
+                staging_root: Some(staging_root.clone()),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert!(result.is_err());
+        let staging_entries = std::fs::read_dir(&staging_root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            staging_entries,
+            vec![std::ffi::OsString::from(".rast-restore-tmp")]
+        );
+        assert!(!dir.path().join("outside").exists());
+    }
+
+    #[test]
+    fn outer_restore_entries_reject_links_and_special_files() {
+        assert!(!is_safe_restore_entry(tar::EntryType::Symlink));
+        assert!(!is_safe_restore_entry(tar::EntryType::hard_link()));
+        assert!(!is_safe_restore_entry(tar::EntryType::Fifo));
+        assert!(is_safe_restore_entry(tar::EntryType::Regular));
+        assert!(is_safe_restore_entry(tar::EntryType::Directory));
+    }
+
+    #[tokio::test]
+    async fn full_system_restore_extracts_only_to_explicit_staging_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = test_cfg(dir.path());
+        cfg.ensure_dirs().unwrap();
+
+        let source = dir.path().join("source");
+        std::fs::create_dir_all(source.join("etc/casaos")).unwrap();
+        std::fs::create_dir_all(source.join("etc/samba")).unwrap();
+        std::fs::create_dir_all(source.join("var/lib/casaos")).unwrap();
+        std::fs::write(source.join("etc/casaos/config.toml"), b"casaos-staged").unwrap();
+        std::fs::write(source.join("etc/samba/smb.casa.conf"), b"smb-staged").unwrap();
+        std::fs::write(source.join("var/lib/casaos/state.db"), b"state-staged").unwrap();
+
+        let system_tar = dir.path().join("server.tar.gz");
+        let tar_file = File::create(&system_tar).unwrap();
+        let encoder = GzEncoder::new(tar_file, Compression::fast());
+        let mut inner = tar::Builder::new(encoder);
+        inner.append_dir_all(".", &source).unwrap();
+        let encoder = inner.into_inner().unwrap();
+        encoder.finish().unwrap();
+        let system_bytes = std::fs::read(&system_tar).unwrap();
+
+        let entries = vec![fixture_manifest_entry(
+            "system/server.tar.gz",
+            &system_bytes,
+        )];
+        let manifest_bytes = serde_json::to_vec(&Manifest {
+            scopes: vec!["system".into()],
+            ..serde_json::from_slice::<Manifest>(&restore_manifest(entries)).unwrap()
+        })
+        .unwrap();
+        let archive_path = dir.path().join("rollback.tar.gz");
+        write_restore_fixture(
+            &archive_path,
+            &[
+                (
+                    "system/server.tar.gz",
+                    &system_bytes,
+                    tar::EntryType::Regular,
+                ),
+                ("manifest.json", &manifest_bytes, tar::EntryType::Regular),
+            ],
+        );
+
+        let staging_root = dir.path().join("restore-root");
+        let database_staging_dir = staging_root.join("var/lib/rast/restored-databases");
+        let outcome = restore_system_snapshot(
+            &cfg,
+            &archive_path,
+            FullRestoreOptions {
+                staging_root: Some(staging_root.clone()),
+                database_staging_dir: Some(database_staging_dir),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(outcome["systemRestored"], true);
+        assert_eq!(
+            std::fs::read(staging_root.join("etc/casaos/config.toml")).unwrap(),
+            b"casaos-staged"
+        );
+        assert_eq!(
+            std::fs::read(staging_root.join("etc/samba/smb.casa.conf")).unwrap(),
+            b"smb-staged"
+        );
+        assert_eq!(
+            std::fs::read(staging_root.join("var/lib/casaos/state.db")).unwrap(),
+            b"state-staged"
+        );
+    }
+
     #[tokio::test]
     async fn verify_rejects_archive_entries_missing_from_manifest() {
         let dir = tempfile::tempdir().unwrap();
@@ -2799,5 +3183,294 @@ mod tests {
         assert_eq!(restored["restored"], true);
         // The lock is released after the restore finished.
         assert!(db::InstanceLock::try_acquire(&cfg).unwrap().is_some());
+    }
+
+    fn build_outer_restore_archive_with_special_entry(
+        archive_path: &Path,
+        special_path: &str,
+        entry_type: tar::EntryType,
+    ) {
+        let valid_cfg = b"bind = \"127.0.0.1:8080\"\n";
+        let manifest_bytes = serde_json::to_vec(&Manifest {
+            format: BACKUP_FORMAT,
+            app: crate::NAME.to_string(),
+            app_version: crate::VERSION.to_string(),
+            schema_version: db::embedded_schema_version(),
+            created_at: 1,
+            hostname: "fixture".into(),
+            scopes: vec!["config".into()],
+            note: String::new(),
+            entries: vec![
+                fixture_manifest_entry("config/rast.toml", valid_cfg),
+                fixture_manifest_entry(special_path, b""),
+            ],
+        })
+        .unwrap();
+
+        let file = File::create(archive_path).unwrap();
+        let encoder = GzEncoder::new(file, Compression::fast());
+        let mut tar = tar::Builder::new(encoder);
+
+        let mut cfg_header = tar::Header::new_gnu();
+        cfg_header.set_entry_type(tar::EntryType::Regular);
+        cfg_header.set_size(valid_cfg.len() as u64);
+        cfg_header.set_mode(0o600);
+        cfg_header.set_cksum();
+        tar.append_data(&mut cfg_header, "config/rast.toml", &valid_cfg[..])
+            .unwrap();
+
+        let mut special_header = tar::Header::new_gnu();
+        special_header.set_entry_type(entry_type);
+        special_header.set_size(0);
+        special_header.set_mode(0o600);
+        if entry_type == tar::EntryType::Symlink {
+            special_header.set_link_name("../../outside").unwrap();
+        }
+        special_header.set_cksum();
+        tar.append_data(&mut special_header, special_path, std::io::empty())
+            .unwrap();
+
+        let mut manifest_header = tar::Header::new_gnu();
+        manifest_header.set_entry_type(tar::EntryType::Regular);
+        manifest_header.set_size(manifest_bytes.len() as u64);
+        manifest_header.set_mode(0o600);
+        manifest_header.set_cksum();
+        tar.append_data(&mut manifest_header, "manifest.json", &manifest_bytes[..])
+            .unwrap();
+
+        let encoder = tar.into_inner().unwrap();
+        encoder.finish().unwrap();
+    }
+
+    #[tokio::test]
+    async fn full_restore_rejects_outer_symlink_and_special_file_before_extraction() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = test_cfg(dir.path());
+        cfg.ensure_dirs().unwrap();
+
+        for (name, special_path, kind) in [
+            (
+                "outer-symlink.tar.gz",
+                "config/evil-link",
+                tar::EntryType::Symlink,
+            ),
+            ("outer-fifo.tar.gz", "config/evil-fifo", tar::EntryType::Fifo),
+        ] {
+            let archive = dir.path().join(name);
+            build_outer_restore_archive_with_special_entry(&archive, special_path, kind);
+            assert_eq!(verify(&archive).await.unwrap()["ok"], true);
+
+            let staging_root = dir.path().join(format!("staging-{name}"));
+            let err = restore_system_snapshot(
+                &cfg,
+                &archive,
+                FullRestoreOptions {
+                    staging_root: Some(staging_root.clone()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("rejects links and special files"),
+                "unexpected error for {name}: {err}"
+            );
+            assert!(
+                !staging_root.join("etc/rast/rast.toml").exists(),
+                "earlier valid entry must not be written when outer archive fails validation"
+            );
+        }
+    }
+
+    fn distinct_fs_tempdir(source: &Path) -> tempfile::TempDir {
+        let source_dev = std::fs::metadata(source).unwrap().dev();
+        let tmp_dir = tempfile::tempdir().unwrap();
+        if std::fs::metadata(tmp_dir.path()).unwrap().dev() != source_dev {
+            return tmp_dir;
+        }
+        drop(tmp_dir);
+        tempfile::tempdir_in("/dev/shm").unwrap()
+    }
+
+    #[tokio::test]
+    async fn synthetic_data_helper_backup_verify_dry_run_and_staged_restore() {
+        let source = tempfile::tempdir().unwrap();
+        let synthetic_data = source.path().join("DATA");
+        std::fs::create_dir_all(synthetic_data.join("AppData/alist")).unwrap();
+        std::fs::create_dir_all(synthetic_data.join("AppData/cloudflared")).unwrap();
+        std::fs::create_dir_all(synthetic_data.join("Documents")).unwrap();
+        std::fs::write(
+            synthetic_data.join("AppData/alist/config.json"),
+            br#"{"port":5244}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            synthetic_data.join("AppData/cloudflared/tunnel.json"),
+            br#"{"tunnel":"synthetic-only"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            synthetic_data.join("Documents/notes.txt"),
+            b"synthetic staged /DATA fixture",
+        )
+        .unwrap();
+
+        let helper_out = distinct_fs_tempdir(&synthetic_data);
+        let helper_info = crate::host_storage::daemon::create_data_archive(
+            &synthetic_data,
+            helper_out.path(),
+            "rast-data-synthetic.tar.gz",
+        )
+        .unwrap();
+        assert_eq!(helper_info.entries, 3);
+
+        let work = tempfile::tempdir().unwrap();
+        let cfg = test_cfg(work.path());
+        cfg.ensure_dirs().unwrap();
+        let backup_archive = work.path().join("rast-synthetic-data.tar.gz");
+        let created_at = 1_700_000_000_000i64;
+        {
+            let file = File::create(&backup_archive).unwrap();
+            let encoder = GzEncoder::new(file, Compression::fast());
+            let mut builder = tar::Builder::new(encoder);
+            let mut entries = Vec::new();
+            import_data_archive(
+                &mut builder,
+                &mut entries,
+                Path::new(&helper_info.path),
+                created_at,
+            )
+            .unwrap();
+
+            let manifest_bytes = serde_json::to_vec_pretty(&Manifest {
+                format: BACKUP_FORMAT,
+                app: crate::NAME.to_string(),
+                app_version: crate::VERSION.to_string(),
+                schema_version: db::embedded_schema_version(),
+                created_at,
+                hostname: "synthetic-staging".into(),
+                scopes: vec!["data".into()],
+                note: "synthetic /DATA helper drill".into(),
+                entries,
+            })
+            .unwrap();
+            let mut header = tar::Header::new_gnu();
+            header.set_size(manifest_bytes.len() as u64);
+            header.set_mode(0o600);
+            header.set_mtime((created_at / 1000) as u64);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, "manifest.json", manifest_bytes.as_slice())
+                .unwrap();
+
+            let encoder = builder.into_inner().unwrap();
+            encoder.finish().unwrap();
+        }
+
+        let verification = verify(&backup_archive).await.unwrap();
+        assert_eq!(
+            verification["ok"], true,
+            "verify failed for synthetic /DATA archive: {verification}"
+        );
+        assert_eq!(verification["checks"]["checksums"], true);
+
+        let dry_run = test_restore(&backup_archive).await.unwrap();
+        assert_eq!(
+            dry_run["ok"], true,
+            "dry-run restore failed for synthetic /DATA archive: {dry_run}"
+        );
+        let data_step = dry_run["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|step| step["id"] == "data")
+            .expect("data dry-run step");
+        assert_eq!(data_step["ok"], true);
+
+        let staging_root = work.path().join("staged-restore");
+        let staged = restore_system_snapshot(
+            &cfg,
+            &backup_archive,
+            FullRestoreOptions {
+                staging_root: Some(staging_root.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(staged["dataRestored"], true);
+        assert_eq!(staged["dataFilesRestored"], 3);
+        assert_eq!(
+            std::fs::read(staging_root.join("DATA/AppData/alist/config.json")).unwrap(),
+            br#"{"port":5244}"#
+        );
+        assert_eq!(
+            std::fs::read(staging_root.join("DATA/AppData/cloudflared/tunnel.json")).unwrap(),
+            br#"{"tunnel":"synthetic-only"}"#
+        );
+        assert_eq!(
+            std::fs::read(staging_root.join("DATA/Documents/notes.txt")).unwrap(),
+            b"synthetic staged /DATA fixture"
+        );
+    }
+
+    #[tokio::test]
+    async fn synthetic_data_tamper_is_rejected_by_verify_and_dry_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let bad_payload = b"tampered-data-file";
+        let manifest_data = serde_json::to_vec(&json!({
+            "format": 1,
+            "scope": "data",
+            "source": "/DATA",
+            "entries": [{
+                "path": "DATA/AppData/alist/config.json",
+                "size": bad_payload.len(),
+                "sha256": sha256_bytes(b"original-data-file"),
+            }]
+        }))
+        .unwrap();
+        let manifest_bytes = serde_json::to_vec(&Manifest {
+            format: BACKUP_FORMAT,
+            app: crate::NAME.to_string(),
+            app_version: crate::VERSION.to_string(),
+            schema_version: db::embedded_schema_version(),
+            created_at: 1,
+            hostname: "fixture".into(),
+            scopes: vec!["data".into()],
+            note: String::new(),
+            entries: vec![
+                fixture_manifest_entry("manifest-data.json", &manifest_data),
+                fixture_manifest_entry("data/DATA/AppData/alist/config.json", bad_payload),
+            ],
+        })
+        .unwrap();
+        let tampered = dir.path().join("tampered-data.tar.gz");
+        write_restore_fixture(
+            &tampered,
+            &[
+                (
+                    "manifest-data.json",
+                    &manifest_data,
+                    tar::EntryType::Regular,
+                ),
+                (
+                    "data/DATA/AppData/alist/config.json",
+                    bad_payload,
+                    tar::EntryType::Regular,
+                ),
+                ("manifest.json", &manifest_bytes, tar::EntryType::Regular),
+            ],
+        );
+
+        assert_eq!(verify(&tampered).await.unwrap()["ok"], true);
+        let dry_run = test_restore(&tampered).await.unwrap();
+        assert_eq!(dry_run["ok"], false);
+        let data_step = dry_run["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|step| step["id"] == "data")
+            .unwrap();
+        assert_eq!(data_step["ok"], false);
     }
 }
