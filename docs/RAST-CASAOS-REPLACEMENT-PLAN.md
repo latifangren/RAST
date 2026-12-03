@@ -233,6 +233,11 @@ Dokumen ini menjadi roadmap teknis untuk mengembangkan fork **`dev-rastplus`** a
 **Dependensi:** Phase 3, Phase 4.
 
 ### Checklist Implementasi
+- [x] **Static dan unit review jalur adopsi:** API, report/readiness, guardrails, dan tes terkait ditinjau; perubahan tidak mengambil alih lifecycle container secara otomatis.
+- [ ] **Persiapan sebelum validasi host:** inventaris snapshot (container aktif, Compose project, env, mount, share SMB) dan backup `/DATA/AppData` serta Compose files secara read-only.
+- [ ] **Validasi live read-only:** audit `GET /api/admin/storage/casaos` terhadap mount `/DATA` dan container berjalan, tanpa mengubah layanan.
+- [ ] **Uji adopsi aman yang disetujui:** validasi positif mount non-`/DATA`; uji impor metadata app tanpa lifecycle handover; catat bukti dan cara membatalkan setiap langkah.
+- [ ] **Verifikasi autostart dan SMB:** hanya setelah rencana perubahan spesifik dan window pemeliharaan disetujui; jangan ubah Samba/CasaOS live tanpa otorisasi.
 - [ ] **Guardrails Migrasi Wajib (Pre-Adoption Safeguards):**
   - **Inventory & Backup Dulu:** Buat snapshot inventaris (container aktif, Compose project, env, mount, share SMB) serta backup `/DATA/AppData` & Compose files sebelum perubahan apa pun dijalankan.
   - **Preview Diff Sebelum Eksekusi:** Tampilkan pratinjau perubahan Compose/volume/port/mount ke admin sebelum konfirmasi adopsi.
@@ -269,7 +274,12 @@ Dokumen ini menjadi roadmap teknis untuk mengembangkan fork **`dev-rastplus`** a
 **Dependensi:** Phase 4, Phase 5.
 
 ### Checklist Implementasi
-- [ ] **Status Saat Ini:** Scope `data` tetap nonaktif; jalur arsip streaming dan perbandingan manifest/isi sudah memiliki tes sementara, tetapi integrasi dengan helper terpasang dan restore `/DATA` belum diuji pada staging. Gate `backup-verified` sengaja selalu `false`. Gate rollback tetap `false` sampai artefak rollback teruji tersedia.
+- [x] **Uji restore filesystem sintetis di staging terisolasi:** `restore_system_snapshot` mengekstrak arsip sintetis ke root staging kosong; konfigurasi CasaOS/Samba dan file state diperiksa di root tersebut, tanpa menulis ke `/` atau `/DATA` live.
+- [x] **Perkuat validasi arsip restore:** verifikasi hash arsip, penolakan path traversal, dan penolakan link/berkas khusus pada arsip tar bersarang diuji dengan fixture. Restore staging membatasi dump database dan berkas sementara ke root staging.
+- [x] **Verifikasi kode lokal:** `cargo check --tests`, 15 tes backup, Clippy tanpa warning, `cargo test --lib` (699 lulus, 5 diabaikan), dan `git diff --check` lulus.
+- [ ] **Lengkapi cakupan uji arsip luar:** tambahkan tes integrasi full-restore untuk link/berkas khusus di arsip terluar; saat ini validasi tersebut ada di kode tetapi belum dibuktikan oleh tes integrasi.
+- [ ] **Uji helper `/DATA` di staging sintetis:** buat fixture dan jalankan alur backup, manifest, verifikasi, lalu dry-run restore ke staging terisolasi. Jangan gunakan `/DATA` live atau mengaktifkan helper terhadap host.
+- [ ] **Status Gate:** Scope `data` tetap nonaktif dan di luar `SCOPES`; gate `backup-verified` dan gate rollback tetap tertutup sampai bukti backup `/DATA` dan rollback CasaOS tersedia.
 - [ ] **Perluas Backup Engine (`src/backup/mod.rs`):**
   - Tambahkan scope baru `"data"` (atau `"casa_data"` yang dipetakan sesuai query `scope LIKE '%"data"%'` pada `casaos::removal_readiness`) untuk mem-backup:
     - `/DATA/AppData` (atau daftar bind-mount direktori app teradopsi) dan file Compose/konfigurasi app.
@@ -297,6 +307,8 @@ Dokumen ini menjadi roadmap teknis untuk mengembangkan fork **`dev-rastplus`** a
 **Dependensi:** Phase 5, Phase 6.
 
 ### Checklist Implementasi
+- [ ] **Gate sebelum cutover:** bukti Phase 5 dan Phase 6 ditautkan dalam change record; semua gate `removal-readiness` lulus; backup `/DATA` dan rollback CasaOS sudah diuji end-to-end di staging.
+- [ ] **Persetujuan dan jadwal:** rencana perubahan, dampak layanan, cara rollback, serta window pemeliharaan disetujui sebelum perubahan host.
 - [ ] **Pre-Cutover Checklist (`GET /api/admin/storage/casaos/removal-readiness`):**
   - Semua gate bernilai `satisfied: true` (backup `/DATA` terverifikasi, snapshot rollback ada, semua mount non-`/DATA` sudah diadopsi, semua app yang dipakai sudah diimpor & handover autostart, tidak ada port conflict).
 - [ ] **Cutover Bertahap (Reversible Dulu sebelum Remove):**
