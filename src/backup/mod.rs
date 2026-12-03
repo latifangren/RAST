@@ -3486,6 +3486,8 @@ mod tests {
         }
     }
 
+    // These helper integration fixtures require a separate Linux tmpfs.
+    #[cfg(target_os = "linux")]
     fn distinct_fs_tempdir(source: &Path) -> tempfile::TempDir {
         let source_dev = std::fs::metadata(source).unwrap().dev();
         let tmp_dir = tempfile::tempdir().unwrap();
@@ -3496,6 +3498,7 @@ mod tests {
         tempfile::tempdir_in("/dev/shm").unwrap()
     }
 
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn synthetic_data_helper_backup_verify_dry_run_and_staged_restore() {
         let source = tempfile::tempdir().unwrap();
@@ -3678,6 +3681,7 @@ mod tests {
         assert_eq!(data_step["ok"], false);
     }
 
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn synthetic_data_excludes_skip_excluded_paths_and_surface_in_dry_run() {
         let dir = tempfile::tempdir().unwrap();

@@ -102,6 +102,7 @@ pub fn validate_mount_options(options: &[String]) -> Result<Vec<String>, String>
 /// `mount(2)` flags for a request. `noexec`, `nosuid` and `nodev` are always
 /// set; `read_only` adds `MS_RDONLY`; validated options add `MS_NOATIME` /
 /// `MS_RELATIME`.
+#[cfg(target_os = "linux")]
 pub fn mount_flags(read_only: bool, options: &[String]) -> libc::c_ulong {
     let mut flags: libc::c_ulong =
         (libc::MS_NOEXEC | libc::MS_NOSUID | libc::MS_NODEV) as libc::c_ulong;
@@ -119,7 +120,7 @@ pub fn mount_flags(read_only: bool, options: &[String]) -> libc::c_ulong {
 }
 
 /// Human-readable flags for the API preview and the audit trail. Mirrors
-/// [`mount_flags`] without calling the kernel.
+/// the Linux kernel flags without calling the kernel.
 pub fn describe_flags(read_only: bool, options: &[String]) -> Vec<String> {
     let mut out = vec![
         "noexec".to_string(),
@@ -361,6 +362,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn flags_are_data_safe_by_default() {
         let flags = mount_flags(true, &[]);

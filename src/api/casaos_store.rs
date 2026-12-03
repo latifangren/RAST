@@ -472,14 +472,20 @@ async fn custom_install_app(
 }
 
 /// Open through directory descriptors so renamed paths/symlinks cannot turn
-/// adoption into arbitrary file reads. This is Linux-only, like host storage.
+/// adoption into arbitrary file reads. Use the open directory descriptors
+/// directly so this check does not require procfs.
 fn read_adoption_source(
     root: &FsPath,
     app: &str,
 ) -> AppResult<(String, String, std::path::PathBuf)> {
     use std::{
-        io::Read,
-        os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
+        ffi::CString,
+        fs::{File, OpenOptions},
+        io::{self, Read},
+        os::{
+            fd::{AsRawFd, FromRawFd},
+            unix::fs::OpenOptionsExt,
+        },
     };
     if app.is_empty()
         || app.len() > 128
@@ -490,25 +496,32 @@ fn read_adoption_source(
     {
         return Err(AppError::bad_request("invalid CasaOS application name"));
     }
-    let open_dir = |path: &FsPath| {
-        std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
-            .open(path)
+    let open_child = |dir: &File, name: &str, flags| -> io::Result<File> {
+        let name = CString::new(name)?;
+        // SAFETY: the caller supplies one validated component (or a literal),
+        // `dir` keeps its descriptor open, and these flags cannot create a file.
+        let fd = unsafe {
+            libc::openat(
+                dir.as_raw_fd(),
+                name.as_ptr(),
+                flags | libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: a successful openat transfers ownership of a new descriptor.
+        Ok(unsafe { File::from_raw_fd(fd) })
     };
-    let base = open_dir(root).map_err(|_| AppError::NotFound("CasaOS AppData root unavailable"))?;
-    let dir = open_dir(
-        &std::path::PathBuf::from(format!("/proc/self/fd/{}", base.as_raw_fd())).join(app),
-    )
-    .map_err(|_| AppError::NotFound("CasaOS application directory unavailable"))?;
+    let base = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+        .open(root)
+        .map_err(|_| AppError::NotFound("CasaOS AppData root unavailable"))?;
+    let dir = open_child(&base, app, libc::O_DIRECTORY)
+        .map_err(|_| AppError::NotFound("CasaOS application directory unavailable"))?;
     let read = |name: &str| -> AppResult<Option<String>> {
-        let path =
-            std::path::PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd())).join(name);
-        let file = match std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(path)
-        {
+        let file = match open_child(&dir, name, libc::O_NONBLOCK) {
             Ok(file) => file,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(_) => {

@@ -44,8 +44,12 @@ installer, no launchd service and no `rast update` for macOS yet.
   seccomp and Landlock, which exist only on Linux, so on macOS RAST refuses
   to run them rather than run package code unconfined. Imported GitHub
   packages are refused with an explanation.
-* Everything else (File Station, accounts, Control Panel, Resource Monitor,
-  backups) uses the same code as on Linux.
+* The privileged storage helper (host filesystem mounts, disk formatting,
+  partition changes, and applying host Samba configuration) runs only on Linux.
+  CasaOS replacement and migration target Linux; the macOS CI job checks
+  the userspace preview, not a native storage or migration deployment.
+* File Station, accounts, Control Panel, Resource Monitor, and backups use
+  the same core code as on Linux.
 
 ### glibc baseline of the release binaries
 

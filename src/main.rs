@@ -602,6 +602,15 @@ async fn terminal_command(
     Ok(ExitCode::SUCCESS)
 }
 
+#[cfg(not(target_os = "linux"))]
+async fn storage_command(
+    _cfg: &Config,
+    _cmd: StorageCommand,
+) -> Result<ExitCode, Box<dyn std::error::Error>> {
+    Err("the privileged storage helper is supported only on Linux".into())
+}
+
+#[cfg(target_os = "linux")]
 async fn storage_command(
     cfg: &Config,
     cmd: StorageCommand,

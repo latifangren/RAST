@@ -2478,10 +2478,12 @@ pub(crate) fn cleanup_detached_casa_app(state: &AppState, slug: &str) -> std::io
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error),
     };
-    let fd = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
     let mut first_error = None;
-    for file in [".env", "compose.yaml"] {
-        if let Err(error) = std::fs::remove_file(fd.join(file)) {
+    for file in [c".env", c"compose.yaml"] {
+        // SAFETY: `dir` owns the open descriptor and `file` is one literal
+        // child name. Flags 0 unlink only the entry, never its symlink target.
+        if unsafe { libc::unlinkat(dir.as_raw_fd(), file.as_ptr(), 0) } != 0 {
+            let error = io::Error::last_os_error();
             if error.kind() != io::ErrorKind::NotFound {
                 first_error.get_or_insert(error);
             }

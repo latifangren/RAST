@@ -4,7 +4,8 @@
 //! Implements Tahap 0 (read-only inventory), Tahap 1 (read-only Host Files),
 //! the Tahap 2 write path on admin-approved data roots, and Tahap 3
 //! (mount/unmount of existing filesystems via the privileged helper in
-//! [`daemon`], journalled in `storage_operations` and driven by [`jobs`]).
+//! the Linux-only `daemon` module, journalled in `storage_operations` and
+//! driven by [`jobs`]).
 //! Tahap 4 (format / partition-create / partition-delete as confirmed jobs)
 //! and Tahap 5 (CasaOS report) live here too, as does the host trash
 //! (proposal §7): trashing is a same-volume rename into `.rast-trash`.
@@ -29,6 +30,7 @@
 
 pub mod casaos;
 pub mod client;
+#[cfg(target_os = "linux")]
 pub mod daemon;
 pub mod extract;
 pub mod jobs;
