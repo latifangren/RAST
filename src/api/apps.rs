@@ -332,11 +332,15 @@ pub async fn list_apps(
 
     // One worker call refreshes every status (grouped by Compose project).
     let (containers_by_project, docker_ok, docker_reason) = probe_all_containers(&state).await;
+    let project_overrides = load_all_project_overrides(&state.db).await;
 
     let mut items = Vec::with_capacity(rows.len());
     for row in &rows {
         let app = AppRecord::from_row(row);
-        let project = format!("rast-{}", app.slug);
+        let project = project_overrides
+            .get(&app.id)
+            .cloned()
+            .unwrap_or_else(|| format!("rast-{}", app.slug));
         let grouped = containers_by_project.get(&project);
         let refreshed = grouped
             .map(|containers| derive_status(containers, &app.status))
@@ -383,7 +387,9 @@ pub async fn get_app(
 ) -> AppResult<Json<Value>> {
     let access = crate::access::app_surface(&state.db, &state, &user, "applications").await?;
     let app = load_app(&state, &id).await?;
-    let (containers, docker_reason) = probe_app_containers(&state, &app.slug).await;
+    let worker_override = load_app_worker_override(&state.db, &app.id).await;
+    let (containers, docker_reason) =
+        probe_app_containers(&state, &app.slug, &worker_override).await;
     let status = derive_status(&containers, &app.status);
     // The Compose document may contain inline values an administrator typed
     // (e.g. a literal API key); F2 also hides environment values and deployment
@@ -604,10 +610,13 @@ pub async fn redeploy_app(
 
     // Stage and validate; restore the previous files on validation failure so a
     // failed redeploy leaves the running application untouched.
+    let worker_override = load_app_worker_override(&state.db, &app.id).await;
     let previous_compose = app.compose.clone();
     let previous_env = render_env_file(&state.secrets, &app.env).unwrap_or_default();
     write_app_files(&state, &app.slug, &compose_text, &env_file)?;
-    if let Err(error) = validate_compose_via_worker(&state, &app.slug).await {
+    if let Err(error) =
+        validate_compose_via_worker_with_override(&state, &app.slug, &worker_override).await
+    {
         let _ = write_app_files(&state, &app.slug, &previous_compose, &previous_env);
         return Err(error);
     }
@@ -657,14 +666,16 @@ pub async fn app_logs(
     }
     state.docker.ensure_available().await?;
     let app = load_app(&state, &id).await?;
+    let worker_override = load_app_worker_override(&state.db, &app.id).await;
     let tail = crate::api::parse_bounded(query.tail.as_deref(), 200, 2000) as u32;
     let data = state
         .docker
-        .call(
+        .call(apply_worker_override(
             WorkerRequest::new(WorkerOp::Logs)
                 .slug(&app.slug)
                 .tail(tail),
-        )
+            &worker_override,
+        ))
         .await
         .map_err(AppError::from)?;
     Ok(Json(json!({
@@ -865,6 +876,7 @@ struct LogStreamState {
     identity: LogStreamIdentity,
     app_id: String,
     slug: String,
+    worker_override: AppWorkerOverride,
     tail: usize,
     ring: LogRing,
     seeded: bool,
@@ -879,6 +891,7 @@ impl LogStreamState {
         identity: LogStreamIdentity,
         app_id: String,
         slug: String,
+        worker_override: AppWorkerOverride,
         tail: usize,
     ) -> Self {
         // First tick after one full interval: the initial seed is fetched
@@ -894,6 +907,7 @@ impl LogStreamState {
             identity,
             app_id,
             slug,
+            worker_override,
             tail,
             ring: LogRing::new(LOG_STREAM_RING_CAPACITY),
             seeded: false,
@@ -904,7 +918,10 @@ impl LogStreamState {
     }
 
     fn poll_request(&self) -> WorkerRequest {
-        let request = WorkerRequest::new(WorkerOp::ComposeLogsSince).slug(&self.slug);
+        let request = apply_worker_override(
+            WorkerRequest::new(WorkerOp::ComposeLogsSince).slug(&self.slug),
+            &self.worker_override,
+        );
         if self.seeded {
             let request = request.tail(LOG_STREAM_RING_CAPACITY as u32);
             match self.ring.since_secs() {
@@ -967,9 +984,12 @@ impl LogStreamState {
         // Container recreation / rotation: the incremental cursor belongs to
         // the old containers, so reset the client from a fresh tail.
         if self.container_ids != container_ids {
-            let reseed_request = WorkerRequest::new(WorkerOp::ComposeLogsSince)
-                .slug(&self.slug)
-                .tail(self.tail as u32);
+            let reseed_request = apply_worker_override(
+                WorkerRequest::new(WorkerOp::ComposeLogsSince)
+                    .slug(&self.slug)
+                    .tail(self.tail as u32),
+                &self.worker_override,
+            );
             let reseed_lines = match self
                 .docker
                 .call_with_timeout(reseed_request, LOG_STREAM_POLL_TIMEOUT)
@@ -1010,9 +1030,10 @@ fn log_stream(
     identity: LogStreamIdentity,
     app_id: String,
     slug: String,
+    worker_override: AppWorkerOverride,
     tail: usize,
 ) -> impl futures::Stream<Item = Result<Event, Infallible>> {
-    let initial = LogStreamState::new(&state, identity, app_id, slug, tail);
+    let initial = LogStreamState::new(&state, identity, app_id, slug, worker_override, tail);
     futures::stream::unfold(initial, |mut stream_state| async move {
         loop {
             // End the stream when the application is deleted; the admin gets a
@@ -1087,6 +1108,7 @@ pub async fn app_logs_stream(
         return Err(AppError::Unauthorized("authentication required"));
     }
     let app = load_app(&state, &id).await?;
+    let worker_override = load_app_worker_override(&state.db, &app.id).await;
     state.docker.ensure_available().await?;
     let tail = crate::api::parse_bounded(
         query.tail.as_deref(),
@@ -1107,6 +1129,7 @@ pub async fn app_logs_stream(
             identity,
             app.id.clone(),
             app.slug.clone(),
+            worker_override,
             tail,
         ),
         shutdown,
@@ -1168,14 +1191,29 @@ pub async fn delete_app(
     AxumPath(id): AxumPath<String>,
     Query(query): Query<DeleteQuery>,
 ) -> AppResult<Json<Value>> {
-    let app = load_app(&state, &id).await?;
+    let remove_volumes = query.remove_volumes.unwrap_or(false);
+    let worker_override = load_app_worker_override(&state.db, &id).await;
+    delete_managed_app_with_override(&state, &admin, &id, remove_volumes, &worker_override).await
+}
+
+pub(crate) async fn delete_managed_app_with_override(
+    state: &AppState,
+    admin: &AdminUser,
+    id: &str,
+    remove_volumes: bool,
+    worker_override: &AppWorkerOverride,
+) -> AppResult<Json<Value>> {
+    let app = load_app(state, id).await?;
     state.docker.ensure_available().await?;
 
     // `down` never removes volumes; a missing compose file simply means the app
     // was never deployed, which is not an error for deletion.
     let down = state
         .docker
-        .call(WorkerRequest::new(WorkerOp::ComposeDown).slug(&app.slug))
+        .call(apply_worker_override(
+            WorkerRequest::new(WorkerOp::ComposeDown).slug(&app.slug),
+            worker_override,
+        ))
         .await;
     let mut warnings: Vec<String> = Vec::new();
     if let Err(error) = down {
@@ -1187,12 +1225,14 @@ pub async fn delete_app(
         }
     }
 
-    let remove_volumes = query.remove_volumes.unwrap_or(false);
     let mut removed_volumes: Vec<String> = Vec::new();
     if remove_volumes {
         match state
             .docker
-            .call(WorkerRequest::new(WorkerOp::RemoveVolumes).slug(&app.slug))
+            .call(apply_worker_override(
+                WorkerRequest::new(WorkerOp::RemoveVolumes).slug(&app.slug),
+                worker_override,
+            ))
             .await
         {
             Ok(data) => {
@@ -1215,7 +1255,7 @@ pub async fn delete_app(
         .bind(&app.id)
         .execute(&state.db)
         .await?;
-    remove_app_dir(&state, &app.slug, remove_volumes);
+    remove_app_dir(state, &app.slug, remove_volumes);
     state.docker.request_reconcile();
     // Keep the audit trail readable even after the app row is gone.
     audit::record_with_events(
@@ -1552,7 +1592,11 @@ async fn run_app_job(
         return Err(error);
     }
 
-    let request = WorkerRequest::new(action.worker_op()).slug(&slug);
+    let worker_override = load_app_worker_override(&state.db, &app_id).await;
+    let request = apply_worker_override(
+        WorkerRequest::new(action.worker_op()).slug(&slug),
+        &worker_override,
+    );
     let outcome = state.docker.call(request).await;
     ctx.progress(2, 3, "applying").await;
 
@@ -2132,14 +2176,22 @@ async fn probe_all_containers(state: &AppState) -> (ProjectContainers, bool, Opt
     }
 }
 
-async fn probe_app_containers(state: &AppState, slug: &str) -> (Vec<Value>, Option<String>) {
+async fn probe_app_containers(
+    state: &AppState,
+    slug: &str,
+    worker_override: &AppWorkerOverride,
+) -> (Vec<Value>, Option<String>) {
     if !state.docker.enabled {
         return (
             Vec::new(),
             Some("Docker integration is disabled (RAST_DOCKER_ENABLED=false)".to_string()),
         );
     }
-    match state.docker.app_containers(slug).await {
+    let request = apply_worker_override(
+        WorkerRequest::new(WorkerOp::AppContainers).slug(slug),
+        worker_override,
+    );
+    match state.docker.call(request).await {
         Ok(data) => (
             data.get("items")
                 .and_then(Value::as_array)
@@ -2241,9 +2293,20 @@ fn collect_volumes(containers: &[Value]) -> Vec<Value> {
 }
 
 async fn validate_compose_via_worker(state: &AppState, slug: &str) -> AppResult<()> {
+    validate_compose_via_worker_with_override(state, slug, &AppWorkerOverride::default()).await
+}
+
+async fn validate_compose_via_worker_with_override(
+    state: &AppState,
+    slug: &str,
+    worker_override: &AppWorkerOverride,
+) -> AppResult<()> {
     match state
         .docker
-        .call(WorkerRequest::new(WorkerOp::ComposeValidate).slug(slug))
+        .call(apply_worker_override(
+            WorkerRequest::new(WorkerOp::ComposeValidate).slug(slug),
+            worker_override,
+        ))
         .await
     {
         Ok(_) => Ok(()),
@@ -2252,6 +2315,183 @@ async fn validate_compose_via_worker(state: &AppState, slug: &str) -> AppResult<
         ))),
         Err(other) => Err(other.into()),
     }
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct AppWorkerOverride {
+    pub project: Option<String>,
+    pub policy: Option<compose::ComposePolicy>,
+}
+
+pub(crate) fn apply_worker_override(
+    mut req: WorkerRequest,
+    ov: &AppWorkerOverride,
+) -> WorkerRequest {
+    if let Some(ref project) = ov.project {
+        req = req.project(project.clone());
+    }
+    if let Some(ref policy) = ov.policy {
+        req = req.policy(policy.clone());
+    }
+    req
+}
+
+pub(crate) async fn load_app_worker_override(
+    db: &sqlx::SqlitePool,
+    app_id: &str,
+) -> AppWorkerOverride {
+    let row = sqlx::query(
+        "SELECT project_name, policy_json FROM casa_app_instances WHERE managed_app_id = ?",
+    )
+    .bind(app_id)
+    .fetch_optional(db)
+    .await
+    .ok()
+    .flatten();
+    let Some(row) = row else {
+        return AppWorkerOverride::default();
+    };
+    let project_name: String = row.get("project_name");
+    let policy_json: String = row.get("policy_json");
+    let policy = serde_json::from_str::<compose::ComposePolicy>(&policy_json).ok();
+    AppWorkerOverride {
+        project: Some(project_name),
+        policy,
+    }
+}
+
+async fn load_all_project_overrides(db: &sqlx::SqlitePool) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    if let Ok(rows) =
+        sqlx::query("SELECT managed_app_id, project_name FROM casa_app_instances")
+            .fetch_all(db)
+            .await
+    {
+        for row in rows {
+            let app_id: String = row.get("managed_app_id");
+            let project_name: String = row.get("project_name");
+            map.insert(app_id, project_name);
+        }
+    }
+    map
+}
+
+pub(crate) struct StagedCasaApp {
+    pub id: String,
+    pub name: String,
+    pub slug: String,
+    pub compose_text: String,
+    pub env_json: String,
+    pub created_by: i64,
+    pub now: i64,
+}
+
+pub(crate) async fn stage_and_validate_casa_app(
+    state: &AppState,
+    admin: &AdminUser,
+    name: &str,
+    slug_hint: Option<&str>,
+    compose_text: &str,
+    env_entries: &[EnvInput],
+    worker_override: &AppWorkerOverride,
+) -> AppResult<StagedCasaApp> {
+    state.docker.ensure_available().await?;
+    let name = validate_app_name(name)?;
+    let compose_text = compose_text.trim().to_string();
+    if compose_text.len() > MAX_COMPOSE_BYTES {
+        return Err(AppError::bad_request(format!(
+            "compose file is too large (max {MAX_COMPOSE_BYTES} bytes)"
+        )));
+    }
+    let slug = unique_slug(state, slug_hint.unwrap_or(&name)).await?;
+    compose::check_compose_text(&compose_text, &slug).map_err(AppError::bad_request)?;
+    let stored_env = build_stored_env(&state.secrets, env_entries)?;
+    let env_file = render_env_file(&state.secrets, &stored_env)?;
+
+    write_app_files(state, &slug, &compose_text, &env_file)?;
+    if let Err(error) =
+        validate_compose_via_worker_with_override(state, &slug, worker_override).await
+    {
+        remove_app_dir(state, &slug, false);
+        return Err(error);
+    }
+    let env_json = serde_json::to_string(&stored_env)
+        .map_err(|e| AppError::internal(format!("cannot encode environment: {e}")))?;
+    Ok(StagedCasaApp {
+        id: uuid::Uuid::new_v4().to_string(),
+        name,
+        slug,
+        compose_text,
+        env_json,
+        created_by: admin.0.id,
+        now: db::now_ms(),
+    })
+}
+
+pub(crate) fn cleanup_staged_casa_app_dir(state: &AppState, slug: &str) {
+    remove_app_dir(state, slug, true);
+}
+
+pub(crate) async fn update_staged_casa_app(
+    state: &AppState,
+    app_id: &str,
+    compose_text: &str,
+    env_entries: &[EnvInput],
+    worker_override: &AppWorkerOverride,
+) -> AppResult<()> {
+    state.docker.ensure_available().await?;
+    let app = load_app(state, app_id).await?;
+    let compose_text = compose_text.trim().to_string();
+    if compose_text.len() > MAX_COMPOSE_BYTES {
+        return Err(AppError::bad_request(format!(
+            "compose file is too large (max {MAX_COMPOSE_BYTES} bytes)"
+        )));
+    }
+    compose::check_compose_text(&compose_text, &app.slug).map_err(AppError::bad_request)?;
+    let stored_env = merge_redeploy_env(&state.secrets, &app.env, env_entries)?;
+    let env_file = render_env_file(&state.secrets, &stored_env)?;
+
+    let previous_compose = app.compose.clone();
+    let previous_env = render_env_file(&state.secrets, &app.env).unwrap_or_default();
+    write_app_files(state, &app.slug, &compose_text, &env_file)?;
+    if let Err(error) =
+        validate_compose_via_worker_with_override(state, &app.slug, worker_override).await
+    {
+        let _ = write_app_files(state, &app.slug, &previous_compose, &previous_env);
+        return Err(error);
+    }
+
+    let env_json = serde_json::to_string(&stored_env)
+        .map_err(|e| AppError::internal(format!("cannot encode environment: {e}")))?;
+    sqlx::query(
+        "UPDATE apps SET compose = ?, env_json = ?, status = 'deploying', last_error = '', updated_at = ? WHERE id = ?",
+    )
+    .bind(&compose_text)
+    .bind(&env_json)
+    .bind(db::now_ms())
+    .bind(&app.id)
+    .execute(&state.db)
+    .await?;
+    Ok(())
+}
+
+pub(crate) async fn enqueue_casa_app_action(
+    state: &AppState,
+    app_id: &str,
+    action_name: &str,
+    user: &AuthUser,
+) -> AppResult<String> {
+    state.docker.ensure_available().await?;
+    let app = load_app(state, app_id).await?;
+    let action = match action_name {
+        "deploy" => AppAction::Deploy,
+        "start" => AppAction::Start,
+        "stop" => AppAction::Stop,
+        "restart" => AppAction::Restart,
+        "redeploy" => AppAction::Redeploy,
+        _ => return Err(AppError::bad_request("unsupported app lifecycle action")),
+    };
+    enqueue_for_existing(state, &app, action, user).await
 }
 
 // ---------------------------------------------------------------------------
@@ -3036,8 +3276,14 @@ mod realtime_tests {
         let state = AppState::new(test_config(dir.path(), Some(&socket)))
             .await
             .unwrap();
-        let mut stream =
-            LogStreamState::new(&state, test_identity(), "app1".into(), "shop".into(), 200);
+        let mut stream = LogStreamState::new(
+            &state,
+            test_identity(),
+            "app1".into(),
+            "shop".into(),
+            AppWorkerOverride::default(),
+            200,
+        );
         let first = stream.poll().await.expect("initial seed event");
         assert!(first.reset, "initial seed resets the client");
         assert_eq!(first.app_id, "app1");

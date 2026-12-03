@@ -97,6 +97,21 @@ interface DestructiveCreated {
   preview: Record<string, unknown>;
 }
 
+interface SmartHealthView {
+  devicePath: string;
+  model?: string | null;
+  serial?: string | null;
+  smartSupported: boolean;
+  smartEnabled: boolean;
+  healthy?: boolean | null;
+  temperatureC?: number | null;
+  powerOnHours?: number | null;
+  reallocatedSectors?: number | null;
+  pendingSectors?: number | null;
+  uncorrectableSectors?: number | null;
+  rawSummary: string;
+}
+
 /// The identity of a partition as the API expects it: disk path and
 /// number from the inventory, plus the fields the server re-checks.
 function partitionTarget(device: DeviceView, partition: PartitionView) {
@@ -539,6 +554,72 @@ class StorageManagerApp {
     });
   }
 
+  private openSmartDialog(device: DeviceView, helperAvailable: boolean): void {
+    if (!helperAvailable) {
+      this.operationBanner.textContent =
+        "Storage helper is off — SMART diagnostics need `sudo rast storage enable` on the server.";
+      return;
+    }
+    const body = h("div", { class: "col" }, h("div", { class: "muted" }, `Reading SMART attributes for ${device.path}…`));
+    modal({
+      title: `SMART Health — ${device.path}`,
+      body,
+      within: this.ctx.root,
+      actions: [{ label: "Close", variant: "primary", onClick: (close) => close() }],
+    });
+    void (async () => {
+      try {
+        const smart = await this.ctx.api.get<SmartHealthView>(
+          `/api/admin/storage/disks/${encodeURIComponent(device.name)}/smart`,
+        );
+        if (this.disposed) return;
+        const statusText =
+          smart.healthy === true
+            ? "PASSED"
+            : smart.healthy === false
+              ? "FAILED"
+              : smart.smartSupported
+                ? "UNKNOWN"
+                : "UNSUPPORTED";
+        const statusClass =
+          smart.healthy === true
+            ? "badge badge-good"
+            : smart.healthy === false
+              ? "badge badge-danger"
+              : "badge";
+        clear(body);
+        body.append(
+          h(
+            "div",
+            { class: "row gap-2", style: "flex-wrap:wrap" },
+            h("span", { class: statusClass }, `Health: ${statusText}`),
+            h("span", { class: "badge" }, smart.smartEnabled ? "SMART enabled" : "SMART disabled"),
+          ),
+          h(
+            "table",
+            { class: "table" },
+            h(
+              "tbody",
+              {},
+              h("tr", {}, h("th", {}, "Model"), h("td", {}, smart.model || device.model || "—")),
+              h("tr", {}, h("th", {}, "Serial"), h("td", {}, smart.serial || device.serial || "—")),
+              h("tr", {}, h("th", {}, "Temperature"), h("td", {}, smart.temperatureC != null ? `${smart.temperatureC} °C` : "—")),
+              h("tr", {}, h("th", {}, "Power-on hours"), h("td", {}, smart.powerOnHours != null ? `${smart.powerOnHours} h` : "—")),
+              h("tr", {}, h("th", {}, "Reallocated sectors"), h("td", {}, smart.reallocatedSectors != null ? String(smart.reallocatedSectors) : "—")),
+              h("tr", {}, h("th", {}, "Pending sectors"), h("td", {}, smart.pendingSectors != null ? String(smart.pendingSectors) : "—")),
+              h("tr", {}, h("th", {}, "Uncorrectable sectors"), h("td", {}, smart.uncorrectableSectors != null ? String(smart.uncorrectableSectors) : "—")),
+              h("tr", {}, h("th", {}, "Summary"), h("td", {}, smart.rawSummary)),
+            ),
+          ),
+        );
+      } catch (err) {
+        if (this.disposed) return;
+        clear(body);
+        body.append(h("div", { class: "banner banner-error" }, errorMessage(err)));
+      }
+    })();
+  }
+
   private openPartitionCreateDialog(device: DeviceView, helperAvailable: boolean): void {
     if (!helperAvailable) {
       this.operationBanner.textContent =
@@ -763,21 +844,42 @@ class StorageManagerApp {
             h(
               "tr",
               {},
-              h("td", {}, device.path),
+              h(
+                "td",
+                {},
+                h("div", {}, device.path),
+                device.removable
+                  ? h("span", { class: "badge badge-warn" }, "USB / Removable")
+                  : null,
+              ),
               h("td", {}, [device.vendor, device.model].filter(Boolean).join(" ") || "—"),
               h("td", {}, formatBytes(device.sizeBytes)),
               h(
                 "td",
                 {},
                 h(
-                  "button",
-                  {
-                    class: "btn btn-sm",
-                    type: "button",
-                    disabled: !helperAvailable || device.readonly || isSystemDevice(device),
-                    onClick: () => this.openPartitionCreateDialog(device, helperAvailable),
-                  },
-                  "Add partition…",
+                  "div",
+                  { class: "row gap-1", style: "flex-wrap:wrap" },
+                  h(
+                    "button",
+                    {
+                      class: "btn btn-sm",
+                      type: "button",
+                      disabled: !helperAvailable,
+                      onClick: () => this.openSmartDialog(device, helperAvailable),
+                    },
+                    "SMART",
+                  ),
+                  h(
+                    "button",
+                    {
+                      class: "btn btn-sm",
+                      type: "button",
+                      disabled: !helperAvailable || device.readonly || isSystemDevice(device),
+                      onClick: () => this.openPartitionCreateDialog(device, helperAvailable),
+                    },
+                    "Add partition…",
+                  ),
                 ),
                 device.partitions.length === 0
                   ? h("span", { class: "muted" }, " —")

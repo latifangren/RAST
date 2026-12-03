@@ -238,16 +238,22 @@ async fn observe(db: &SqlitePool, docker: &DockerManager) -> Observation {
     }
 
     let mut apps = BTreeMap::new();
-    match sqlx::query("SELECT id, slug, status FROM apps")
-        .fetch_all(db)
-        .await
+    match sqlx::query(
+        "SELECT a.id, a.slug, a.status, c.project_name
+         FROM apps a
+         LEFT JOIN casa_app_instances c ON c.managed_app_id = a.id",
+    )
+    .fetch_all(db)
+    .await
     {
         Ok(rows) => {
             for row in rows {
                 let app_id: String = row.get("id");
                 let slug: String = row.get("slug");
                 let stored_status: String = row.get("status");
-                let project = crate::docker::protocol::project_name(&slug);
+                let project_override: Option<String> = row.get("project_name");
+                let project = project_override
+                    .unwrap_or_else(|| crate::docker::protocol::project_name(&slug));
                 let containers = containers_by_project
                     .get(&project)
                     .cloned()

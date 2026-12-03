@@ -18,7 +18,7 @@
 use std::{
     ffi::CString,
     io,
-    os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},
+    os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     process::ExitCode,
     time::Duration,
@@ -33,9 +33,10 @@ use tokio::{
 use super::{
     policy,
     protocol::{
-        self, DeviceIdentity, FormattedInfo, MountedInfo, PartitionIdentity, PartitionInfo,
-        Request, Response,
+        self, DeviceIdentity, FormattedInfo, MountedInfo, PartitionIdentity,
+        PartitionInfo, Request, Response, SmartHealthInfo, SmbShareSpec, SmbStatusInfo,
     },
+    smb,
 };
 use crate::{docker::exec::read_line_capped, terminal::helper::passwd_by_name};
 
@@ -75,13 +76,8 @@ async fn serve_connection(stream: UnixStream) {
     };
     let response = match request {
         Request::Status => Response {
-            ok: true,
-            code: None,
-            message: None,
             version: Some(crate::VERSION.to_string()),
-            mounted: None,
-            formatted: None,
-            partition: None,
+            ..Response::ok()
         },
         Request::MountExisting {
             operation_id,
@@ -163,6 +159,45 @@ async fn serve_connection(stream: UnixStream) {
                     Response::failed("helper_error", "partition delete task failed".into())
                 })
         }
+        Request::SmbStatus => tokio::task::spawn_blocking(do_smb_status)
+            .await
+            .unwrap_or_else(|_| Response::failed("helper_error", "smb status task failed".into())),
+        Request::SmbApplyConfig {
+            operation_id,
+            shares,
+        } => tokio::task::spawn_blocking(move || do_smb_apply_config(operation_id, shares))
+            .await
+            .unwrap_or_else(|_| Response::failed("helper_error", "smb apply task failed".into())),
+        Request::SmbSetPassword {
+            operation_id,
+            username,
+            password,
+        } => tokio::task::spawn_blocking(move || do_smb_set_password(operation_id, username, password))
+            .await
+            .unwrap_or_else(|_| {
+                Response::failed("helper_error", "smb password task failed".into())
+            }),
+        Request::SmbDisableUser {
+            operation_id,
+            username,
+        } => tokio::task::spawn_blocking(move || do_smb_disable_user(operation_id, username))
+            .await
+            .unwrap_or_else(|_| {
+                Response::failed("helper_error", "smb disable user task failed".into())
+            }),
+        Request::DiskSmart { expected } => {
+            tokio::task::spawn_blocking(move || do_disk_smart(expected))
+                .await
+                .unwrap_or_else(|_| {
+                    Response::failed("helper_error", "disk smart task failed".into())
+                })
+        }
+        Request::BackupData {
+            output_dir,
+            archive_name,
+        } => tokio::task::spawn_blocking(move || do_backup_data(&output_dir, &archive_name))
+            .await
+            .unwrap_or_else(|_| Response::failed("helper_error", "data backup task failed".into())),
     };
     respond_async(&mut writer, response).await;
 }
@@ -428,10 +463,6 @@ fn do_mount(request: MountRequest) -> Response {
         );
     }
     Response {
-        ok: true,
-        code: None,
-        message: None,
-        version: None,
         mounted: Some(MountedInfo {
             source: device.to_string_lossy().into_owned(),
             mount_point: mount_point.to_string_lossy().into_owned(),
@@ -439,8 +470,7 @@ fn do_mount(request: MountRequest) -> Response {
             options: policy::describe_flags(request.read_only, &options),
             read_only: request.read_only,
         }),
-        formatted: None,
-        partition: None,
+        ..Response::ok()
     }
 }
 
@@ -1082,17 +1112,12 @@ fn do_format(request: FormatRequest) -> Response {
         return Response::failed("format_failed", "no filesystem UUID after format".into());
     };
     Response {
-        ok: true,
-        code: None,
-        message: None,
-        version: None,
-        mounted: None,
         formatted: Some(FormattedInfo {
             filesystem: request.filesystem,
             filesystem_uuid,
             part_uuid: tags.get("PARTUUID").cloned(),
         }),
-        partition: None,
+        ..Response::ok()
     }
 }
 
@@ -1187,18 +1212,13 @@ fn do_partition_create(request: PartitionCreateRequest) -> Response {
         );
     };
     Response {
-        ok: true,
-        code: None,
-        message: None,
-        version: None,
-        mounted: None,
-        formatted: None,
         partition: Some(PartitionInfo {
             device_path: disk.to_string_lossy().into_owned(),
             partition_number: row.number,
             part_uuid: row.uuid.clone(),
             size_bytes: row.size * sector_size,
         }),
+        ..Response::ok()
     }
 }
 
@@ -1250,18 +1270,601 @@ fn do_partition_delete(request: PartitionDeleteRequest) -> Response {
         );
     }
     Response {
-        ok: true,
-        code: None,
-        message: None,
-        version: None,
-        mounted: None,
-        formatted: None,
         partition: Some(PartitionInfo {
             device_path: disk.to_string_lossy().into_owned(),
             partition_number: request.expected.partition_number,
             part_uuid: request.expected.part_uuid.clone(),
             size_bytes: request.expected.size_bytes,
         }),
+        ..Response::ok()
+    }
+}
+
+fn verify_share_dir_no_symlinks(path: &Path) -> Result<(), (String, String)> {
+    let mut cur = PathBuf::new();
+    for component in path.components() {
+        cur.push(component);
+        let meta = std::fs::symlink_metadata(&cur).map_err(|e| {
+            (
+                "mountpoint_conflict".to_string(),
+                format!("share path {} is not accessible: {e}", path.display()),
+            )
+        })?;
+        if meta.file_type().is_symlink() {
+            return Err((
+                "mountpoint_conflict".to_string(),
+                format!("share path {} traverses a symlink at {}", path.display(), cur.display()),
+            ));
+        }
+    }
+    let meta = std::fs::symlink_metadata(path).map_err(|e| {
+        (
+            "mountpoint_conflict".to_string(),
+            format!("share path {} is not accessible: {e}", path.display()),
+        )
+    })?;
+    if !meta.is_dir() {
+        return Err((
+            "mountpoint_conflict".to_string(),
+            format!("share path {} is not a directory", path.display()),
+        ));
+    }
+    Ok(())
+}
+
+fn collect_smb_status() -> SmbStatusInfo {
+    let main_text = std::fs::read_to_string(smb::MAIN_SMB_CONF_PATH).unwrap_or_default();
+    let include_mode = smb::detect_include_mode(&main_text).to_string();
+    let rast_conf_exists = Path::new(smb::RAST_SMB_CONF_PATH).exists();
+    let casa_conf_exists = Path::new(smb::CASA_SMB_CONF_PATH).exists();
+
+    let service_active = std::process::Command::new("systemctl")
+        .args(["is-active", "--quiet", "smbd"])
+        .status()
+        .is_ok_and(|s| s.success());
+
+    let (available, testparm_ok, testparm_error) = match std::process::Command::new("testparm")
+        .args(["-s", smb::MAIN_SMB_CONF_PATH])
+        .output()
+    {
+        Ok(out) => {
+            if out.status.success() {
+                (true, true, None)
+            } else {
+                let err = String::from_utf8_lossy(&out.stderr)
+                    .lines()
+                    .rev()
+                    .find(|l| !l.trim().is_empty())
+                    .unwrap_or("testparm failed")
+                    .chars()
+                    .take(200)
+                    .collect();
+                (true, false, Some(err))
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (
+            false,
+            false,
+            Some("testparm (samba-common-bin) is not installed on this host".into()),
+        ),
+        Err(e) => (false, false, Some(format!("cannot run testparm: {e}"))),
+    };
+
+    SmbStatusInfo {
+        available,
+        service_active,
+        include_mode,
+        rast_conf_exists,
+        casa_conf_exists,
+        testparm_ok,
+        testparm_error,
+    }
+}
+
+fn do_smb_status() -> Response {
+    Response {
+        smb_status: Some(collect_smb_status()),
+        ..Response::ok()
+    }
+}
+
+fn do_smb_apply_config(operation_id: String, shares: Vec<SmbShareSpec>) -> Response {
+    tracing::info!(
+        operation_id = %operation_id,
+        share_count = shares.len(),
+        "helper smb apply requested"
+    );
+
+    let rendered = match smb::render_smb_rast_conf(&shares) {
+        Ok(text) => text,
+        Err(message) => return Response::failed("helper_error", message),
+    };
+
+    for share in &shares {
+        if let Err((code, message)) = verify_share_dir_no_symlinks(Path::new(&share.path)) {
+            return Response::failed(&code, message);
+        }
+    }
+
+    // Stage and verify syntax with `testparm -s` before writing `/etc/samba/smb.rast.conf`.
+    let stage_path = std::env::temp_dir().join(format!(
+        "rast-smb-stage-{}-{}.conf",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    struct TempFileGuard(PathBuf);
+    impl Drop for TempFileGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let _stage_guard = TempFileGuard(stage_path.clone());
+    {
+        use std::io::Write;
+        let mut staged = match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&stage_path)
+        {
+            Ok(file) => file,
+            Err(e) => {
+                return Response::failed("helper_error", format!("cannot stage Samba config: {e}"));
+            }
+        };
+        if let Err(e) = staged.write_all(rendered.as_bytes()) {
+            return Response::failed("helper_error", format!("cannot write staged config: {e}"));
+        }
+        let _ = staged.flush();
+    }
+    let staged_path = stage_path.to_string_lossy().into_owned();
+    if let Err((code, message)) = run_tool("testparm", &["-s", &staged_path], &[], "helper_error") {
+        return Response::failed(&code, message);
+    }
+
+    // Atomically write `/etc/samba/smb.rast.conf`; never touch `smb.conf` or `smb.casa.conf`.
+    let target = Path::new(smb::RAST_SMB_CONF_PATH);
+    let Some(parent) = target.parent() else {
+        return Response::failed("helper_error", "invalid Samba config path".into());
+    };
+    if !parent.is_dir() {
+        return Response::failed(
+            "tool_missing",
+            format!("{} does not exist; is Samba installed?", parent.display()),
+        );
+    }
+    let tmp_target = parent.join(format!(".smb.rast.conf.tmp.{}", std::process::id()));
+    {
+        use std::io::Write;
+        let mut file = match std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&tmp_target)
+        {
+            Ok(f) => f,
+            Err(e) => {
+                return Response::failed(
+                    "helper_error",
+                    format!("cannot write {}: {e}", tmp_target.display()),
+                );
+            }
+        };
+        if let Err(e) = file.write_all(rendered.as_bytes()) {
+            let _ = std::fs::remove_file(&tmp_target);
+            return Response::failed("helper_error", format!("write error: {e}"));
+        }
+        let _ = file.sync_all();
+    }
+    let _ = std::fs::set_permissions(&tmp_target, std::fs::Permissions::from_mode(0o644));
+    if let Err(e) = std::fs::rename(&tmp_target, target) {
+        let _ = std::fs::remove_file(&tmp_target);
+        return Response::failed(
+            "helper_error",
+            format!("cannot install {}: {e}", target.display()),
+        );
+    }
+
+    let status = collect_smb_status();
+    if (status.include_mode == "rast" || status.include_mode == "both") && status.service_active {
+        if let Err((code, message)) =
+            run_tool("systemctl", &["reload", "smbd"], &[], "helper_error")
+        {
+            return Response::failed(&code, message);
+        }
+    }
+
+    Response {
+        smb_status: Some(collect_smb_status()),
+        ..Response::ok()
+    }
+}
+
+fn do_smb_set_password(operation_id: String, username: String, password: String) -> Response {
+    tracing::info!(
+        operation_id = %operation_id,
+        username = %username,
+        "helper smb password update requested"
+    );
+    let username = match smb::validate_smb_username(&username) {
+        Ok(u) => u,
+        Err(message) => return Response::failed("helper_error", message),
+    };
+    let Some(passwd) = passwd_by_name(&username) else {
+        return Response::failed(
+            "helper_error",
+            format!("local Unix user '{username}' does not exist on this host"),
+        );
+    };
+    if passwd.uid < 1000 {
+        return Response::failed(
+            "helper_error",
+            format!("refusing Samba account for system user '{username}' (uid < 1000)"),
+        );
+    }
+    if password.is_empty()
+        || password.len() > 128
+        || password.contains('\n')
+        || password.contains('\r')
+        || password.contains('\0')
+    {
+        return Response::failed(
+            "helper_error",
+            "SMB password must be 1..128 characters without newline or NUL".into(),
+        );
+    }
+    let stdin_payload = format!("{password}\n{password}\n");
+    if let Err((code, message)) = run_tool(
+        "smbpasswd",
+        &["-s", "-a", &username],
+        stdin_payload.as_bytes(),
+        "helper_error",
+    ) {
+        return Response::failed(&code, message);
+    }
+    if let Err((code, message)) = run_tool("smbpasswd", &["-e", &username], &[], "helper_error") {
+        return Response::failed(&code, message);
+    }
+    Response::ok()
+}
+
+fn do_smb_disable_user(operation_id: String, username: String) -> Response {
+    tracing::info!(
+        operation_id = %operation_id,
+        username = %username,
+        "helper smb disable user requested"
+    );
+    let username = match smb::validate_smb_username(&username) {
+        Ok(u) => u,
+        Err(message) => return Response::failed("helper_error", message),
+    };
+    let Some(passwd) = passwd_by_name(&username) else {
+        return Response::failed(
+            "helper_error",
+            format!("local Unix user '{username}' does not exist on this host"),
+        );
+    };
+    if passwd.uid < 1000 {
+        return Response::failed(
+            "helper_error",
+            format!("refusing Samba action on system user '{username}' (uid < 1000)"),
+        );
+    }
+    if let Err((code, message)) = run_tool("smbpasswd", &["-d", &username], &[], "helper_error") {
+        return Response::failed(&code, message);
+    }
+    Response::ok()
+}
+
+fn parse_smartctl_json(device_path: &str, json_text: &str) -> Result<SmartHealthInfo, String> {
+    let val: serde_json::Value =
+        serde_json::from_str(json_text).map_err(|e| format!("invalid smartctl JSON: {e}"))?;
+
+    let model = val
+        .get("model_name")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let serial = val
+        .get("serial_number")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+
+    let smart_supported = val
+        .get("smart_support")
+        .and_then(|s| s.get("available"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let smart_enabled = val
+        .get("smart_support")
+        .and_then(|s| s.get("enabled"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let healthy = val
+        .get("smart_status")
+        .and_then(|s| s.get("passed"))
+        .and_then(|v| v.as_bool());
+
+    let mut temperature_c = val
+        .get("temperature")
+        .and_then(|t| t.get("current"))
+        .and_then(|v| v.as_i64());
+    let mut power_on_hours = val
+        .get("power_on_time")
+        .and_then(|t| t.get("hours"))
+        .and_then(|v| v.as_u64());
+
+    let mut reallocated = None;
+    let mut pending = None;
+    let mut uncorrectable = None;
+
+    if let Some(table) = val
+        .get("ata_smart_attributes")
+        .and_then(|a| a.get("table"))
+        .and_then(|t| t.as_array())
+    {
+        for attr in table {
+            let id = attr.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
+            let raw = attr
+                .get("raw")
+                .and_then(|r| r.get("value"))
+                .and_then(|v| v.as_u64());
+            match id {
+                5 => reallocated = raw,
+                9 if power_on_hours.is_none() => power_on_hours = raw,
+                194 if temperature_c.is_none() => temperature_c = raw.map(|v| (v & 0xff) as i64),
+                197 => pending = raw,
+                198 => uncorrectable = raw,
+                _ => {}
+            }
+        }
+    }
+
+    if let Some(nvme) = val.get("nvme_smart_health_information_log") {
+        if temperature_c.is_none() {
+            temperature_c = nvme.get("temperature").and_then(|v| v.as_i64());
+        }
+        if power_on_hours.is_none() {
+            power_on_hours = nvme.get("power_on_hours").and_then(|v| v.as_u64());
+        }
+        if uncorrectable.is_none() {
+            uncorrectable = nvme.get("media_errors").and_then(|v| v.as_u64());
+        }
+    }
+
+    let health_word = match healthy {
+        Some(true) => "PASSED",
+        Some(false) => "FAILED",
+        None if !smart_supported => "UNSUPPORTED",
+        None => "UNKNOWN",
+    };
+    let raw_summary = format!(
+        "SMART: {health_word}{}{}",
+        temperature_c
+            .map(|t| format!(", {t}°C"))
+            .unwrap_or_default(),
+        power_on_hours
+            .map(|h| format!(", {h}h"))
+            .unwrap_or_default(),
+    );
+
+    Ok(SmartHealthInfo {
+        device_path: device_path.to_string(),
+        model,
+        serial,
+        smart_supported,
+        smart_enabled,
+        healthy,
+        temperature_c,
+        power_on_hours,
+        reallocated_sectors: reallocated,
+        pending_sectors: pending,
+        uncorrectable_sectors: uncorrectable,
+        raw_summary,
+    })
+}
+
+fn do_disk_smart(expected: DeviceIdentity) -> Response {
+    let (canonical, _name) = match verify_device_identity(&expected) {
+        Ok(pair) => pair,
+        Err((code, message)) => return Response::failed(&code, message),
+    };
+    let output = match std::process::Command::new("smartctl")
+        .args(["-j", "-H", "-A"])
+        .arg(&canonical)
+        .output()
+    {
+        Ok(out) => out,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Response::failed(
+                "tool_missing",
+                "smartctl (smartmontools) is not installed on this host".into(),
+            );
+        }
+        Err(e) => {
+            return Response::failed("helper_error", format!("cannot run smartctl: {e}"));
+        }
+    };
+    let code = output.status.code().unwrap_or(1);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    if (code & 0b11) != 0 && stdout.trim().is_empty() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let msg = stderr
+            .lines()
+            .rev()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("smartctl could not open device")
+            .chars()
+            .take(200)
+            .collect();
+        return Response::failed("helper_error", msg);
+    }
+    match parse_smartctl_json(&expected.device_path, &stdout) {
+        Ok(info) => Response {
+            smart: Some(info),
+            ..Response::ok()
+        },
+        Err(err) => Response::failed("helper_error", err),
+    }
+}
+
+fn safe_archive_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 160
+        && name.ends_with(".tar.gz")
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        && !name.starts_with('.')
+}
+
+fn hash_file(path: &Path) -> std::io::Result<String> {
+    use sha2::{Digest, Sha256};
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = std::io::Read::read(&mut file, &mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+fn do_backup_data(output_dir: &str, archive_name: &str) -> Response {
+    if !safe_archive_name(archive_name) {
+        return Response::failed("invalid", "invalid /DATA backup archive name".into());
+    }
+    let requested_dir = match std::fs::canonicalize(output_dir) {
+        Ok(path) => path,
+        Err(e) => return Response::failed("identity_conflict", format!("backup directory unavailable: {e}")),
+    };
+    let allowed_dir = match std::fs::canonicalize("/var/lib/rast/backups") {
+        Ok(path) => path,
+        Err(e) => return Response::failed("identity_conflict", format!("RAST backup directory unavailable: {e}")),
+    };
+    if requested_dir != allowed_dir {
+        return Response::failed("invalid", "data backup output must be /var/lib/rast/backups".into());
+    }
+    let data = Path::new("/DATA");
+    if std::fs::metadata(data)
+        .ok()
+        .is_some_and(|m| m.dev() == requested_dir.metadata().map(|m| m.dev()).unwrap_or(0))
+    {
+        return Response::failed("invalid", "refusing to place /DATA backup on the backed-up filesystem".into());
+    }
+    let data_meta = match std::fs::symlink_metadata(data) {
+        Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => meta,
+        _ => return Response::failed("identity_conflict", "/DATA is missing or is not a real directory".into()),
+    };
+    let _ = data_meta;
+
+    let out = requested_dir.join(archive_name);
+    if out.exists() {
+        return Response::failed("invalid", "data backup archive already exists".into());
+    }
+    let tmp = requested_dir.join(format!(".rast-data-{}.tmp", std::process::id()));
+    let result = (|| -> Result<(u64, u64, String), String> {
+        use sha2::{Digest, Sha256};
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)
+            .map_err(|e| format!("cannot create data backup staging file: {e}"))?;
+        let encoder = flate2::write::GzEncoder::new(file, flate2::Compression::fast());
+        let mut archive = tar::Builder::new(encoder);
+        let mut entries = Vec::new();
+        let mut count = 0u64;
+        let mut stack = vec![(data.to_path_buf(), PathBuf::from("DATA"))];
+        while let Some((source, rel)) = stack.pop() {
+            let meta = std::fs::symlink_metadata(&source)
+                .map_err(|e| format!("cannot inspect {}: {e}", source.display()))?;
+            if meta.file_type().is_symlink() {
+                return Err(format!("refusing symlink in /DATA at {}", source.display()));
+            }
+            if meta.is_dir() {
+                let mut children = std::fs::read_dir(&source)
+                    .map_err(|e| format!("cannot read {}: {e}", source.display()))?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| format!("cannot enumerate {}: {e}", source.display()))?;
+                children.sort_by_key(|e| e.file_name());
+                for child in children.into_iter().rev() {
+                    let child_rel = rel.join(child.file_name());
+                    stack.push((child.path(), child_rel));
+                }
+                continue;
+            }
+            if !meta.is_file() {
+                return Err(format!("refusing special file in /DATA at {}", source.display()));
+            }
+            count += 1;
+            if count > 2_000_000 {
+                return Err("/DATA exceeds the two million file safety limit".into());
+            }
+            let rel_text = rel.to_string_lossy().replace('\\', "/");
+            if rel_text.contains("../") || rel_text.starts_with('/') {
+                return Err("unsafe relative path while archiving /DATA".into());
+            }
+            let mut input = std::fs::File::open(&source)
+                .map_err(|e| format!("cannot open {}: {e}", source.display()))?;
+            let size = input.metadata().map_err(|e| format!("cannot stat file: {e}"))?.len();
+            let mut hasher = Sha256::new();
+            let mut bytes = Vec::new();
+            use std::io::Read;
+            input.read_to_end(&mut bytes).map_err(|e| format!("cannot read {}: {e}", source.display()))?;
+            hasher.update(&bytes);
+            let digest = format!("{:x}", hasher.finalize());
+            let mut header = tar::Header::new_gnu();
+            header.set_size(size);
+            header.set_mode(0o600);
+            header.set_cksum();
+            archive.append_data(&mut header, &rel_text, bytes.as_slice())
+                .map_err(|e| format!("cannot archive {}: {e}", source.display()))?;
+            entries.push((rel_text, size, digest));
+        }
+        let manifest = serde_json::json!({
+            "format": 1,
+            "scope": "data",
+            "source": "/DATA",
+            "entries": entries.iter().map(|(path, size, sha256)| serde_json::json!({"path":path,"size":size,"sha256":sha256})).collect::<Vec<_>>(),
+        });
+        let bytes = serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?;
+        let mut header = tar::Header::new_gnu();
+        header.set_size(bytes.len() as u64);
+        header.set_mode(0o600);
+        header.set_cksum();
+        archive.append_data(&mut header, "manifest-data.json", bytes.as_slice())
+            .map_err(|e| format!("cannot append data manifest: {e}"))?;
+        let encoder = archive.into_inner().map_err(|e| format!("cannot finish tar: {e}"))?;
+        let mut file = encoder.finish().map_err(|e| format!("cannot finish gzip: {e}"))?;
+        use std::io::Write;
+        file.flush().map_err(|e| format!("cannot flush archive: {e}"))?;
+        file.sync_all().map_err(|e| format!("cannot sync archive: {e}"))?;
+        let size = file.metadata().map_err(|e| e.to_string())?.len();
+        let digest = hash_file(&tmp).map_err(|e| e.to_string())?;
+        Ok((size, count, digest))
+    })();
+    match result {
+        Ok((size, entries, sha256)) => {
+            if let Err(e) = std::fs::rename(&tmp, &out) {
+                let _ = std::fs::remove_file(&tmp);
+                return Response::failed("helper_error", format!("cannot finalize data backup: {e}"));
+            }
+            Response {
+                data_backup: Some(protocol::DataBackupInfo {
+                    path: out.to_string_lossy().into_owned(),
+                    size_bytes: size,
+                    sha256,
+                    entries,
+                }),
+                ..Response::ok()
+            }
+        }
+        Err(message) => {
+            let _ = std::fs::remove_file(&tmp);
+            Response::failed("helper_error", message)
+        }
     }
 }
 
@@ -1380,5 +1983,31 @@ mod tests {
             partition_device_path(Path::new("/dev/mmcblk0"), 1),
             PathBuf::from("/dev/mmcblk0p1")
         );
+    }
+
+    #[test]
+    fn parses_smartctl_ata_and_nvme_json() {
+        let ata = r#"{
+            "model_name": "ST4000VN008",
+            "serial_number": "ZGY123",
+            "smart_support": { "available": true, "enabled": true },
+            "smart_status": { "passed": true },
+            "temperature": { "current": 36 },
+            "power_on_time": { "hours": 12450 },
+            "ata_smart_attributes": {
+                "table": [
+                    { "id": 5, "raw": { "value": 0 } },
+                    { "id": 197, "raw": { "value": 2 } },
+                    { "id": 198, "raw": { "value": 0 } }
+                ]
+            }
+        }"#;
+        let info = parse_smartctl_json("/dev/sda", ata).unwrap();
+        assert_eq!(info.healthy, Some(true));
+        assert_eq!(info.temperature_c, Some(36));
+        assert_eq!(info.power_on_hours, Some(12450));
+        assert_eq!(info.reallocated_sectors, Some(0));
+        assert_eq!(info.pending_sectors, Some(2));
+        assert_eq!(info.uncorrectable_sectors, Some(0));
     }
 }

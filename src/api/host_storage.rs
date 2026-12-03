@@ -28,8 +28,9 @@ use axum::{
     routing::{delete, get, post},
     Json, Router,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sqlx::Row;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_util::io::ReaderStream;
 
@@ -38,8 +39,11 @@ use crate::{
     auth::{AdminUser, AuthUser, ClientIp},
     error::{AppError, AppResult},
     host_storage::{
-        self, casaos, client::StorageHelperClient, jobs, HostRootDto, InventoryDto,
-        ShareLocationDto, TrashDto,
+        self, casaos,
+        client::{HelperError, StorageHelperClient},
+        jobs,
+        protocol::{DeviceIdentity, SmbShareSpec, SmbStatusInfo},
+        smb, HostRootDto, InventoryDto, ShareLocationDto, TrashDto,
     },
     state::AppState,
     storage::safe_path,
@@ -120,6 +124,30 @@ pub fn routes() -> Router<AppState> {
         .route(
             "/api/admin/storage/casaos/apps/{app}",
             get(casaos_app_preview),
+        )
+        .route(
+            "/api/admin/storage/casaos/smb-preview",
+            get(casaos_smb_preview),
+        )
+        .route(
+            "/api/admin/storage/casaos/apps/{app}/adopt",
+            post(adopt_casaos_app_metadata),
+        )
+        .route("/api/admin/storage/disks/{name}/smart", get(disk_smart))
+        .route("/api/admin/smb/status", get(smb_status))
+        .route("/api/admin/smb/shares", get(list_smb_shares).post(create_smb_share))
+        .route(
+            "/api/admin/smb/shares/{id}",
+            axum::routing::patch(update_smb_share).delete(delete_smb_share),
+        )
+        .route("/api/admin/smb/apply", post(apply_smb_config))
+        .route(
+            "/api/admin/smb/accounts",
+            get(list_smb_accounts).post(upsert_smb_account),
+        )
+        .route(
+            "/api/admin/smb/accounts/{username}/disable",
+            post(disable_smb_account),
         )
 }
 
@@ -1519,6 +1547,31 @@ async fn casaos_app_preview(
     Ok(Json(load_casa_mapping(&state, &app).await?))
 }
 
+/// GET /api/admin/storage/casaos/smb-preview — read-only parse of CasaOS's
+/// Samba include. Never imports or writes either Samba configuration file.
+async fn casaos_smb_preview(
+    _admin: AdminUser,
+) -> AppResult<Json<serde_json::Value>> {
+    let include_mode = std::fs::read_to_string(smb::MAIN_SMB_CONF_PATH)
+        .map(|text| smb::detect_include_mode(&text).to_string())
+        .unwrap_or_else(|_| "unreadable".into());
+    let conf_path = std::path::Path::new(smb::CASA_SMB_CONF_PATH);
+    let (readable, shares, error) = match std::fs::read_to_string(conf_path) {
+        Ok(text) => (true, smb::parse_casa_smb_conf(&text), None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (false, Vec::new(), None),
+        Err(e) => (false, Vec::new(), Some(format!("cannot read CasaOS SMB config: {e}"))),
+    };
+    Ok(Json(json!({
+        "configPath": smb::CASA_SMB_CONF_PATH,
+        "readable": readable,
+        "error": error,
+        "includeMode": include_mode,
+        "shares": shares,
+        "migrationIsOptIn": true,
+        "writesConfig": false,
+    })))
+}
+
 // ---------------------------------------------------------------------------
 // Tahap 5 step 2 — ownership transition, staged and gated (proposal §12)
 // ---------------------------------------------------------------------------
@@ -1557,6 +1610,42 @@ async fn adopt_casaos_mount(
     )
     .await;
     Ok(Json(adopted))
+}
+
+/// POST /api/admin/storage/casaos/apps/{app}/adopt — explicitly register an
+/// already-running CasaOS app as metadata only. No Docker lifecycle operation
+/// runs; CasaOS remains responsible for containers until a separately tested
+/// handover path exists.
+async fn adopt_casaos_app_metadata(
+    State(state): State<AppState>,
+    admin: AdminUser,
+    ip: ClientIp,
+    Path(app): Path<String>,
+) -> AppResult<Json<casaos::CasaAppImport>> {
+    let mapping = load_casa_mapping(&state, &app).await?;
+    let slug = crate::api::apps::slugify(&app);
+    let imported = casaos::import_casa_app(
+        &state.db,
+        &app,
+        &slug,
+        &mapping.compose_path,
+        &serde_json::to_value(&mapping)
+            .map_err(|e| AppError::internal(format!("cannot serialize mapping: {e}")))?,
+        &admin.0.username,
+    )
+    .await?;
+    audit::record_with_events(
+        &state.db,
+        &state.events,
+        AuditLog::new("casaos.app.adopt.metadata")
+            .actor(&admin.0)
+            .object("casaos_app", app.clone())
+            .success()
+            .detail(format!("Recorded {app} as metadata; CasaOS lifecycle retained"))
+            .ip(ip.as_string()),
+    )
+    .await;
+    Ok(Json(imported))
 }
 
 /// POST /api/admin/storage/casaos/apps/{app}/import — record a CasaOS app's
@@ -1814,4 +1903,678 @@ async fn remove_casaos(
     Err(AppError::unavailable(
         "CasaOS removal is not implemented yet: the final removal step is pending a verified /DATA backup mechanism and a rollback path",
     ))
+}
+
+// ---------------------------------------------------------------------------
+// Phase 4 — Disk SMART health & Safe Samba (SMB)
+// ---------------------------------------------------------------------------
+
+fn map_helper_error(err: HelperError) -> AppError {
+    match err {
+        HelperError::Unavailable(msg) => AppError::unavailable(msg),
+        HelperError::Timeout => AppError::unavailable("storage helper timed out"),
+        HelperError::Protocol(msg) => AppError::internal(msg),
+        HelperError::Failed { code, message } => match code.as_str() {
+            "tool_missing" => AppError::unavailable(message),
+            "identity_conflict" | "mountpoint_conflict" => AppError::conflict(message),
+            _ => AppError::bad_request(message),
+        },
+    }
+}
+
+/// GET /api/admin/storage/disks/{name}/smart — SMART health and counters for
+/// one verified whole-disk block device (`sda`, `nvme0n1`, ...).
+async fn disk_smart(
+    State(state): State<AppState>,
+    _admin: AdminUser,
+    Path(name): Path<String>,
+) -> AppResult<Json<serde_json::Value>> {
+    safe_path::validate_component(&name)?;
+    let inventory = host_storage::collect_inventory(&state.config);
+    let device = inventory
+        .devices
+        .into_iter()
+        .find(|d| d.name == name)
+        .ok_or(AppError::NotFound("disk not found in live inventory"))?;
+    let expected = DeviceIdentity {
+        device_path: device.path,
+        size_bytes: device.size_bytes,
+        device_serial: device.serial,
+    };
+    let info = StorageHelperClient::default()
+        .disk_smart(expected)
+        .await
+        .map_err(map_helper_error)?;
+    Ok(Json(json!(info)))
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SmbShareDto {
+    id: String,
+    share_name: String,
+    host_root_id: String,
+    root_label: String,
+    root_status: String,
+    relative_path: String,
+    resolved_path: String,
+    comment: String,
+    read_only: bool,
+    guest_ok: bool,
+    browseable: bool,
+    valid_users: Vec<String>,
+    enabled: bool,
+    created_at: i64,
+    updated_at: i64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CreateSmbShareBody {
+    share_name: String,
+    host_root_id: String,
+    #[serde(default)]
+    relative_path: String,
+    #[serde(default)]
+    comment: String,
+    #[serde(default = "default_true")]
+    read_only: bool,
+    #[serde(default)]
+    guest_ok: bool,
+    #[serde(default = "default_true")]
+    browseable: bool,
+    #[serde(default)]
+    valid_users: Vec<String>,
+    #[serde(default = "default_true")]
+    enabled: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateSmbShareBody {
+    comment: Option<String>,
+    read_only: Option<bool>,
+    guest_ok: Option<bool>,
+    browseable: Option<bool>,
+    valid_users: Option<Vec<String>>,
+    enabled: Option<bool>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn fallback_smb_status() -> SmbStatusInfo {
+    let main_text = std::fs::read_to_string(smb::MAIN_SMB_CONF_PATH).unwrap_or_default();
+    SmbStatusInfo {
+        available: false,
+        service_active: false,
+        include_mode: smb::detect_include_mode(&main_text).to_string(),
+        rast_conf_exists: std::path::Path::new(smb::RAST_SMB_CONF_PATH).exists(),
+        casa_conf_exists: std::path::Path::new(smb::CASA_SMB_CONF_PATH).exists(),
+        testparm_ok: false,
+        testparm_error: Some("storage helper is off".into()),
+    }
+}
+
+async fn load_smb_shares(state: &AppState) -> AppResult<Vec<SmbShareDto>> {
+    let roots = host_storage::list_roots(&state.db, &state.config).await?;
+    let root_map: std::collections::HashMap<String, HostRootDto> =
+        roots.into_iter().map(|r| (r.id.clone(), r)).collect();
+
+    let rows = sqlx::query(
+        "SELECT id, share_name, host_root_id, relative_path, resolved_path, comment, \
+         read_only, guest_ok, browseable, valid_users_json, enabled, created_at, updated_at \
+         FROM smb_shares ORDER BY LOWER(share_name)",
+    )
+    .fetch_all(&state.db)
+    .await
+    .map_err(|e| AppError::internal(format!("cannot load SMB shares: {e}")))?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let root_id: String = row.get("host_root_id");
+        let root = root_map.get(&root_id);
+        let users_json: String = row.get("valid_users_json");
+        let valid_users: Vec<String> = serde_json::from_str(&users_json).unwrap_or_default();
+        out.push(SmbShareDto {
+            id: row.get("id"),
+            share_name: row.get("share_name"),
+            host_root_id: root_id,
+            root_label: root.map(|r| r.label.clone()).unwrap_or_else(|| "(missing root)".into()),
+            root_status: root.map(|r| r.status.clone()).unwrap_or_else(|| "degraded".into()),
+            relative_path: row.get("relative_path"),
+            resolved_path: row.get("resolved_path"),
+            comment: row.get("comment"),
+            read_only: row.get::<i64, _>("read_only") != 0,
+            guest_ok: row.get::<i64, _>("guest_ok") != 0,
+            browseable: row.get::<i64, _>("browseable") != 0,
+            valid_users,
+            enabled: row.get::<i64, _>("enabled") != 0,
+            created_at: row.get("created_at"),
+            updated_at: row.get("updated_at"),
+        });
+    }
+    Ok(out)
+}
+
+fn shares_to_specs(shares: &[SmbShareDto]) -> Vec<SmbShareSpec> {
+    shares
+        .iter()
+        .filter(|s| s.enabled)
+        .map(|s| SmbShareSpec {
+            share_name: s.share_name.clone(),
+            path: s.resolved_path.clone(),
+            comment: s.comment.clone(),
+            read_only: s.read_only,
+            guest_ok: s.guest_ok,
+            browseable: s.browseable,
+            valid_users: s.valid_users.clone(),
+        })
+        .collect()
+}
+
+async fn try_apply_smb_specs(
+    specs: Vec<SmbShareSpec>,
+) -> AppResult<(bool, SmbStatusInfo, Option<String>)> {
+    let op_id = format!("smb-{}", uuid::Uuid::new_v4());
+    match StorageHelperClient::default()
+        .smb_apply_config(&op_id, specs)
+        .await
+    {
+        Ok(status) => Ok((true, status, None)),
+        Err(err) => Ok((false, fallback_smb_status(), Some(err.message()))),
+    }
+}
+
+async fn audit_smb_change(
+    state: &AppState,
+    admin: &AdminUser,
+    action: &str,
+    id: &str,
+    description: String,
+    applied: bool,
+    ip: String,
+) {
+    let log = AuditLog::new(action)
+        .actor(&admin.0)
+        .object("smb_share", id)
+        .detail(if applied {
+            description
+        } else {
+            format!("{description}; Samba apply failed, DB and live config may differ")
+        })
+        .ip(ip);
+    audit::record_with_events(
+        &state.db,
+        &state.events,
+        if applied { log.success() } else { log.failure() },
+    )
+    .await;
+}
+
+/// GET /api/admin/smb/status — Samba daemon, include mode, and helper status.
+async fn smb_status(
+    State(_state): State<AppState>,
+    _admin: AdminUser,
+) -> AppResult<Json<serde_json::Value>> {
+    let client = StorageHelperClient::default();
+    match client.smb_status().await {
+        Ok(status) => Ok(Json(json!({
+            "helperAvailable": true,
+            "status": status,
+        }))),
+        Err(HelperError::Unavailable(msg)) => Ok(Json(json!({
+            "helperAvailable": false,
+            "helperError": msg,
+            "status": fallback_smb_status(),
+        }))),
+        Err(err) => Err(map_helper_error(err)),
+    }
+}
+
+/// GET /api/admin/smb/shares — all RAST-managed SMB shares.
+async fn list_smb_shares(
+    State(state): State<AppState>,
+    _admin: AdminUser,
+) -> AppResult<Json<serde_json::Value>> {
+    let shares = load_smb_shares(&state).await?;
+    Ok(Json(json!({ "shares": shares })))
+}
+
+/// POST /api/admin/smb/shares — create a validated SMB share under an approved
+/// registered host root and apply `/etc/samba/smb.rast.conf` if helper is on.
+async fn create_smb_share(
+    State(state): State<AppState>,
+    admin: AdminUser,
+    ip: ClientIp,
+    Json(body): Json<CreateSmbShareBody>,
+) -> AppResult<(StatusCode, Json<serde_json::Value>)> {
+    let root = host_storage::resolve_registered_root(&state.db, &body.host_root_id).await?;
+    if root.readonly() && !body.read_only {
+        return Err(AppError::bad_request(
+            "selected host root is read-only; SMB share must also be read-only",
+        ));
+    }
+    let rel = if body.relative_path.trim().is_empty() {
+        "/"
+    } else {
+        body.relative_path.trim()
+    };
+    let resolved = host_storage::resolve_host_path(&root.base, rel)?;
+    let meta = tokio::fs::symlink_metadata(&resolved)
+        .await
+        .map_err(|_| AppError::NotFound("target folder does not exist under host root"))?;
+    if !meta.is_dir() {
+        return Err(AppError::bad_request("SMB share target must be a directory"));
+    }
+    let resolved_str = resolved.to_string_lossy().into_owned();
+    let spec = smb::validate_share_spec(&SmbShareSpec {
+        share_name: body.share_name,
+        path: resolved_str.clone(),
+        comment: body.comment,
+        read_only: body.read_only,
+        guest_ok: body.guest_ok,
+        browseable: body.browseable,
+        valid_users: body.valid_users,
+    })
+    .map_err(AppError::bad_request)?;
+
+    let existing = load_smb_shares(&state).await?;
+    if existing
+        .iter()
+        .any(|s| s.share_name.eq_ignore_ascii_case(&spec.share_name))
+    {
+        return Err(AppError::conflict(format!(
+            "SMB share '{}' already exists",
+            spec.share_name
+        )));
+    }
+
+    let id = uuid::Uuid::new_v4().to_string();
+    let now = crate::db::now_ms();
+    let users_json = serde_json::to_string(&spec.valid_users).unwrap_or_else(|_| "[]".into());
+    sqlx::query(
+        "INSERT INTO smb_shares \
+         (id, share_name, host_root_id, relative_path, resolved_path, comment, read_only, \
+          guest_ok, browseable, valid_users_json, enabled, created_by, created_at, updated_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&id)
+    .bind(&spec.share_name)
+    .bind(&root.id)
+    .bind(rel)
+    .bind(&resolved_str)
+    .bind(&spec.comment)
+    .bind(if spec.read_only { 1 } else { 0 })
+    .bind(if spec.guest_ok { 1 } else { 0 })
+    .bind(if spec.browseable { 1 } else { 0 })
+    .bind(&users_json)
+    .bind(if body.enabled { 1 } else { 0 })
+    .bind(admin.0.id)
+    .bind(now)
+    .bind(now)
+    .execute(&state.db)
+    .await
+    .map_err(|e| AppError::internal(format!("cannot save SMB share: {e}")))?;
+
+    let mut proposed_specs = shares_to_specs(&existing);
+    if body.enabled {
+        proposed_specs.push(spec.clone());
+    }
+    let (applied, status, apply_warning) = try_apply_smb_specs(proposed_specs).await?;
+
+    audit_smb_change(
+        &state,
+        &admin,
+        "smb.share.create",
+        &id,
+        format!("Created SMB share {} -> {}", spec.share_name, resolved_str),
+        applied,
+        ip.as_string(),
+    )
+    .await;
+
+    let shares = load_smb_shares(&state).await?;
+    let created = shares.into_iter().find(|s| s.id == id);
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "share": created,
+            "applied": applied,
+            "status": status,
+            "applyWarning": apply_warning,
+        })),
+    ))
+}
+
+/// PATCH /api/admin/smb/shares/{id} — update share policy and re-apply Samba config.
+async fn update_smb_share(
+    State(state): State<AppState>,
+    admin: AdminUser,
+    ip: ClientIp,
+    Path(id): Path<String>,
+    Json(body): Json<UpdateSmbShareBody>,
+) -> AppResult<Json<serde_json::Value>> {
+    let existing = load_smb_shares(&state).await?;
+    let current = existing
+        .iter()
+        .find(|s| s.id == id)
+        .cloned()
+        .ok_or(AppError::NotFound("SMB share not found"))?;
+
+    let root = host_storage::resolve_registered_root(&state.db, &current.host_root_id).await?;
+    let next_read_only = body.read_only.unwrap_or(current.read_only);
+    if root.readonly() && !next_read_only {
+        return Err(AppError::bad_request(
+            "selected host root is read-only; SMB share must also be read-only",
+        ));
+    }
+    let next_guest_ok = body.guest_ok.unwrap_or(current.guest_ok);
+    let next_browseable = body.browseable.unwrap_or(current.browseable);
+    let next_enabled = body.enabled.unwrap_or(current.enabled);
+    let next_comment = body.comment.unwrap_or(current.comment);
+    let next_users = body.valid_users.unwrap_or(current.valid_users);
+
+    let spec = smb::validate_share_spec(&SmbShareSpec {
+        share_name: current.share_name.clone(),
+        path: current.resolved_path.clone(),
+        comment: next_comment,
+        read_only: next_read_only,
+        guest_ok: next_guest_ok,
+        browseable: next_browseable,
+        valid_users: next_users,
+    })
+    .map_err(AppError::bad_request)?;
+
+    let users_json = serde_json::to_string(&spec.valid_users).unwrap_or_else(|_| "[]".into());
+    sqlx::query(
+        "UPDATE smb_shares SET comment = ?, read_only = ?, guest_ok = ?, browseable = ?, \
+         valid_users_json = ?, enabled = ?, updated_at = ? WHERE id = ?",
+    )
+    .bind(&spec.comment)
+    .bind(if spec.read_only { 1 } else { 0 })
+    .bind(if spec.guest_ok { 1 } else { 0 })
+    .bind(if spec.browseable { 1 } else { 0 })
+    .bind(&users_json)
+    .bind(if next_enabled { 1 } else { 0 })
+    .bind(crate::db::now_ms())
+    .bind(&id)
+    .execute(&state.db)
+    .await
+    .map_err(|e| AppError::internal(format!("cannot update SMB share: {e}")))?;
+
+    let mut proposed_specs = Vec::new();
+    for s in &existing {
+        if s.id == id {
+            if next_enabled {
+                proposed_specs.push(spec.clone());
+            }
+        } else if s.enabled {
+            proposed_specs.push(SmbShareSpec {
+                share_name: s.share_name.clone(),
+                path: s.resolved_path.clone(),
+                comment: s.comment.clone(),
+                read_only: s.read_only,
+                guest_ok: s.guest_ok,
+                browseable: s.browseable,
+                valid_users: s.valid_users.clone(),
+            });
+        }
+    }
+    let (applied, status, apply_warning) = try_apply_smb_specs(proposed_specs).await?;
+
+    audit_smb_change(
+        &state,
+        &admin,
+        "smb.share.update",
+        &id,
+        format!("Updated SMB share {}", spec.share_name),
+        applied,
+        ip.as_string(),
+    )
+    .await;
+
+    let shares = load_smb_shares(&state).await?;
+    let updated = shares.into_iter().find(|s| s.id == id);
+    Ok(Json(json!({
+        "share": updated,
+        "applied": applied,
+        "status": status,
+        "applyWarning": apply_warning,
+    })))
+}
+
+/// DELETE /api/admin/smb/shares/{id} — remove a RAST-managed SMB share and
+/// re-apply `/etc/samba/smb.rast.conf` (never deletes host directory data).
+async fn delete_smb_share(
+    State(state): State<AppState>,
+    admin: AdminUser,
+    ip: ClientIp,
+    Path(id): Path<String>,
+) -> AppResult<Json<serde_json::Value>> {
+    let existing = load_smb_shares(&state).await?;
+    let target = existing
+        .iter()
+        .find(|s| s.id == id)
+        .cloned()
+        .ok_or(AppError::NotFound("SMB share not found"))?;
+    sqlx::query("DELETE FROM smb_shares WHERE id = ?")
+        .bind(&id)
+        .execute(&state.db)
+        .await
+        .map_err(|e| AppError::internal(format!("cannot delete SMB share: {e}")))?;
+
+    let remaining_specs: Vec<SmbShareSpec> = existing
+        .iter()
+        .filter(|s| s.id != id && s.enabled)
+        .map(|s| SmbShareSpec {
+            share_name: s.share_name.clone(),
+            path: s.resolved_path.clone(),
+            comment: s.comment.clone(),
+            read_only: s.read_only,
+            guest_ok: s.guest_ok,
+            browseable: s.browseable,
+            valid_users: s.valid_users.clone(),
+        })
+        .collect();
+    let (applied, status, apply_warning) = try_apply_smb_specs(remaining_specs).await?;
+
+
+    audit_smb_change(
+        &state,
+        &admin,
+        "smb.share.delete",
+        &id,
+        format!("Removed SMB share {}", target.share_name),
+        applied,
+        ip.as_string(),
+    )
+    .await;
+
+    Ok(Json(json!({
+        "ok": true,
+        "applied": applied,
+        "status": status,
+        "applyWarning": apply_warning,
+    })))
+}
+
+/// POST /api/admin/smb/apply — render and apply `/etc/samba/smb.rast.conf`.
+async fn apply_smb_config(
+    State(state): State<AppState>,
+    admin: AdminUser,
+    ip: ClientIp,
+) -> AppResult<Json<serde_json::Value>> {
+    let shares = load_smb_shares(&state).await?;
+    let specs = shares_to_specs(&shares);
+    smb::render_smb_rast_conf(&specs).map_err(AppError::bad_request)?;
+    let op_id = format!("smb-{}", uuid::Uuid::new_v4());
+    let status = StorageHelperClient::default()
+        .smb_apply_config(&op_id, specs)
+        .await
+        .map_err(map_helper_error)?;
+    audit::record_with_events(
+        &state.db,
+        &state.events,
+        AuditLog::new("smb.config.apply")
+            .actor(&admin.0)
+            .object("smb", "smb.rast.conf")
+            .success()
+            .detail("Applied RAST SMB share configuration".to_string())
+            .ip(ip.as_string()),
+    )
+    .await;
+    Ok(Json(json!({ "ok": true, "status": status })))
+}
+
+fn read_eligible_unix_users() -> Vec<String> {
+    let Ok(text) = std::fs::read_to_string("/etc/passwd") else {
+        return Vec::new();
+    };
+    let mut users = Vec::new();
+    for line in text.lines() {
+        let parts: Vec<&str> = line.split(':').collect();
+        if parts.len() < 4 {
+            continue;
+        }
+        let username = parts[0];
+        let Ok(uid) = parts[2].parse::<u32>() else {
+            continue;
+        };
+        if (1000..60000).contains(&uid) && smb::validate_smb_username(username).is_ok() {
+            users.push(username.to_string());
+        }
+    }
+    users.sort();
+    users
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpsertSmbAccountBody {
+    username: String,
+    password: String,
+    #[serde(default)]
+    note: String,
+}
+
+/// GET /api/admin/smb/accounts — Samba accounts configured through RAST plus
+/// eligible local non-system Unix usernames (`1000 <= uid < 60000`).
+async fn list_smb_accounts(
+    State(state): State<AppState>,
+    _admin: AdminUser,
+) -> AppResult<Json<serde_json::Value>> {
+    let rows = sqlx::query(
+        "SELECT username, note, enabled, updated_at FROM smb_accounts ORDER BY username",
+    )
+    .fetch_all(&state.db)
+    .await
+    .map_err(|e| AppError::internal(format!("cannot load SMB accounts: {e}")))?;
+
+    let accounts: Vec<serde_json::Value> = rows
+        .into_iter()
+        .map(|row| {
+            json!({
+                "username": row.get::<String, _>("username"),
+                "note": row.get::<String, _>("note"),
+                "enabled": row.get::<i64, _>("enabled") != 0,
+                "updatedAt": row.get::<i64, _>("updated_at"),
+            })
+        })
+        .collect();
+
+    Ok(Json(json!({
+        "accounts": accounts,
+        "eligibleUnixUsers": read_eligible_unix_users(),
+    })))
+}
+
+/// POST /api/admin/smb/accounts — set a Samba password via helper stdin
+/// (`smbpasswd -s -a`). Passwords are never persisted or logged.
+async fn upsert_smb_account(
+    State(state): State<AppState>,
+    admin: AdminUser,
+    ip: ClientIp,
+    Json(body): Json<UpsertSmbAccountBody>,
+) -> AppResult<Json<serde_json::Value>> {
+    let username = smb::validate_smb_username(&body.username).map_err(AppError::bad_request)?;
+    if body.password.is_empty()
+        || body.password.len() > 128
+        || body.password.contains('\n')
+        || body.password.contains('\r')
+        || body.password.contains('\0')
+    {
+        return Err(AppError::bad_request(
+            "password must be 1..128 characters without newline or NUL",
+        ));
+    }
+    let op_id = format!("smb-pw-{}", uuid::Uuid::new_v4());
+    StorageHelperClient::default()
+        .smb_set_password(&op_id, &username, &body.password)
+        .await
+        .map_err(map_helper_error)?;
+
+    let note = smb::sanitize_comment(&body.note);
+    let now = crate::db::now_ms();
+    sqlx::query(
+        "INSERT INTO smb_accounts (username, note, enabled, updated_at) VALUES (?, ?, 1, ?) \
+         ON CONFLICT(username) DO UPDATE SET note = excluded.note, enabled = 1, updated_at = excluded.updated_at",
+    )
+    .bind(&username)
+    .bind(&note)
+    .bind(now)
+    .execute(&state.db)
+    .await
+    .map_err(|e| AppError::internal(format!("cannot save SMB account record: {e}")))?;
+
+    audit::record_with_events(
+        &state.db,
+        &state.events,
+        AuditLog::new("smb.account.upsert")
+            .actor(&admin.0)
+            .object("smb_account", &username)
+            .success()
+            .detail(format!("Configured SMB access for user {username}"))
+            .ip(ip.as_string()),
+    )
+    .await;
+
+    Ok(Json(json!({ "ok": true, "username": username })))
+}
+
+/// POST /api/admin/smb/accounts/{username}/disable — disable SMB login.
+async fn disable_smb_account(
+    State(state): State<AppState>,
+    admin: AdminUser,
+    ip: ClientIp,
+    Path(username): Path<String>,
+) -> AppResult<Json<serde_json::Value>> {
+    let username = smb::validate_smb_username(&username).map_err(AppError::bad_request)?;
+    let op_id = format!("smb-dis-{}", uuid::Uuid::new_v4());
+    StorageHelperClient::default()
+        .smb_disable_user(&op_id, &username)
+        .await
+        .map_err(map_helper_error)?;
+
+    sqlx::query("UPDATE smb_accounts SET enabled = 0, updated_at = ? WHERE username = ?")
+        .bind(crate::db::now_ms())
+        .bind(&username)
+        .execute(&state.db)
+        .await
+        .map_err(|e| AppError::internal(format!("cannot update SMB account record: {e}")))?;
+
+    audit::record_with_events(
+        &state.db,
+        &state.events,
+        AuditLog::new("smb.account.disable")
+            .actor(&admin.0)
+            .object("smb_account", &username)
+            .success()
+            .detail(format!("Disabled SMB access for user {username}"))
+            .ip(ip.as_string()),
+    )
+    .await;
+
+    Ok(Json(json!({ "ok": true, "username": username })))
 }

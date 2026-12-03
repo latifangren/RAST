@@ -112,6 +112,24 @@ interface ReportView {
   adoptedMounts: string[];
 }
 
+interface CasaSmbPreview {
+  configPath: string;
+  readable: boolean;
+  error?: string | null;
+  includeMode: string;
+  migrationIsOptIn: boolean;
+  writesConfig: boolean;
+  shares: Array<{
+    shareName: string;
+    path: string;
+    readOnly: boolean;
+    guestOk: boolean;
+    forceUser?: string | null;
+    safePath: boolean;
+    warnings: string[];
+  }>;
+}
+
 class CasaOsApp {
   private readonly ctx: AppContext;
   private readonly content: HTMLElement;
@@ -159,15 +177,20 @@ class CasaOsApp {
         signal: controller.signal,
       });
       if (this.disposed || controller.signal.aborted) return;
-      // Readiness is best-effort: an older backend has no endpoint, and
-      // the report stays usable without the removal section.
-      const readiness = await this.ctx.api
-        .get<ReadinessView>("/api/admin/storage/casaos/removal-readiness", undefined, {
-          signal: controller.signal,
-        })
-        .catch(() => null);
+      const [readiness, smbPreview] = await Promise.all([
+        this.ctx.api
+          .get<ReadinessView>("/api/admin/storage/casaos/removal-readiness", undefined, {
+            signal: controller.signal,
+          })
+          .catch(() => null),
+        this.ctx.api
+          .get<CasaSmbPreview>("/api/admin/storage/casaos/smb-preview", undefined, {
+            signal: controller.signal,
+          })
+          .catch(() => null),
+      ]);
       if (this.disposed || controller.signal.aborted) return;
-      this.render(report, readiness);
+      this.render(report, readiness, smbPreview);
       this.status.textContent = `Report from ${new Date(report.generatedAtMs).toLocaleString()}. Read-only: nothing here moves, deletes or starts anything.`;
     } catch (error) {
       if (this.disposed || controller.signal.aborted) return;
@@ -179,7 +202,11 @@ class CasaOsApp {
     }
   }
 
-  private render(report: ReportView, readiness: ReadinessView | null): void {
+  private render(
+    report: ReportView,
+    readiness: ReadinessView | null,
+    smbPreview: CasaSmbPreview | null,
+  ): void {
     clear(this.content);
     const detection = report.detected
       ? `CasaOS detected — AppData at ${report.appdataPath} is readable.`
@@ -344,6 +371,55 @@ class CasaOsApp {
     if (report.apps.length === 0) {
       this.content.append(h("p", { class: "muted" }, "No CasaOS apps installed under /DATA/AppData."));
     }
+
+    this.content.append(
+      h("h3", {}, "CasaOS SMB Migration Preview"),
+      h(
+        "p",
+        { class: "small muted" },
+        "Read-only preview of /etc/samba/smb.casa.conf. Nothing is imported or written; choose shares manually after reviewing warnings.",
+      ),
+      !smbPreview
+        ? h("p", { class: "muted" }, "SMB preview endpoint is unavailable.")
+        : !smbPreview.readable
+          ? h("p", { class: "muted" }, smbPreview.error ?? "CasaOS SMB config was not found.")
+          : smbPreview.shares.length === 0
+            ? h("p", { class: "muted" }, "No CasaOS SMB shares found.")
+            : h(
+                "table",
+                { class: "table" },
+                h(
+                  "thead",
+                  {},
+                  h("tr", {}, h("th", {}, "Share"), h("th", {}, "Path"), h("th", {}, "Settings"), h("th", {}, "Warnings")),
+                ),
+                h(
+                  "tbody",
+                  {},
+                  ...smbPreview.shares.map((share) =>
+                    h(
+                      "tr",
+                      {},
+                      h("td", {}, `[${share.shareName}]`),
+                      h("td", {}, h("code", {}, share.path)),
+                      h(
+                        "td",
+                        {},
+                        `${share.readOnly ? "read-only" : "read/write"}; ${share.guestOk ? "guest allowed" : "authenticated"}`,
+                        share.forceUser ? h("div", { class: "small muted" }, `force user: ${share.forceUser}`) : null,
+                      ),
+                      h(
+                        "td",
+                        {},
+                        share.safePath && share.warnings.length === 0
+                          ? h("span", { class: "badge ok" }, "Review required")
+                          : h("span", { class: "badge warn" }, share.warnings.join("; ") || "Unsafe path"),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+    );
   }
 
   private mountRow(mount: MountView, adoptedMounts: string[]): HTMLElement {
@@ -442,8 +518,8 @@ class CasaOsApp {
 
   private async importApp(app: AppView): Promise<void> {
     try {
-      await this.ctx.api.post(`/api/admin/storage/casaos/apps/${encodeURIComponent(app.name)}/import`);
-      this.ctx.toast.success(`CasaOS app ${app.name} imported as metadata`);
+          await this.ctx.api.post(`/api/admin/storage/casaos/apps/${encodeURIComponent(app.name)}/adopt`);
+          this.ctx.toast.success(`CasaOS app ${app.name} recorded as metadata; CasaOS still manages its containers`);
       await this.refresh();
     } catch (error) {
       this.ctx.toast.error(`Could not import app: ${errorMessage(error)}`);
@@ -570,7 +646,7 @@ class CasaOsApp {
                   type: "button",
                   onClick: () => void this.importApp(app),
                 },
-                "Import",
+                "Adopt metadata",
               )
             : imported
               ? h("span", { class: "small faint" }, "imported")

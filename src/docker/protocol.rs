@@ -290,6 +290,12 @@ pub struct WorkerRequest {
     /// Terminal height in rows (`container-exec` only; clamped).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rows: Option<u16>,
+    /// Optional Compose project name override for adopted / CasaOS Store apps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    /// Optional compatibility policy (curated bind roots, host network, devices).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<super::compose::ComposePolicy>,
 }
 
 impl WorkerRequest {
@@ -306,7 +312,19 @@ impl WorkerRequest {
             volume: None,
             cols: None,
             rows: None,
+            project: None,
+            policy: None,
         }
+    }
+
+    pub fn project(mut self, project: impl Into<String>) -> Self {
+        self.project = Some(project.into());
+        self
+    }
+
+    pub fn policy(mut self, policy: super::compose::ComposePolicy) -> Self {
+        self.policy = Some(policy);
+        self
     }
 
     pub fn slug(mut self, slug: impl Into<String>) -> Self {
@@ -414,6 +432,7 @@ pub enum ValidatedAction {
         compose_path: PathBuf,
         env_path: PathBuf,
         project: String,
+        policy: super::compose::ComposePolicy,
         tail: Option<u32>,
         /// Only set for `compose-logs-since`: Unix seconds cursor.
         since_secs: Option<i64>,
@@ -540,12 +559,26 @@ pub fn validate_request(req: &WorkerRequest, apps_dir: &Path) -> Result<Validate
             if req.ids.is_some() {
                 return Err(format!("{} does not accept container ids", op.as_str()));
             }
-            accept_only(req, &["slug", "tail", "sinceSecs"])?;
+            accept_only(req, &["slug", "tail", "sinceSecs", "project", "policy"])?;
             let slug = req
                 .slug
                 .as_deref()
                 .ok_or_else(|| format!("{} requires `slug`", op.as_str()))?;
             validate_slug(slug)?;
+            let project = match req.project.as_deref() {
+                Some(p) => {
+                    validate_project_name(p)?;
+                    p.to_string()
+                }
+                None => project_name(slug),
+            };
+            let policy = match &req.policy {
+                Some(pol) => {
+                    super::compose::validate_policy(pol)?;
+                    pol.clone()
+                }
+                None => super::compose::ComposePolicy::default(),
+            };
             let tail = match op {
                 WorkerOp::Logs => Some(req.tail.unwrap_or(DEFAULT_LOG_TAIL).clamp(1, MAX_LOG_TAIL)),
                 WorkerOp::ComposeLogsSince => Some(
@@ -574,13 +607,32 @@ pub fn validate_request(req: &WorkerRequest, apps_dir: &Path) -> Result<Validate
                 app_dir: apps_dir.join(slug),
                 compose_path: apps_dir.join(slug).join("compose.yaml"),
                 env_path: apps_dir.join(slug).join(".env"),
-                project: project_name(slug),
+                project,
+                policy,
                 tail,
                 since_secs,
             })
         }
         other => Err(format!("operation '{}' is not supported", other.as_str())),
     }
+}
+
+pub fn validate_project_name(name: &str) -> Result<(), String> {
+    if name.is_empty() || name.len() > 64 {
+        return Err("project name must be 1..64 characters".into());
+    }
+    let mut chars = name.chars();
+    let first = chars.next().unwrap_or(' ');
+    if !(first.is_ascii_lowercase() || first.is_ascii_digit()) {
+        return Err("project name must start with a lowercase letter or digit".into());
+    }
+    if !name
+        .chars()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+    {
+        return Err("project name may only contain lowercase letters, digits, '-' or '_'".into());
+    }
+    Ok(())
 }
 
 fn reject_extra_args(req: &WorkerRequest) -> Result<(), String> {
@@ -593,6 +645,8 @@ fn reject_extra_args(req: &WorkerRequest) -> Result<(), String> {
         || req.volume.is_some()
         || req.cols.is_some()
         || req.rows.is_some()
+        || req.project.is_some()
+        || req.policy.is_some()
     {
         return Err(format!("{} accepts no arguments", req.op.as_str()));
     }
@@ -611,6 +665,8 @@ fn accept_only(req: &WorkerRequest, allowed: &[&str]) -> Result<(), String> {
         ("volume", req.volume.is_some()),
         ("cols", req.cols.is_some()),
         ("rows", req.rows.is_some()),
+        ("project", req.project.is_some()),
+        ("policy", req.policy.is_some()),
     ];
     for (name, set) in present {
         if set && !allowed.contains(&name) {

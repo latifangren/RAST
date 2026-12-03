@@ -103,7 +103,7 @@ pub fn normalize_scopes(scopes: &[String]) -> AppResult<Vec<String>> {
         }
         if !known.contains(scope.as_str()) {
             return Err(AppError::bad_request(format!(
-                "unknown backup scope {scope:?}; valid scopes: db, config, users, apps, system"
+                "unknown backup scope {scope:?}; valid scopes: db, config, users, apps, system, data"
             )));
         }
         if !out.contains(&scope) {
@@ -1044,6 +1044,62 @@ pub async fn test_restore(archive: &Path) -> AppResult<Value> {
         }));
     }
 
+    // DATA scope is a distinct, helper-produced archive artifact. RAST's
+    // unprivileged walker intentionally cannot claim completeness for /DATA.
+    let mut data_ok = true;
+    if manifest.scopes.iter().any(|s| s == "data") {
+        let data_manifest_path = extract_dir.join("manifest-data.json");
+        let data_manifest: Option<Value> = std::fs::read_to_string(&data_manifest_path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok());
+        match data_manifest {
+            Some(ref value)
+                if value.get("scope").and_then(Value::as_str) == Some("data")
+                    && value.get("source").and_then(Value::as_str) == Some("/DATA") =>
+            {
+                let entries = value.get("entries").and_then(Value::as_array).cloned().unwrap_or_default();
+                let mut mismatches = Vec::new();
+                for expected in &entries {
+                    let Some(path) = expected.get("path").and_then(Value::as_str) else {
+                        mismatches.push("(missing path)".to_string());
+                        continue;
+                    };
+                    let rel = Path::new(path);
+                    if rel.is_absolute() || rel.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+                        mismatches.push(path.to_string());
+                        continue;
+                    }
+                    match actual_entries.get(path) {
+                        Some((size, sha))
+                            if Some(*size) == expected.get("size").and_then(Value::as_u64)
+                                && Some(sha.as_str()) == expected.get("sha256").and_then(Value::as_str) => {}
+                        _ => mismatches.push(path.to_string()),
+                    }
+                }
+                data_ok = mismatches.is_empty();
+                steps.push(json!({
+                    "id": "data",
+                    "label": "/DATA archive contents and SHA-256",
+                    "ok": data_ok,
+                    "detail": if data_ok {
+                        format!("Verified {} privileged /DATA file entries; restore remains a dry run", entries.len())
+                    } else {
+                        format!("/DATA entry mismatch: {}", mismatches.join(", "))
+                    },
+                }));
+            }
+            _ => {
+                data_ok = false;
+                steps.push(json!({
+                    "id": "data",
+                    "label": "/DATA archive contents and SHA-256",
+                    "ok": false,
+                    "detail": "Archive declares data scope but lacks a valid privileged /DATA manifest",
+                }));
+            }
+        }
+    }
+
     // 7. Full server snapshot check (`system` scope, if included).
     let mut system_ok = true;
     let mut system_summary = Value::Null;
@@ -1173,7 +1229,7 @@ pub async fn test_restore(archive: &Path) -> AppResult<Value> {
         }
     }
 
-    let all_ok = checksums_ok && db_ok && config_ok && apps_ok && system_ok;
+    let all_ok = checksums_ok && db_ok && config_ok && apps_ok && system_ok && data_ok;
 
     Ok(json!({
         "ok": all_ok,

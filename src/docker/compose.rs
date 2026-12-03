@@ -69,6 +69,111 @@ const DANGEROUS_CAPS: &[&str] = &[
     "DAC_OVERRIDE",
 ];
 
+/// System directories that may never be approved as Compose bind-mount roots,
+/// even through an explicit compatibility policy.
+const FORBIDDEN_POLICY_PREFIXES: &[&str] = &[
+    "/etc", "/usr", "/boot", "/bin", "/sbin", "/lib", "/lib64", "/proc", "/sys", "/dev", "/run",
+    "/root", "/var",
+];
+
+/// Curated compatibility policy for admin-approved CasaOS Store / adopted
+/// containers. Normal `/api/apps` deployments use `ComposePolicy::default()`
+/// (strict `<app_dir>/data`-only sandbox).
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ComposePolicy {
+    #[serde(default)]
+    pub allowed_bind_roots: Vec<PathBuf>,
+    #[serde(default)]
+    pub allow_host_network: bool,
+    #[serde(default)]
+    pub allowed_caps: Vec<String>,
+    #[serde(default)]
+    pub allowed_devices: Vec<String>,
+}
+
+/// True when `root` is a safe non-system directory that may be approved for
+/// Compose bind mounts.
+pub fn is_safe_policy_root(root: &Path) -> bool {
+    if !root.is_absolute() {
+        return false;
+    }
+    let Some(norm) = normalize_lexical(root) else {
+        return false;
+    };
+    if norm.components().count() < 2 {
+        return false;
+    }
+    let s = norm.to_string_lossy();
+    if s.contains("docker.sock") || s.contains("secret.key") {
+        return false;
+    }
+    !FORBIDDEN_POLICY_PREFIXES
+        .iter()
+        .any(|prefix| norm.starts_with(prefix))
+}
+
+/// True when `device` is a safe allowlistable device path (e.g. `/dev/dri`).
+/// Refuses raw disks, kernel memory, and non-`/dev/` paths.
+pub fn is_safe_device_path(device: &str) -> bool {
+    let trimmed = device.trim();
+    if !trimmed.starts_with("/dev/") || trimmed.contains("..") || trimmed.contains(':') {
+        return false;
+    }
+    let rest = &trimmed["/dev/".len()..];
+    if rest.is_empty() {
+        return false;
+    }
+    let lower = rest.to_ascii_lowercase();
+    !(lower == "mem"
+        || lower == "kmem"
+        || lower == "port"
+        || lower.starts_with("sd")
+        || lower.starts_with("hd")
+        || lower.starts_with("vd")
+        || lower.starts_with("nvme")
+        || lower.starts_with("mmcblk")
+        || lower.starts_with("mapper"))
+}
+
+/// Validate a [`ComposePolicy`] before sending it to the Docker worker.
+pub fn validate_policy(policy: &ComposePolicy) -> Result<(), String> {
+    if policy.allowed_bind_roots.len() > 64 {
+        return Err("too many allowed bind roots in compose policy".into());
+    }
+    for root in &policy.allowed_bind_roots {
+        if !is_safe_policy_root(root) {
+            return Err(format!(
+                "bind root '{}' is not an allowed non-system directory",
+                root.display()
+            ));
+        }
+    }
+    if policy.allowed_caps.len() > 32 {
+        return Err("too many capabilities in compose policy".into());
+    }
+    for cap in &policy.allowed_caps {
+        let upper = cap.trim().to_ascii_uppercase();
+        let norm = upper.strip_prefix("CAP_").unwrap_or(&upper);
+        if DANGEROUS_CAPS.contains(&norm) {
+            return Err(format!(
+                "capability '{cap}' cannot be granted in compose policy"
+            ));
+        }
+    }
+    if policy.allowed_devices.len() > 16 {
+        return Err("too many devices in compose policy".into());
+    }
+    for dev in &policy.allowed_devices {
+        if !is_safe_device_path(dev) {
+            return Err(format!(
+                "device '{dev}' is not permitted in compose policy"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Cheap structural check before the text is written to disk / handed to
 /// Compose. `slug` is only used in error messages.
 pub fn check_compose_text(text: &str, slug: &str) -> Result<(), String> {
@@ -145,7 +250,7 @@ impl ComposeSummary {
 }
 
 /// Validate the normalized config (`docker compose config --format json`) for
-/// one managed application.
+/// one managed application using the strict default sandbox policy.
 ///
 /// `app_dir` is `<data_dir>/apps/<slug>`; only `<app_dir>/data` may be used as
 /// the source of bind mounts, and only `<app_dir>` may contain config/secret
@@ -154,6 +259,17 @@ pub fn validate_normalized_config(
     config: &Value,
     app_dir: &Path,
 ) -> Result<ComposeSummary, String> {
+    validate_normalized_config_with_policy(config, app_dir, &ComposePolicy::default())
+}
+
+/// Validate the normalized config (`docker compose config --format json`) with
+/// an explicit [`ComposePolicy`].
+pub fn validate_normalized_config_with_policy(
+    config: &Value,
+    app_dir: &Path,
+    policy: &ComposePolicy,
+) -> Result<ComposeSummary, String> {
+    validate_policy(policy)?;
     let app_dir = normalize_lexical(app_dir)
         .ok_or_else(|| "internal error: invalid application directory".to_string())?;
     let data_root = app_dir.join("data");
@@ -330,7 +446,8 @@ pub fn validate_normalized_config(
             }
         }
         if let Some(network_mode) = service.get("network_mode").and_then(Value::as_str) {
-            if !matches!(network_mode, "bridge" | "none") {
+            let allowed_host = network_mode == "host" && policy.allow_host_network;
+            if !matches!(network_mode, "bridge" | "none") && !allowed_host {
                 return Err(format!(
                     "service '{service_name}' uses network_mode '{network_mode}'; host/container networking is not allowed"
                 ));
@@ -342,10 +459,20 @@ pub fn validate_normalized_config(
             ));
         }
         if let Some(devices) = service.get("devices").and_then(Value::as_array) {
-            if !devices.is_empty() {
-                return Err(format!(
-                    "service '{service_name}' requests device access, which is not allowed"
-                ));
+            for dev in devices {
+                let source = match dev {
+                    Value::String(s) => s.split(':').next().unwrap_or("").trim(),
+                    Value::Object(obj) => obj.get("source").and_then(Value::as_str).unwrap_or("").trim(),
+                    _ => "",
+                };
+                if source.is_empty()
+                    || !is_safe_device_path(source)
+                    || !policy.allowed_devices.iter().any(|allowed| allowed == source)
+                {
+                    return Err(format!(
+                        "service '{service_name}' requests device access ('{source}'), which is not allowed"
+                    ));
+                }
             }
         }
         if let Some(caps) = service.get("cap_add").and_then(Value::as_array) {
@@ -392,7 +519,12 @@ pub fn validate_normalized_config(
                 }
                 match spec.get("type").and_then(Value::as_str).unwrap_or("") {
                     "bind" => {
-                        if !path_is_within(&data_root, source) {
+                        let in_app_data = path_is_within(&data_root, source);
+                        let in_policy_root = policy
+                            .allowed_bind_roots
+                            .iter()
+                            .any(|root| is_safe_policy_root(root) && path_is_within(root, source));
+                        if !in_app_data && !in_policy_root {
                             return Err(format!(
                                 "service '{service_name}' bind-mounts '{source}', which is outside the app data directory"
                             ));
@@ -679,5 +811,41 @@ mod tests {
         assert!(!path_is_within(Path::new("/a/b"), "/a"));
         assert!(!path_is_within(Path::new("/a/b"), "relative/path"));
         assert!(!path_is_within(Path::new("/a/b"), "/a/b/../../etc"));
+    }
+
+    #[test]
+    fn policy_allows_scoped_casaos_mounts_and_host_network_only_when_approved() {
+        let mut cfg = sample_config();
+        cfg["services"]["web"]["network_mode"] = json!("host");
+        cfg["services"]["web"]["devices"] = json!(["/dev/dri:/dev/dri"]);
+        cfg["services"]["web"]["volumes"] = json!([
+            {"type": "bind", "source": "/DATA/AppData/alist/data", "target": "/opt/alist/data"}
+        ]);
+
+        // Default strict policy rejects all three.
+        assert!(validate_normalized_config(&cfg, &app_dir()).is_err());
+
+        // Curated policy allows them when explicitly opted in.
+        let policy = ComposePolicy {
+            allowed_bind_roots: vec![PathBuf::from("/DATA/AppData/alist")],
+            allow_host_network: true,
+            allowed_caps: vec![],
+            allowed_devices: vec!["/dev/dri".to_string()],
+        };
+        let summary = validate_normalized_config_with_policy(&cfg, &app_dir(), &policy)
+            .expect("curated policy should accept approved CasaOS mounts");
+        assert_eq!(summary.bind_mounts, 1);
+
+        // System roots and raw disks are always refused, even inside policy.
+        let bad_policy = ComposePolicy {
+            allowed_bind_roots: vec![PathBuf::from("/etc")],
+            ..Default::default()
+        };
+        assert!(validate_policy(&bad_policy).is_err());
+        let bad_dev = ComposePolicy {
+            allowed_devices: vec!["/dev/sda".to_string()],
+            ..Default::default()
+        };
+        assert!(validate_policy(&bad_dev).is_err());
     }
 }

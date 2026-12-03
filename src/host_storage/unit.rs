@@ -47,6 +47,8 @@ pub fn unit_text(binary: &Path, peer_user: &str) -> String {
          NoNewPrivileges=true\n\
          PrivateTmp=true\n\
          ProtectSystem=full\n\
+         ReadWritePaths=/etc/samba /var/lib/samba /var/lib/rast/backups\n\
+         ReadOnlyPaths=/DATA\n\
          ProtectHome=true\n\
          ProtectHostname=true\n\
          ProtectKernelTunables=true\n\

@@ -11,6 +11,7 @@ pub mod apphost;
 pub mod audit;
 pub mod auth;
 pub mod backup;
+pub mod casaos_store;
 pub mod config;
 pub mod db;
 pub mod docker;

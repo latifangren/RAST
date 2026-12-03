@@ -34,6 +34,7 @@ pub mod extract;
 pub mod jobs;
 pub mod policy;
 pub mod protocol;
+pub mod smb;
 pub mod unit;
 
 use std::{

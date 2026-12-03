@@ -18,6 +18,7 @@ import { renderNetworkTab } from "./network";
 import { renderSecurityTab } from "./security";
 import { renderSettingsTab } from "./settings";
 import { renderSharesTab } from "./shares";
+import { renderSmbTab } from "./smb";
 import { renderStorageTab } from "./storage";
 import { renderUpdateTab } from "./update";
 import { renderUsersTab } from "./users";
@@ -40,7 +41,7 @@ interface NavGroup {
 /** The sidebar's groups, in order. */
 const GROUPS: NavGroup[] = [
   { id: "personal", label: "Personal", tabs: ["profile", "appearance"] },
-  { id: "sharing", label: "File Sharing", tabs: ["shares", "users"] },
+  { id: "sharing", label: "File Sharing", tabs: ["shares", "smb", "users"] },
   { id: "connectivity", label: "Connectivity", tabs: ["network", "security", "mail"] },
   { id: "system", label: "System", tabs: ["storage", "components", "update", "settings"] },
 ];
@@ -58,6 +59,7 @@ const SEARCH: SearchEntry[] = [
   { tab: "profile", words: "account name avatar password two-factor 2fa authenticator sessions sign out devices" },
   { tab: "appearance", words: "theme dark light wallpaper desktop icons taskbar pinned apps colors" },
   { tab: "shares", words: "shared folders permissions access files" },
+  { tab: "smb", words: "samba smb cifs windows network shares drive file sharing smbpasswd" },
   { tab: "users", words: "accounts users groups members roles admin quota sign-in activity" },
   { tab: "network", words: "network ip address gateway dns hostname server name proxy" },
   { tab: "network", section: "interface", label: "Network Interface", words: "interface ethernet wifi wireless lan tailscale docker bridge mac speed" },
@@ -93,6 +95,7 @@ const TABS: TabDefinition[] = [
   { id: "appearance", label: "Appearance", icon: "wallpaper", adminOnly: false, render: renderAppearanceTab },
   { id: "users", label: "Users & Groups", userLabel: "My Groups", icon: "users", adminOnly: false, render: renderUsersTab },
   { id: "shares", label: "Shared folders", icon: "share", adminOnly: false, render: renderSharesTab },
+  { id: "smb", label: "Samba (SMB)", icon: "folder", adminOnly: true, render: renderSmbTab },
   { id: "storage", label: "Storage", icon: "disk", adminOnly: false, render: renderStorageTab },
   { id: "mail", label: "Mail", icon: "mail", adminOnly: false, render: renderMailTab },
   { id: "components", label: "Components", icon: "activity", adminOnly: false, render: renderComponentsTab },

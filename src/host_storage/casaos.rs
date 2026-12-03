@@ -1059,10 +1059,8 @@ pub fn evaluate_removal_gates(
         detail: if backup_verified {
             "A verified backup snapshot covering /DATA exists.".into()
         } else {
-            "No verified backup snapshot covers /DATA: RAST backup scopes \
-             (db, config, users, apps, system) never include host data. \
-             CasaOS must not be removed until a /DATA backup exists and is \
-             verified separately."
+            "No verified backup snapshot covers /DATA: /DATA backup scope is unavailable until the privileged archive path is independently verified. \
+             CasaOS must not be removed before a complete data archive is tested."
                 .into()
         },
     });
@@ -1157,9 +1155,9 @@ pub fn evaluate_removal_gates(
 }
 
 /// Gather the inputs and evaluate the gates. The backup check looks for a
-/// completed RAST backup whose scope covers host data; no current scope
-/// does, so the gate stays unsatisfied until a /DATA backup mechanism
-/// exists.
+/// completed RAST backup whose scope covers host data. The status must match
+/// the backup engine's persisted `done` value, and the gate stays unsatisfied
+/// until a complete /DATA archive can be independently verified.
 pub async fn removal_readiness(
     pool: &SqlitePool,
     config: &Config,
@@ -1175,14 +1173,11 @@ pub async fn removal_readiness(
         .collect();
     let report = build_report(config, docker, &managed).await;
     let imports = list_imports(pool).await?;
-    let backup_verified: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM backups WHERE status = 'completed' \
-         AND sha256 != '' AND scope LIKE '%\"data\"%'",
-    )
-    .fetch_one(pool)
-    .await
-    .map_err(|e| AppError::internal(format!("cannot check backups: {e}")))?;
-    let gates = evaluate_removal_gates(&report, &imports, adopted_mounts, backup_verified > 0);
+    // No current backup artifact proves complete `/DATA` coverage: `data` is
+    // not an enabled backup scope and the privileged archive is not integrated
+    // with the backup record/restore verification path. Never infer readiness
+    // from a DB row's scope label and non-empty hash alone.
+    let gates = evaluate_removal_gates(&report, &imports, adopted_mounts, false);
     Ok(RemovalReadiness {
         ready: gates.iter().all(|g| g.satisfied),
         gates,

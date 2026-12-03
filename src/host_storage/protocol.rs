@@ -93,6 +93,40 @@ pub enum Request {
         #[serde(rename = "expected")]
         expected: PartitionIdentity,
     },
+    /// Inspect Samba status (`smbd`, `testparm`, `smb.conf` include mode).
+    SmbStatus,
+    /// Validate with `testparm -s` and atomically write `/etc/samba/smb.rast.conf`.
+    SmbApplyConfig {
+        #[serde(rename = "operationId")]
+        operation_id: String,
+        shares: Vec<SmbShareSpec>,
+    },
+    /// Set or create a Samba password for a non-root local user (`uid >= 1000`).
+    SmbSetPassword {
+        #[serde(rename = "operationId")]
+        operation_id: String,
+        username: String,
+        password: String,
+    },
+    /// Disable a Samba account (`smbpasswd -d`).
+    SmbDisableUser {
+        #[serde(rename = "operationId")]
+        operation_id: String,
+        username: String,
+    },
+    /// Read SMART health and key attributes for a verified whole-disk block device.
+    DiskSmart {
+        #[serde(rename = "expected")]
+        expected: DeviceIdentity,
+    },
+    /// Create a bounded archive of `/DATA` without following symlinks or
+    /// including special files. The helper writes only beneath the RAST backup directory.
+    BackupData {
+        #[serde(rename = "outputDir")]
+        output_dir: String,
+        #[serde(rename = "archiveName")]
+        archive_name: String,
+    },
 }
 
 /// The identity of a partition as the server observed it in the live
@@ -174,6 +208,70 @@ pub struct PartitionInfo {
     pub size_bytes: u64,
 }
 
+/// A single RAST-managed Samba share passed to the storage helper.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SmbShareSpec {
+    pub share_name: String,
+    pub path: String,
+    #[serde(default)]
+    pub comment: String,
+    pub read_only: bool,
+    pub guest_ok: bool,
+    pub browseable: bool,
+    #[serde(default)]
+    pub valid_users: Vec<String>,
+}
+
+/// Samba daemon and include status as observed by the privileged helper.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SmbStatusInfo {
+    pub available: bool,
+    pub service_active: bool,
+    pub include_mode: String,
+    pub rast_conf_exists: bool,
+    pub casa_conf_exists: bool,
+    pub testparm_ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub testparm_error: Option<String>,
+}
+
+/// SMART health and key counters for one whole-disk block device.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SmartHealthInfo {
+    pub device_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serial: Option<String>,
+    pub smart_supported: bool,
+    pub smart_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub healthy: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature_c: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub power_on_hours: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reallocated_sectors: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_sectors: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uncorrectable_sectors: Option<u64>,
+    pub raw_summary: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DataBackupInfo {
+    pub path: String,
+    pub size_bytes: u64,
+    pub sha256: String,
+    pub entries: u64,
+}
+
 /// One response line. `ok: false` carries a stable `code` from the API
 /// contract (`identity_conflict`, `filesystem_unsupported`,
 /// `mountpoint_conflict`, `device_busy`, `mount_in_use`, `not_mounted`,
@@ -197,6 +295,12 @@ pub struct Response {
     pub formatted: Option<FormattedInfo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub partition: Option<PartitionInfo>,
+    #[serde(rename = "smbStatus", default, skip_serializing_if = "Option::is_none")]
+    pub smb_status: Option<SmbStatusInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smart: Option<SmartHealthInfo>,
+    #[serde(rename = "dataBackup", default, skip_serializing_if = "Option::is_none")]
+    pub data_backup: Option<DataBackupInfo>,
 }
 
 impl Response {
@@ -209,6 +313,9 @@ impl Response {
             mounted: None,
             formatted: None,
             partition: None,
+            smb_status: None,
+            smart: None,
+            data_backup: None,
         }
     }
 
@@ -221,6 +328,9 @@ impl Response {
             mounted: None,
             formatted: None,
             partition: None,
+            smb_status: None,
+            smart: None,
+            data_backup: None,
         }
     }
 }
@@ -281,6 +391,43 @@ mod tests {
         // running an arbitrary command.
         assert!(serde_json::from_str::<Request>(
             r#"{"op":"shell","operationId":"x","command":"id"}"#
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn smb_and_smart_requests_round_trip_and_reject_unknown_fields() {
+        let apply = Request::SmbApplyConfig {
+            operation_id: "smb-1".into(),
+            shares: vec![SmbShareSpec {
+                share_name: "Media".into(),
+                path: "/DATA/Media".into(),
+                comment: "Movies".into(),
+                read_only: true,
+                guest_ok: false,
+                browseable: true,
+                valid_users: vec!["ubuntu".into()],
+            }],
+        };
+        let line = serde_json::to_string(&apply).unwrap();
+        assert_eq!(serde_json::from_str::<Request>(&line).unwrap(), apply);
+
+        let smart = Request::DiskSmart {
+            expected: DeviceIdentity {
+                device_path: "/dev/sda".into(),
+                size_bytes: 1_000_000,
+                device_serial: None,
+            },
+        };
+        let smart_line = serde_json::to_string(&smart).unwrap();
+        assert_eq!(serde_json::from_str::<Request>(&smart_line).unwrap(), smart);
+
+        assert!(serde_json::from_str::<Request>(
+            r#"{"op":"smb-apply-config","operationId":"x","shares":[],"extra":true}"#
+        )
+        .is_err());
+        assert!(serde_json::from_str::<Request>(
+            r#"{"op":"smb-apply-config","operationId":"x","shares":[{"shareName":"a","path":"/DATA/a","readOnly":true,"guestOk":false,"browseable":true,"extra":1}]}"#
         )
         .is_err());
     }

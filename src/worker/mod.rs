@@ -539,6 +539,7 @@ async fn dispatch(action: ValidatedAction, options: &WorkerOptions) -> Result<Va
             compose_path,
             env_path,
             project,
+            policy,
             tail,
             since_secs,
         } => {
@@ -548,6 +549,7 @@ async fn dispatch(action: ValidatedAction, options: &WorkerOptions) -> Result<Va
                 compose_path,
                 env_path,
                 project,
+                policy,
             };
             match op {
                 WorkerOp::ComposeValidate => {
@@ -614,6 +616,7 @@ struct AppContext {
     compose_path: PathBuf,
     env_path: PathBuf,
     project: String,
+    policy: compose::ComposePolicy,
 }
 
 impl AppContext {
@@ -767,7 +770,8 @@ async fn validate_compose(
             "docker compose config did not return JSON (is docker compose v2 installed?): {error}"
         ))
     })?;
-    compose::validate_normalized_config(&config, &context.app_dir).map_err(WorkerError::invalid)
+    compose::validate_normalized_config_with_policy(&config, &context.app_dir, &context.policy)
+        .map_err(WorkerError::invalid)
 }
 
 fn compose_base_args(context: &AppContext) -> Vec<OsString> {

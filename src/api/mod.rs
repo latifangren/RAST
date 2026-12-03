@@ -12,6 +12,7 @@ pub mod appearance;
 pub mod apps;
 pub mod auth;
 pub mod backup;
+pub mod casaos_store;
 pub mod desktop;
 pub mod docker;
 pub mod events;
@@ -59,6 +60,7 @@ pub fn router_with(state: AppState, extra: Router<AppState>) -> Router {
         .merge(notifications::routes())
         .merge(desktop::routes())
         .merge(apps::routes())
+        .merge(casaos_store::routes())
         .merge(docker::routes())
         .merge(terminal::routes())
         .merge(host_terminal::routes())

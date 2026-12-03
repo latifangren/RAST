@@ -207,6 +207,85 @@ impl StorageHelperClient {
         })
     }
 
+    pub async fn smb_status(&self) -> Result<protocol::SmbStatusInfo, HelperError> {
+        let response = self.roundtrip(Request::SmbStatus).await?;
+        response.smb_status.ok_or_else(|| {
+            HelperError::Protocol("helper answered smb-status without status payload".into())
+        })
+    }
+
+    pub async fn smb_apply_config(
+        &self,
+        operation_id: &str,
+        shares: Vec<protocol::SmbShareSpec>,
+    ) -> Result<protocol::SmbStatusInfo, HelperError> {
+        let response = self
+            .roundtrip(Request::SmbApplyConfig {
+                operation_id: operation_id.to_string(),
+                shares,
+            })
+            .await?;
+        response.smb_status.ok_or_else(|| {
+            HelperError::Protocol("helper applied SMB config without status payload".into())
+        })
+    }
+
+    pub async fn smb_set_password(
+        &self,
+        operation_id: &str,
+        username: &str,
+        password: &str,
+    ) -> Result<(), HelperError> {
+        self.roundtrip(Request::SmbSetPassword {
+            operation_id: operation_id.to_string(),
+            username: username.to_string(),
+            password: password.to_string(),
+        })
+        .await?;
+        Ok(())
+    }
+
+    pub async fn smb_disable_user(
+        &self,
+        operation_id: &str,
+        username: &str,
+    ) -> Result<(), HelperError> {
+        self.roundtrip(Request::SmbDisableUser {
+            operation_id: operation_id.to_string(),
+            username: username.to_string(),
+        })
+        .await?;
+        Ok(())
+    }
+
+    pub async fn disk_smart(
+        &self,
+        expected: protocol::DeviceIdentity,
+    ) -> Result<protocol::SmartHealthInfo, HelperError> {
+        let response = self
+            .roundtrip(Request::DiskSmart { expected })
+            .await?;
+        response.smart.ok_or_else(|| {
+            HelperError::Protocol("helper answered disk-smart without SMART payload".into())
+        })
+    }
+
+    pub async fn backup_data(
+        &self,
+        output_dir: &str,
+        archive_name: &str,
+    ) -> Result<protocol::DataBackupInfo, HelperError> {
+        let response = self
+            .roundtrip(Request::BackupData {
+                output_dir: output_dir.to_string(),
+                archive_name: archive_name.to_string(),
+            })
+            .await?;
+        response.data_backup.ok_or_else(|| {
+            HelperError::Protocol("helper answered data-backup without backup payload".into())
+        })
+    }
+
     async fn roundtrip(&self, request: Request) -> Result<Response, HelperError> {
         let mut stream = tokio::time::timeout(
             Duration::from_secs(protocol::CONNECT_TIMEOUT_SECS),
@@ -302,13 +381,8 @@ mod tests {
         let socket = dir.path().join("helper.sock");
         let _helper = fake_helper(socket.clone(), |request| match request {
             Request::Status => Response {
-                ok: true,
-                code: None,
-                message: None,
                 version: Some("0.11.0".into()),
-                mounted: None,
-                formatted: None,
-                partition: None,
+                ..Response::ok()
             },
             _ => Response::failed("unexpected", "unexpected".into()),
         })
