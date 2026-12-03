@@ -783,7 +783,7 @@ async fn instance_lifecycle_action(
     audit::record_with_events(
         &state.db,
         &state.events,
-        AuditLog::new(&format!("casastore.instance.{action}"))
+        AuditLog::new(format!("casastore.instance.{action}"))
             .actor(&admin.0)
             .object("casa_app_instance", &inst.id)
             .path(&inst.project_name)
@@ -1274,10 +1274,7 @@ mod tests {
 
         let safe_dir = root.join("realapp");
         std::fs::create_dir_all(safe_dir.join("sub")).unwrap();
-        assert_eq!(
-            safe_remove_appdata_under(safe_dir.to_str().unwrap(), &root).unwrap(),
-            true
-        );
+        assert!(safe_remove_appdata_under(safe_dir.to_str().unwrap(), &root).unwrap());
         assert!(!safe_dir.exists());
     }
 }

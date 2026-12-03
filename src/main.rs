@@ -1552,12 +1552,31 @@ async fn restore(
     if !archive_path.exists() {
         return Err(format!("backup archive {} not found", archive_path.display()).into());
     }
-    let info = if dry_run {
-        backup::test_restore(&archive_path).await?
+    let info_result = if dry_run {
+        backup::test_restore(&archive_path).await
     } else {
-        backup::verify(&archive_path).await?
+        backup::verify(&archive_path).await
+    };
+    let info = match info_result {
+        Ok(info) => info,
+        Err(error) => {
+            if let Some(path) = &temp_download {
+                let _ = std::fs::remove_file(path);
+            }
+            return Err(error.into());
+        }
     };
     println!("{}", serde_json::to_string_pretty(&info)?);
+    if !info
+        .get("ok")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+    {
+        if let Some(path) = &temp_download {
+            let _ = std::fs::remove_file(path);
+        }
+        return Err("backup verification failed; restore was not started".into());
+    }
     if dry_run {
         if let Some(p) = temp_download {
             let _ = std::fs::remove_file(p);
@@ -1579,7 +1598,15 @@ async fn restore(
         );
         return Ok(ExitCode::FAILURE);
     }
-    let restored = backup::restore_database(&cfg, &archive_path).await?;
+    let restored = match backup::restore_database(&cfg, &archive_path).await {
+        Ok(restored) => restored,
+        Err(error) => {
+            if let Some(path) = &temp_download {
+                let _ = std::fs::remove_file(path);
+            }
+            return Err(error.into());
+        }
+    };
     println!("{}", serde_json::to_string_pretty(&restored)?);
     if system {
         let sys_restored = backup::restore_system_snapshot(
@@ -1590,7 +1617,16 @@ async fn restore(
                 reinstall_packages,
             },
         )
-        .await?;
+        .await;
+        let sys_restored = match sys_restored {
+            Ok(restored) => restored,
+            Err(error) => {
+                if let Some(path) = &temp_download {
+                    let _ = std::fs::remove_file(path);
+                }
+                return Err(error.into());
+            }
+        };
         println!("{}", serde_json::to_string_pretty(&sys_restored)?);
     }
     if let Some(p) = temp_download {

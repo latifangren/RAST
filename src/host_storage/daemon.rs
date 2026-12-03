@@ -1862,7 +1862,6 @@ fn create_data_archive(
                 .append_data(&mut header, &relative_text, &mut hashing_reader)
                 .map_err(|e| format!("cannot archive {}: {e}", source.display()))?;
             let bytes_read = hashing_reader.bytes_read;
-            drop(hashing_reader);
             let after = input
                 .metadata()
                 .map_err(|e| format!("cannot restat file: {e}"))?;

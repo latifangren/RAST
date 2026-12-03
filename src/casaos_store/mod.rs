@@ -13,7 +13,7 @@ pub mod yaml;
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::{Cursor, Read},
-    net::{IpAddr, ToSocketAddrs},
+    net::{IpAddr, SocketAddr, ToSocketAddrs},
     time::Duration,
 };
 
@@ -219,14 +219,45 @@ pub fn validate_store_url(raw: &str) -> Result<String, String> {
 
 fn is_blocked_ip(ip: IpAddr) -> bool {
     match ip {
-        IpAddr::V4(v4) => v4.is_loopback() || v4.is_link_local() || v4.is_unspecified(),
+        IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_private()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.octets()[0] == 0
+                || v4.octets()[0] >= 224
+        }
         IpAddr::V6(v6) => {
-            v6.is_loopback() || v6.is_unspecified() || (v6.segments()[0] & 0xffc0) == 0xfe80
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_blocked_ip(IpAddr::V4(mapped));
+            }
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+                || (v6.segments()[0] & 0xfe00) == 0xfc00
         }
     }
 }
 
-fn verify_resolved_host(url: &str) -> Result<(), String> {
+fn resolve_public_addresses(host_port: &str) -> Result<Vec<SocketAddr>, String> {
+    let addresses: Vec<_> = host_port
+        .to_socket_addrs()
+        .map_err(|error| format!("cannot resolve store host: {error}"))?
+        .collect();
+    if addresses.is_empty() {
+        return Err("store host resolved to no addresses".into());
+    }
+    if let Some(blocked) = addresses.iter().find(|addr| is_blocked_ip(addr.ip())) {
+        return Err(format!(
+            "store host resolves to blocked IP {}",
+            blocked.ip()
+        ));
+    }
+    Ok(addresses)
+}
+
+fn verify_resolved_host(url: &str) -> Result<Vec<SocketAddr>, String> {
     validate_store_url(url)?;
     let rest = url
         .strip_prefix("https://")
@@ -239,14 +270,7 @@ fn verify_resolved_host(url: &str) -> Result<(), String> {
     } else {
         format!("{authority}:{port}")
     };
-    if let Ok(addrs) = host_port.to_socket_addrs() {
-        for addr in addrs {
-            if is_blocked_ip(addr.ip()) {
-                return Err(format!("store host resolves to blocked IP {}", addr.ip()));
-            }
-        }
-    }
-    Ok(())
+    resolve_public_addresses(&host_port)
 }
 
 /// Download a `.zip` store archive with redirect checks and size bounds.
@@ -256,12 +280,15 @@ pub fn download_store_zip(
     etag: Option<&str>,
 ) -> Result<Option<(Vec<u8>, String, String)>, String> {
     verify_resolved_host(url)?;
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(60)))
-        .max_redirects(0)
-        .http_status_as_error(false)
-        .build()
-        .into();
+    let agent = ureq::Agent::with_parts(
+        ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(60)))
+            .max_redirects(0)
+            .http_status_as_error(false)
+            .build(),
+        ureq::unversioned::transport::DefaultConnector::new(),
+        StoreResolver,
+    );
 
     let mut current = url.to_string();
     for hop in 0..=MAX_REDIRECTS {
@@ -289,7 +316,7 @@ pub fn download_store_zip(
             current = resolve_redirect_url(&current, loc)?;
             continue;
         }
-        if status < 200 || status >= 300 {
+        if !(200..300).contains(&status) {
             return Err(format!("store URL returned HTTP {status}"));
         }
 
@@ -314,6 +341,35 @@ pub fn download_store_zip(
         return Ok(Some((bytes, sha256, new_etag)));
     }
     Err("too many HTTP redirects".into())
+}
+
+#[derive(Debug)]
+struct StoreResolver;
+
+impl ureq::unversioned::resolver::Resolver for StoreResolver {
+    fn resolve(
+        &self,
+        uri: &ureq::http::Uri,
+        _config: &ureq::config::Config,
+        _timeout: ureq::unversioned::transport::NextTimeout,
+    ) -> Result<ureq::unversioned::resolver::ResolvedSocketAddrs, ureq::Error> {
+        let scheme = uri.scheme().ok_or(ureq::Error::HostNotFound)?;
+        let authority = uri.authority().ok_or(ureq::Error::HostNotFound)?;
+        let host_port =
+            ureq::unversioned::resolver::DefaultResolver::host_and_port(scheme, authority)
+                .ok_or(ureq::Error::HostNotFound)?;
+        let addresses =
+            resolve_public_addresses(&host_port).map_err(|_| ureq::Error::HostNotFound)?;
+        let mut resolved =
+            ureq::unversioned::resolver::ArrayVec::from_fn(|_| SocketAddr::from(([0, 0, 0, 0], 0)));
+        for address in addresses.into_iter().take(16) {
+            resolved.push(address);
+        }
+        if resolved.is_empty() {
+            return Err(ureq::Error::HostNotFound);
+        }
+        Ok(resolved)
+    }
 }
 
 fn resolve_redirect_url(base: &str, location: &str) -> Result<String, String> {
@@ -1374,6 +1430,18 @@ x-casaos:
         assert_eq!(app.title, "Alist");
         assert!(app.featured);
         assert_eq!(app.port_map, "5244");
+    }
+
+    #[test]
+    fn transport_resolver_rejects_private_destinations() {
+        let uri: ureq::http::Uri = "http://192.168.1.10/catalog.zip".parse().unwrap();
+        let err = <StoreResolver as ureq::unversioned::resolver::Resolver>::resolve(
+            &StoreResolver,
+            &uri,
+            &ureq::Agent::config_builder().build(),
+            ureq::unversioned::transport::NextTimeout::default(),
+        );
+        assert!(err.is_err());
     }
 
     #[test]

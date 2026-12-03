@@ -869,6 +869,16 @@ pub async fn verify(path: &Path) -> AppResult<Value> {
 /// Restore the database from an archive. The caller must stop the service
 /// first; the previous database is preserved as a pre-restore copy.
 pub async fn restore_database(cfg: &Config, archive: &Path) -> AppResult<Value> {
+    let verification = verify(archive).await?;
+    if !verification
+        .get("ok")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return Err(AppError::bad_request(format!(
+            "backup verification failed; database restore was not started: {verification}"
+        )));
+    }
     // A running server holds `<data_dir>/rast.lock`; hold it ourselves for the
     // whole replacement so no server can start mid-restore either.
     let _instance = db::InstanceLock::try_acquire(cfg)
@@ -1918,6 +1928,16 @@ pub async fn restore_system_snapshot(
             "full server rollback must be run as root (sudo rast restore --from ... --system --yes)",
         ));
     }
+    let verification = verify(archive).await?;
+    if !verification
+        .get("ok")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return Err(AppError::bad_request(format!(
+            "backup verification failed; full restore was not started: {verification}"
+        )));
+    }
     let tmp_dir = cfg
         .data_dir
         .join("tmp")
@@ -2608,7 +2628,7 @@ mod tests {
                 let raw_name = name.as_bytes();
                 header.as_mut_bytes()[..raw_name.len()].copy_from_slice(raw_name);
                 header.set_cksum();
-                archive.append(&mut header, *data).unwrap();
+                archive.append(&header, *data).unwrap();
             } else {
                 header.set_cksum();
                 archive.append_data(&mut header, *name, *data).unwrap();
@@ -2737,6 +2757,21 @@ mod tests {
         std::fs::write(&fake, b"not a gzip archive").unwrap();
         let result = restore_database(&cfg, &fake).await;
         assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn verify_rejects_archive_entries_missing_from_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("extra-entry.tar.gz");
+        let manifest = restore_manifest(vec![]);
+        write_restore_fixture(
+            &path,
+            &[
+                ("manifest.json", &manifest, tar::EntryType::Regular),
+                ("unexpected/file", b"extra", tar::EntryType::Regular),
+            ],
+        );
+        assert_eq!(verify(&path).await.unwrap()["ok"], false);
     }
 
     #[tokio::test]

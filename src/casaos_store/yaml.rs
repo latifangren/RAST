@@ -9,6 +9,57 @@ use serde_json::{Map, Number, Value};
 
 const MAX_YAML_BYTES: usize = 1024 * 1024;
 const MAX_DEPTH: usize = 64;
+const MAX_ALIAS_EXPANSION_NODES: usize = 100_000;
+
+#[derive(Default)]
+struct ParseState {
+    anchors: BTreeMap<String, Value>,
+    expanded_nodes: usize,
+}
+
+impl ParseState {
+    fn insert_anchor(&mut self, name: String, value: &Value) {
+        self.anchors.insert(name, value.clone());
+    }
+
+    fn charge(&mut self, nodes: usize) -> Result<(), String> {
+        self.expanded_nodes = self
+            .expanded_nodes
+            .checked_add(nodes)
+            .filter(|count| *count <= MAX_ALIAS_EXPANSION_NODES)
+            .ok_or_else(|| format!("YAML expansion exceeds {MAX_ALIAS_EXPANSION_NODES} nodes"))?;
+        Ok(())
+    }
+
+    fn alias(&mut self, name: &str) -> Result<Value, String> {
+        let nodes = self.anchors.get(name).map(count_value_nodes).unwrap_or(1);
+        self.expanded_nodes = self
+            .expanded_nodes
+            .checked_add(nodes)
+            .filter(|count| *count <= MAX_ALIAS_EXPANSION_NODES)
+            .ok_or_else(|| {
+                format!("YAML alias expansion exceeds {MAX_ALIAS_EXPANSION_NODES} nodes")
+            })?;
+        Ok(self.anchors.get(name).cloned().unwrap_or(Value::Null))
+    }
+}
+
+fn count_value_nodes(value: &Value) -> usize {
+    match value {
+        Value::Array(items) => 1usize.saturating_add(
+            items
+                .iter()
+                .map(count_value_nodes)
+                .fold(0usize, usize::saturating_add),
+        ),
+        Value::Object(map) => 1usize.saturating_add(
+            map.values()
+                .map(count_value_nodes)
+                .fold(0usize, usize::saturating_add),
+        ),
+        _ => 1,
+    }
+}
 
 #[derive(Debug, Clone)]
 struct Line<'a> {
@@ -24,13 +75,14 @@ pub fn parse_yaml(input: &str) -> Result<Value, String> {
     }
     let input = input.strip_prefix('\u{feff}').unwrap_or(input);
     let raw_lines: Vec<&str> = input.lines().collect();
-    let mut anchors: BTreeMap<String, Value> = BTreeMap::new();
+    let mut anchors = ParseState::default();
     let mut idx = 0usize;
     skip_non_content(&raw_lines, &mut idx);
     if idx >= raw_lines.len() {
         return Ok(Value::Object(Map::new()));
     }
     let val = parse_node(&raw_lines, &mut idx, 0, &mut anchors, 0)?;
+    anchors.charge(count_value_nodes(&val))?;
     Ok(val)
 }
 
@@ -66,7 +118,7 @@ fn parse_node(
     lines: &[&str],
     idx: &mut usize,
     min_indent: usize,
-    anchors: &mut BTreeMap<String, Value>,
+    anchors: &mut ParseState,
     depth: usize,
 ) -> Result<Value, String> {
     if depth > MAX_DEPTH {
@@ -98,7 +150,7 @@ fn parse_sequence(
     lines: &[&str],
     idx: &mut usize,
     seq_indent: usize,
-    anchors: &mut BTreeMap<String, Value>,
+    anchors: &mut ParseState,
     depth: usize,
 ) -> Result<Value, String> {
     if depth > MAX_DEPTH {
@@ -160,7 +212,7 @@ fn parse_sequence(
         };
 
         if let Some(name) = anchor {
-            anchors.insert(name, value.clone());
+            anchors.insert_anchor(name, &value);
         }
         items.push(value);
     }
@@ -171,7 +223,7 @@ fn parse_mapping(
     lines: &[&str],
     idx: &mut usize,
     map_indent: usize,
-    anchors: &mut BTreeMap<String, Value>,
+    anchors: &mut ParseState,
     depth: usize,
 ) -> Result<Value, String> {
     if depth > MAX_DEPTH {
@@ -200,11 +252,13 @@ fn insert_mapping_entry(
     map: &mut Map<String, Value>,
     key: &str,
     value: Value,
-    _anchors: &BTreeMap<String, Value>,
+    _anchors: &mut ParseState,
 ) -> Result<(), String> {
     if key == "<<" {
         match value {
             Value::Object(src) => {
+                let copied_nodes = src.values().map(count_value_nodes).sum();
+                _anchors.charge(copied_nodes)?;
                 for (k, v) in src {
                     map.entry(k).or_insert(v);
                 }
@@ -212,6 +266,8 @@ fn insert_mapping_entry(
             Value::Array(arr) => {
                 for item in arr {
                     if let Value::Object(src) = item {
+                        let copied_nodes = src.values().map(count_value_nodes).sum();
+                        _anchors.charge(copied_nodes)?;
                         for (k, v) in src {
                             map.entry(k).or_insert(v);
                         }
@@ -231,7 +287,7 @@ fn parse_value_after_colon(
     idx: &mut usize,
     key_indent: usize,
     rest: &str,
-    anchors: &mut BTreeMap<String, Value>,
+    anchors: &mut ParseState,
     depth: usize,
 ) -> Result<Value, String> {
     let (anchor, clean) = extract_anchor_and_tag(rest);
@@ -254,7 +310,7 @@ fn parse_value_after_colon(
         parse_inline_value(lines, idx, key_indent, clean, anchors, depth + 1)?
     };
     if let Some(name) = anchor {
-        anchors.insert(name, val.clone());
+        anchors.insert_anchor(name, &val);
     }
     Ok(val)
 }
@@ -264,7 +320,7 @@ fn parse_inline_value(
     idx: &mut usize,
     parent_indent: usize,
     raw_val: &str,
-    anchors: &mut BTreeMap<String, Value>,
+    anchors: &mut ParseState,
     depth: usize,
 ) -> Result<Value, String> {
     let trimmed = strip_inline_comment(raw_val).trim();
@@ -275,7 +331,7 @@ fn parse_inline_value(
     if let Some(alias) = trimmed.strip_prefix('*') {
         let name = alias.trim();
         *idx += 1;
-        return Ok(anchors.get(name).cloned().unwrap_or(Value::Null));
+        return anchors.alias(name);
     }
     // Multiline block scalar `|` or `>`
     if trimmed.starts_with('|') || trimmed.starts_with('>') {
@@ -617,11 +673,7 @@ fn quoted_complete(s: &str, quote: char) -> bool {
     false
 }
 
-fn parse_flow_value(
-    s: &str,
-    anchors: &BTreeMap<String, Value>,
-    depth: usize,
-) -> Result<Value, String> {
+fn parse_flow_value(s: &str, anchors: &mut ParseState, depth: usize) -> Result<Value, String> {
     if depth > MAX_DEPTH {
         return Err("YAML flow nesting depth exceeded".into());
     }
@@ -668,17 +720,13 @@ fn parse_flow_value(
     parse_flow_atom(s, anchors, depth + 1)
 }
 
-fn parse_flow_atom(
-    s: &str,
-    anchors: &BTreeMap<String, Value>,
-    depth: usize,
-) -> Result<Value, String> {
+fn parse_flow_atom(s: &str, anchors: &mut ParseState, depth: usize) -> Result<Value, String> {
     let s = s.trim();
     if s.starts_with('[') || s.starts_with('{') {
         return parse_flow_value(s, anchors, depth + 1);
     }
     if let Some(alias) = s.strip_prefix('*') {
-        return Ok(anchors.get(alias.trim()).cloned().unwrap_or(Value::Null));
+        return anchors.alias(alias.trim());
     }
     if (s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')) {
         return Ok(Value::String(unquote_scalar(s)?));
@@ -866,6 +914,23 @@ services:
         assert_eq!(v["services"]["app"]["restart"], "unless-stopped");
         assert_eq!(v["services"]["app"]["env"]["TZ"], "UTC");
         assert_eq!(v["services"]["app"]["env"]["PUID"], 1000);
+    }
+
+    #[test]
+    fn alias_expansion_has_a_total_node_budget() {
+        let mut yaml =
+            String::from("x0: &x0 [value, value, value, value, value, value, value, value]\n");
+        for level in 1..=8 {
+            yaml.push_str(&format!("x{level}: &x{level} ["));
+            for index in 0..8 {
+                if index > 0 {
+                    yaml.push_str(", ");
+                }
+                yaml.push_str(&format!("*x{}", level - 1));
+            }
+            yaml.push_str("]\n");
+        }
+        assert!(parse_yaml(&yaml).unwrap_err().contains("expansion exceeds"));
     }
 
     #[test]
