@@ -57,6 +57,8 @@ pub fn routes() -> Router<AppState> {
             "/api/admin/casa-store/custom-install",
             post(custom_install_app),
         )
+        .route("/api/admin/casa-store/adopt/{app}/plan", get(adoption_plan))
+        .route("/api/admin/casa-store/adopt/{app}", post(adopt_casa_app))
         .route("/api/admin/casa-store/instances", get(list_instances))
         .route(
             "/api/admin/casa-store/instances/{id}/config",
@@ -401,6 +403,7 @@ async fn install_store_app(
             webui_port: default_port,
             webui_index: index_path,
             start: body.start.unwrap_or(true),
+            adoption: None,
         },
     )
     .await
@@ -458,9 +461,252 @@ async fn custom_install_app(
             webui_port: body.webui_port,
             webui_index: body.webui_index.unwrap_or_else(|| "/".to_string()),
             start: body.start.unwrap_or(true),
+            adoption: None,
         },
     )
     .await
+}
+
+/// Open through directory descriptors so renamed paths/symlinks cannot turn
+/// adoption into arbitrary file reads. This is Linux-only, like host storage.
+fn read_adoption_source(
+    root: &FsPath,
+    app: &str,
+) -> AppResult<(String, String, std::path::PathBuf)> {
+    use std::{
+        io::Read,
+        os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
+    };
+    if app.is_empty()
+        || app.len() > 128
+        || app.starts_with('.')
+        || !app
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+    {
+        return Err(AppError::bad_request("invalid CasaOS application name"));
+    }
+    let open_dir = |path: &FsPath| {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+            .open(path)
+    };
+    let base = open_dir(root).map_err(|_| AppError::NotFound("CasaOS AppData root unavailable"))?;
+    let dir = open_dir(
+        &std::path::PathBuf::from(format!("/proc/self/fd/{}", base.as_raw_fd())).join(app),
+    )
+    .map_err(|_| AppError::NotFound("CasaOS application directory unavailable"))?;
+    let read = |name: &str| -> AppResult<Option<String>> {
+        let path =
+            std::path::PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd())).join(name);
+        let file = match std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+        {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => {
+                return Err(AppError::bad_request(
+                    "cannot safely read CasaOS configuration",
+                ))
+            }
+        };
+        let metadata = file
+            .metadata()
+            .map_err(|_| AppError::bad_request("cannot inspect CasaOS configuration"))?;
+        if !metadata.is_file() || metadata.len() > compose::MAX_COMPOSE_BYTES as u64 {
+            return Err(AppError::bad_request(
+                "CasaOS configuration must be a bounded regular file",
+            ));
+        }
+        let mut text = String::new();
+        file.take(compose::MAX_COMPOSE_BYTES as u64 + 1)
+            .read_to_string(&mut text)
+            .map_err(|_| AppError::bad_request("cannot read CasaOS configuration as UTF-8"))?;
+        if text.len() > compose::MAX_COMPOSE_BYTES {
+            return Err(AppError::bad_request("CasaOS configuration is too large"));
+        }
+        Ok(Some(text))
+    };
+    let mut found = None;
+    for filename in crate::host_storage::casaos::COMPOSE_FILENAMES {
+        if let Some(text) = read(filename)? {
+            found = Some(text);
+            break;
+        }
+    }
+    Ok((
+        found.ok_or(AppError::NotFound("CasaOS Compose file not found"))?,
+        read(".env")?.unwrap_or_default(),
+        root.join(app),
+    ))
+}
+
+async fn load_adoption(
+    state: &AppState,
+    root: &FsPath,
+    app: &str,
+) -> AppResult<(
+    template::RenderedInstallPlan,
+    Option<casaos_store::CasaStoreAppDetail>,
+    template::AdoptionMetadata,
+)> {
+    let (compose, dotenv, dir) = read_adoption_source(root, app)?;
+    // Approval is checked separately on POST; GET must show the requirements.
+    let plan = template::prepare_adoption(&compose, &dotenv, &dir, true)?;
+    let metadata = template::adoption_metadata(&compose)?;
+    let catalog =
+        casaos_store::find_catalog_match(&state.db, &[app.to_string(), plan.project_name.clone()])
+            .await?;
+    Ok((plan, catalog, metadata))
+}
+
+async fn adoption_plan(
+    State(state): State<AppState>,
+    _admin: AdminUser,
+    Path(app): Path<String>,
+) -> AppResult<Json<Value>> {
+    let (plan, catalog, _metadata) = load_adoption(
+        &state,
+        FsPath::new(crate::host_storage::casaos::APPDATA_DIR),
+        &app,
+    )
+    .await?;
+    let already: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM casa_app_instances WHERE project_name = ? OR appdata_dir = ?)",
+    )
+    .bind(&plan.project_name)
+    .bind(&plan.appdata_dir)
+    .fetch_one(&state.db)
+    .await?;
+    Ok(Json(json!({
+        "projectName": plan.project_name, "appdataDir": plan.appdata_dir,
+        "compatibility": plan.compatibility, "alreadyAdopted": already,
+        "matchedStoreApp": catalog.as_ref().map(|c| json!({"id": c.id, "title": c.title, "iconUrl": c.icon_url, "category": c.category})),
+        "envKeys": plan.env_entries.iter().map(|(key, _, _)| key).collect::<Vec<_>>(),
+        "startsContainers": false, "writesOriginalFiles": false,
+    })))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct AdoptCasaBody {
+    confirm: bool,
+    #[serde(default)]
+    approve_overrides: bool,
+}
+
+async fn adopt_casa_app(
+    State(state): State<AppState>,
+    admin: AdminUser,
+    ip: ClientIp,
+    Path(app): Path<String>,
+    Json(body): Json<AdoptCasaBody>,
+) -> AppResult<Json<Value>> {
+    adopt_casa_app_at(
+        &state,
+        &admin,
+        &ip,
+        &app,
+        body,
+        FsPath::new(crate::host_storage::casaos::APPDATA_DIR),
+    )
+    .await
+}
+
+async fn adopt_casa_app_at(
+    state: &AppState,
+    admin: &AdminUser,
+    ip: &ClientIp,
+    app: &str,
+    body: AdoptCasaBody,
+    root: &FsPath,
+) -> AppResult<Json<Value>> {
+    if !body.confirm {
+        return Err(AppError::bad_request(
+            "explicit adoption confirmation required",
+        ));
+    }
+    let (plan, catalog, metadata) = load_adoption(state, root, app).await?;
+    if plan.compatibility.status == template::CompatibilityStatus::RequiresOverride
+        && !body.approve_overrides
+    {
+        return Err(AppError::bad_request(
+            "admin override confirmation required",
+        ));
+    }
+    // Store only the sanitized staged template. The original may contain
+    // plaintext credentials and must never reach instance-config responses.
+    let spec = InstallSpec {
+        store_app_id: catalog.as_ref().map(|c| c.id.clone()),
+        raw_app_id: app.to_string(),
+        title: catalog
+            .as_ref()
+            .map(|c| c.title.clone())
+            .filter(|value| !value.is_empty())
+            .or_else(|| (!metadata.title.is_empty()).then(|| metadata.title.clone()))
+            .unwrap_or_else(|| app.to_string()),
+        icon_url: catalog
+            .as_ref()
+            .map(|c| c.icon_url.clone())
+            .filter(|value| !value.is_empty())
+            .unwrap_or(metadata.icon_url),
+        category: catalog
+            .as_ref()
+            .map(|c| c.category.clone())
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| {
+                if metadata.category.is_empty() {
+                    "Imported".into()
+                } else {
+                    metadata.category
+                }
+            }),
+        tagline: catalog
+            .as_ref()
+            .map(|c| c.tagline.clone())
+            .unwrap_or_default(),
+        source_name: catalog
+            .as_ref()
+            .map(|c| c.source_name.clone())
+            .unwrap_or_else(|| "casaos".into()),
+        compose_template: plan.compose_yaml.clone(),
+        overrides: template::InstallOverrides {
+            project_name: Some(plan.project_name.clone()),
+            appdata_dir: Some(plan.appdata_dir.clone()),
+            approve_overrides: body.approve_overrides,
+            ..Default::default()
+        },
+        webui_scheme: if metadata.scheme.is_empty() {
+            catalog
+                .as_ref()
+                .map(|c| c.scheme.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "http".into())
+        } else {
+            metadata.scheme
+        },
+        // Prefer installed metadata if it agrees with a published port. With
+        // no published ports, it may describe a host-networked service.
+        // Never use the catalog's fresh-install default for this app.
+        webui_port: metadata
+            .port
+            .filter(|port| plan.host_ports.is_empty() || plan.host_ports.contains(port)),
+        webui_index: if metadata.index_path.is_empty() {
+            catalog
+                .as_ref()
+                .map(|c| c.index_path.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "/".into())
+        } else {
+            metadata.index_path
+        },
+        start: false,
+        adoption: Some(plan),
+    };
+    install_casa_instance(state, admin, ip, spec).await
 }
 
 struct InstallSpec {
@@ -477,6 +723,7 @@ struct InstallSpec {
     webui_port: Option<u16>,
     webui_index: String,
     start: bool,
+    adoption: Option<template::RenderedInstallPlan>,
 }
 
 async fn install_casa_instance(
@@ -485,10 +732,30 @@ async fn install_casa_instance(
     ip: &ClientIp,
     spec: InstallSpec,
 ) -> AppResult<Json<Value>> {
-    let plan =
-        template::render_install_plan(&spec.compose_template, &spec.raw_app_id, &spec.overrides)?;
+    let adopted = spec.adoption.is_some();
+    let plan = match &spec.adoption {
+        Some(plan) => plan.clone(),
+        None => template::render_install_plan(
+            &spec.compose_template,
+            &spec.raw_app_id,
+            &spec.overrides,
+        )?,
+    };
     protocol::validate_project_name(&plan.project_name).map_err(AppError::bad_request)?;
-    ensure_project_available(state, &plan.project_name, None).await?;
+    if adopted {
+        let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM casa_app_instances WHERE project_name = ? OR appdata_dir = ?)")
+            .bind(&plan.project_name).bind(&plan.appdata_dir).fetch_one(&state.db).await?;
+        if exists {
+            return Err(AppError::Conflict(
+                "CasaOS app is already managed by RAST Store".into(),
+            ));
+        }
+        if spec.start {
+            return Err(AppError::bad_request("adoption must not start containers"));
+        }
+    } else {
+        ensure_project_available(state, &plan.project_name, None).await?;
+    }
 
     let webui_scheme = normalize_scheme(&spec.webui_scheme)?;
     let webui_index = normalize_index_path(&spec.webui_index)?;
@@ -562,7 +829,7 @@ async fn install_casa_instance(
             id, managed_app_id, store_app_id, app_id, title, icon_url, category, tagline,
             source_name, project_name, appdata_dir, webui_scheme, webui_port, webui_index,
             compose_template, overrides_json, policy_json, adopted_from_casaos, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)",
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&instance_id)
     .bind(&staged.id)
@@ -581,6 +848,7 @@ async fn install_casa_instance(
     .bind(&spec.compose_template)
     .bind(&overrides_json)
     .bind(&policy_json)
+    .bind(adopted)
     .bind(staged.now)
     .bind(staged.now)
     .execute(&mut *tx)
@@ -604,16 +872,20 @@ async fn install_casa_instance(
     audit::record_with_events(
         &state.db,
         &state.events,
-        AuditLog::new("casastore.app.install")
-            .actor(&admin.0)
-            .object("casa_app_instance", &instance_id)
-            .path(&plan.project_name)
-            .success()
-            .detail(format!(
-                "installed {} (app_id={}, source={})",
-                staged.name, app_id, spec.source_name
-            ))
-            .ip(ip.as_string()),
+        AuditLog::new(if adopted {
+            "casastore.app.adopt"
+        } else {
+            "casastore.app.install"
+        })
+        .actor(&admin.0)
+        .object("casa_app_instance", &instance_id)
+        .path(&plan.project_name)
+        .success()
+        .detail(format!(
+            "installed {} (app_id={}, source={})",
+            staged.name, app_id, spec.source_name
+        ))
+        .ip(ip.as_string()),
     )
     .await;
 
@@ -808,6 +1080,16 @@ async fn update_instance(
     Json(body): Json<UpdateInstanceBody>,
 ) -> AppResult<Json<Value>> {
     let inst = load_instance_meta(&state.db, &id).await?;
+    let adopted: bool =
+        sqlx::query_scalar("SELECT adopted_from_casaos FROM casa_app_instances WHERE id = ?")
+            .bind(&inst.id)
+            .fetch_one(&state.db)
+            .await?;
+    if adopted {
+        // The fresh-install renderer rewrites names, mount flags and env keys.
+        // Never feed an adopted template through that path.
+        return Err(AppError::bad_request("adopted apps require a preservation-aware update flow; template updates are not enabled yet"));
+    }
     let compose_template = body
         .compose_override
         .as_deref()
@@ -1256,7 +1538,200 @@ fn safe_remove_appdata_under(appdata_dir: &str, root: &FsPath) -> Result<bool, S
 
 #[cfg(test)]
 mod tests {
-    use super::safe_remove_appdata_under;
+    use super::*;
+
+    #[test]
+    fn adoption_source_refuses_symlinks_and_traversal() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("AppData");
+        let app = root.join("demo");
+        std::fs::create_dir_all(&app).unwrap();
+        let source = "name: demo\nservices:\n  web:\n    image: alpine\n";
+        std::fs::write(app.join("docker-compose.yml"), source).unwrap();
+        std::fs::write(app.join(".env"), "TOKEN=fixture-secret\n").unwrap();
+        let (compose, dotenv, path) = read_adoption_source(&root, "demo").unwrap();
+        assert_eq!(compose, source);
+        assert_eq!(dotenv, "TOKEN=fixture-secret\n");
+        assert_eq!(path, app);
+        assert!(read_adoption_source(&root, "../demo").is_err());
+        std::os::unix::fs::symlink(&app, root.join("link")).unwrap();
+        assert!(read_adoption_source(&root, "link").is_err());
+        std::fs::remove_file(app.join(".env")).unwrap();
+        std::os::unix::fs::symlink(app.join("docker-compose.yml"), app.join(".env")).unwrap();
+        assert!(read_adoption_source(&root, "demo").is_err());
+        assert_eq!(
+            std::fs::read_to_string(app.join("docker-compose.yml")).unwrap(),
+            source
+        );
+    }
+
+    #[tokio::test]
+    async fn adopts_tempdir_app_with_encrypted_env_and_validation_only_worker() {
+        use crate::{
+            auth::{AuthUser, Role},
+            config::{Config, FileConfig},
+        };
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("DATA/AppData");
+        let app = root.join("demo");
+        std::fs::create_dir_all(&app).unwrap();
+        let source = r#"name: original_project
+services:
+  web:
+    image: alpine
+    container_name: original-container
+    env_file: .env
+    ports:
+      - "18080:80"
+x-casaos:
+  title:
+    en_us: Original App
+  icon: /original-icon.png
+  category: Original Category
+  scheme: https
+  index: /admin
+  port_map: "80"
+"#;
+        std::fs::write(app.join("docker-compose.yml"), source).unwrap();
+        std::fs::write(app.join(".env"), "PASSWORD=fixture-secret\n").unwrap();
+        let socket = temp.path().join("worker.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let worker_calls = calls.clone();
+        let worker = tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (read, mut write) = stream.into_split();
+                let mut line = String::new();
+                BufReader::new(read).read_line(&mut line).await.unwrap();
+                let request: protocol::WorkerRequest = serde_json::from_str(&line).unwrap();
+                worker_calls.lock().unwrap().push(request.op);
+                assert!(
+                    matches!(
+                        request.op,
+                        protocol::WorkerOp::Version | protocol::WorkerOp::ComposeValidate
+                    ),
+                    "adoption must not invoke lifecycle operations"
+                );
+                let response = protocol::WorkerResponse::success(
+                    request.id,
+                    json!({"rastVersion": crate::VERSION, "valid": true}),
+                );
+                let mut response = serde_json::to_vec(&response).unwrap();
+                response.push(b'\n');
+                write.write_all(&response).await.unwrap();
+            }
+        });
+        let cfg = Config::from_parts(
+            None,
+            FileConfig {
+                data_dir: Some(temp.path().join("rast-data")),
+                storage_dir: Some(temp.path().join("storage")),
+                worker_socket: Some(socket),
+                docker_enabled: Some(false),
+                packages_check_interval_minutes: Some(0),
+                ..Default::default()
+            },
+            |_| None,
+        )
+        .unwrap();
+        // Keep the background watchers on the disabled manager. Only the
+        // request under test can use the enabled manager and mock worker.
+        let mut worker_config = cfg.clone();
+        worker_config.docker_enabled = true;
+        let mut state = AppState::new(cfg).await.unwrap();
+        state.docker = crate::docker::DockerManager::new(&worker_config);
+        sqlx::query(
+            "INSERT INTO casa_store_apps
+             (id, source_id, app_id, title, tagline, description, category, developer, author,
+              icon_url, thumbnail_url, screenshots_json, architectures_json, main_service,
+              port_map, scheme, index_path, tips_json, compose_yaml, raw_metadata_json, featured, updated_at)
+             VALUES ('official:demo', 'official', 'demo', 'Fixture App', '', '', 'Tools', '', '',
+                     '', '', '[]', '[]', 'web', '8080', 'http', '/', '{}', ?, '{}', 0, 1)"
+        ).bind(source).execute(&state.db).await.unwrap();
+        let user = crate::users::create(
+            &state.db,
+            &state.config,
+            "admin",
+            "AdminPass!1234",
+            Role::Admin,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let admin = AdminUser(AuthUser {
+            id: user.id,
+            username: user.username,
+            display_name: user.display_name,
+            role: Role::Admin,
+            must_change_password: false,
+            quota_bytes: user.quota_bytes,
+            session_id: "test".into(),
+        });
+        let ip = ClientIp("127.0.0.1".parse().unwrap());
+        let body = || AdoptCasaBody {
+            confirm: true,
+            approve_overrides: true,
+        };
+        let Json(result) = adopt_casa_app_at(&state, &admin, &ip, "demo", body(), &root)
+            .await
+            .unwrap();
+        assert_eq!(result["projectName"], "original_project");
+        assert!(result["jobId"].is_null());
+        let row = sqlx::query(
+            "SELECT c.store_app_id, c.title, c.icon_url, c.category, c.adopted_from_casaos,
+                    c.webui_scheme, c.webui_port, c.webui_index, c.compose_template, c.appdata_dir,
+                    a.env_json, a.compose
+             FROM casa_app_instances c JOIN apps a ON a.id = c.managed_app_id",
+        )
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+        assert_eq!(row.get::<i64, _>("adopted_from_casaos"), 1);
+        assert_eq!(row.get::<String, _>("store_app_id"), "official:demo");
+        assert_eq!(row.get::<String, _>("title"), "Fixture App");
+        assert_eq!(row.get::<String, _>("icon_url"), "/original-icon.png");
+        assert_eq!(row.get::<String, _>("category"), "Tools");
+        assert_eq!(row.get::<String, _>("webui_scheme"), "https");
+        assert_eq!(row.get::<i64, _>("webui_port"), 18080);
+        assert_eq!(row.get::<String, _>("webui_index"), "/admin");
+        let stored: Value = serde_json::from_str(&row.get::<String, _>("env_json")).unwrap();
+        assert_eq!(stored.as_array().unwrap().len(), 1);
+        assert_eq!(stored[0]["secret"], true);
+        assert_eq!(row.get::<String, _>("appdata_dir"), app.to_string_lossy());
+        for column in ["env_json", "compose", "compose_template"] {
+            assert!(!row.get::<String, _>(column).contains("fixture-secret"));
+        }
+        let Json(config) = get_instance_config(
+            State(state.clone()),
+            admin.clone(),
+            Path(result["instanceId"].as_str().unwrap().to_string()),
+        )
+        .await
+        .unwrap();
+        assert!(!config.to_string().contains("fixture-secret"));
+        assert!(
+            adopt_casa_app_at(&state, &admin, &ip, "demo", body(), &root)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            std::fs::read_to_string(app.join("docker-compose.yml")).unwrap(),
+            source
+        );
+        assert_eq!(
+            std::fs::read_to_string(app.join(".env")).unwrap(),
+            "PASSWORD=fixture-secret\n"
+        );
+        worker.abort();
+        assert!(calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|op| matches!(op, protocol::WorkerOp::ComposeValidate)));
+    }
 
     #[test]
     fn appdata_removal_rejects_symlink_parents_and_root() {

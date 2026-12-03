@@ -134,10 +134,42 @@ impl TestServer {
 #[tokio::test]
 async fn casa_store_endpoints_enforce_admin_policy_and_stay_separate_from_packages() {
     let srv = TestServer::start().await;
-    srv.create_user("admin", "AdminPass!1234", Role::Admin).await;
+    srv.create_user("admin", "AdminPass!1234", Role::Admin)
+        .await;
     srv.create_user("alice", "AlicePass!1234", Role::User).await;
     let admin = srv.login("admin", "AdminPass!1234").await;
     let user = srv.login("alice", "AlicePass!1234").await;
+
+    // Adoption authorization/confirmation checks run before any host reads.
+    for (method, path, body) in [
+        ("GET", "/api/admin/casa-store/adopt/demo/plan", None),
+        (
+            "POST",
+            "/api/admin/casa-store/adopt/demo",
+            Some(json!({"confirm": true})),
+        ),
+    ] {
+        let (status, _, _) = srv.request(method, path, body, user.clone()).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+    let (status, _, _) = srv
+        .request(
+            "POST",
+            "/api/admin/casa-store/adopt/demo",
+            Some(json!({"confirm": false})),
+            admin.clone(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _, _) = srv
+        .request(
+            "GET",
+            "/api/admin/casa-store/adopt/.hidden/plan",
+            None,
+            admin.clone(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
 
     // Non-admin user is denied access to CasaOS Store and SMB admin APIs.
     let (status, _, _) = srv
@@ -293,7 +325,8 @@ services:
 #[tokio::test]
 async fn smb_and_casaos_migration_gates_behave_safely() {
     let srv = TestServer::start().await;
-    srv.create_user("admin", "AdminPass!1234", Role::Admin).await;
+    srv.create_user("admin", "AdminPass!1234", Role::Admin)
+        .await;
     let admin = srv.login("admin", "AdminPass!1234").await;
 
     // SMB status degrades cleanly when storage helper is not running.

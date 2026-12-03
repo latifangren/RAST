@@ -838,6 +838,365 @@ pub fn render_install_plan(
     })
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct AdoptionMetadata {
+    pub title: String,
+    pub icon_url: String,
+    pub category: String,
+    pub scheme: String,
+    pub index_path: String,
+    pub port: Option<u16>,
+}
+
+/// Extract display metadata only; never return the raw x-casaos document,
+/// which can contain examples of credentials and environment defaults.
+pub fn adoption_metadata(compose_yaml: &str) -> AppResult<AdoptionMetadata> {
+    let doc = yaml::parse_yaml(compose_yaml)
+        .map_err(|_| AppError::bad_request("invalid adoption Compose document"))?;
+    let metadata = &doc["x-casaos"];
+    let literal = |key: &str| {
+        metadata
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|text| !text.contains('$') && !text.chars().any(char::is_control))
+            .unwrap_or_default()
+            .to_string()
+    };
+    let port = metadata
+        .get("port_map")
+        .and_then(|value| {
+            value
+                .as_str()
+                .and_then(|text| text.parse::<u16>().ok())
+                .or_else(|| value.as_u64().and_then(|number| u16::try_from(number).ok()))
+        })
+        .filter(|port| *port != 0);
+    Ok(AdoptionMetadata {
+        title: localized_desc(metadata.get("title")),
+        icon_url: literal("icon"),
+        category: literal("category"),
+        scheme: literal("scheme"),
+        index_path: literal("index"),
+        port,
+    })
+}
+
+/// A deliberately conservative adoption planner. Unlike store installation it
+/// never normalizes project names, ports, container names or named volumes.
+/// Values are kept out of the saved Compose document and all imported values
+/// are encrypted, including keys that do not look like passwords.
+pub fn prepare_adoption(
+    compose_yaml: &str,
+    dotenv: &str,
+    app_dir: &Path,
+    approve_overrides: bool,
+) -> AppResult<RenderedInstallPlan> {
+    let invalid = || {
+        AppError::bad_request("adoption requires a literal Compose project name and fully resolved paths; review the original configuration first")
+    };
+    if !app_dir.is_absolute()
+        || app_dir
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(invalid());
+    }
+    let mut variables = BTreeMap::new();
+    for line in dotenv.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (key, raw) = line
+            .strip_prefix("export ")
+            .unwrap_or(line)
+            .split_once('=')
+            .ok_or_else(|| {
+                AppError::bad_request(
+                    "unsupported .env syntax; adoption does not guess environment values",
+                )
+            })?;
+        let key = key.trim();
+        if key.is_empty()
+            || !key
+                .chars()
+                .enumerate()
+                .all(|(i, c)| c.is_ascii_alphabetic() || c == '_' || (i > 0 && c.is_ascii_digit()))
+        {
+            return Err(AppError::bad_request("invalid .env key"));
+        }
+        let raw = raw.trim();
+        let value = match raw.as_bytes() {
+            [b'\'', .., b'\''] | [b'"', .., b'"'] => &raw[1..raw.len() - 1],
+            _ => raw,
+        };
+        // Refuse expansion, escape and inline-comment ambiguities rather than
+        // silently changing credentials when Compose reads the staged .env.
+        if value.contains(['$', '\\', '\'', '"', '\0', '#']) {
+            return Err(AppError::bad_request(
+                "unsupported .env value syntax; explicit environment review required",
+            ));
+        }
+        variables.insert(key.to_string(), value.to_string());
+    }
+    let mut doc = yaml::parse_yaml(compose_yaml)
+        .map_err(|_| AppError::bad_request("invalid adoption Compose document"))?;
+    let project = doc
+        .get("name")
+        .and_then(Value::as_str)
+        .ok_or_else(invalid)?
+        .to_string();
+    crate::docker::protocol::validate_project_name(&project).map_err(|_| invalid())?;
+    let mut env_entries = Vec::new();
+    let services = doc
+        .get_mut("services")
+        .and_then(Value::as_object_mut)
+        .ok_or_else(|| AppError::bad_request("Compose services are required"))?;
+    for (service_index, (_name, service)) in services.iter_mut().enumerate() {
+        let service = service.as_object_mut().ok_or_else(invalid)?;
+        let mut environment = BTreeMap::new();
+        if let Some(files) = service.remove("env_file") {
+            let valid = files.as_str() == Some(".env")
+                || files
+                    .as_array()
+                    .is_some_and(|a| a.len() == 1 && a[0].as_str() == Some(".env"));
+            if !valid {
+                return Err(AppError::bad_request(
+                    "adoption currently supports only env_file: .env",
+                ));
+            }
+            environment.extend(variables.clone());
+        }
+        if let Some(original) = service.remove("environment") {
+            let entries: Vec<(String, Value)> = match original {
+                Value::Object(map) => map.into_iter().collect(),
+                Value::Array(items) => items
+                    .into_iter()
+                    .map(|item| {
+                        let text = item.as_str().ok_or_else(invalid)?;
+                        Ok(match text.split_once('=') {
+                            Some((key, value)) => {
+                                (key.to_string(), Value::String(value.to_string()))
+                            }
+                            None => (text.to_string(), Value::Null),
+                        })
+                    })
+                    .collect::<AppResult<_>>()?,
+                _ => return Err(invalid()),
+            };
+            for (key, value) in entries {
+                let text = match value {
+                    Value::Null => variables.get(&key).cloned().ok_or_else(|| {
+                        AppError::bad_request("environment depends on an unknown host variable")
+                    })?,
+                    Value::String(value) => {
+                        if let Some(reference) =
+                            value.strip_prefix("${").and_then(|v| v.strip_suffix('}'))
+                        {
+                            variables.get(reference).cloned().ok_or_else(|| {
+                                AppError::bad_request("unresolved environment reference")
+                            })?
+                        } else if value.contains('$') {
+                            return Err(AppError::bad_request(
+                                "unsupported environment interpolation; explicit review required",
+                            ));
+                        } else {
+                            value
+                        }
+                    }
+                    Value::Bool(v) => v.to_string(),
+                    Value::Number(v) => v.to_string(),
+                    _ => return Err(invalid()),
+                };
+                environment.insert(key, text);
+            }
+        }
+        let mut references = Map::new();
+        for (index, (key, value)) in environment.into_iter().enumerate() {
+            let stored_key = format!("RAST_ADOPT_{service_index}_{index}");
+            references.insert(key, Value::String(format!("${{{stored_key}}}")));
+            env_entries.push((stored_key, value, true));
+        }
+        if !references.is_empty() {
+            service.insert("environment".into(), Value::Object(references));
+        }
+        service.remove("x-casaos");
+        if let Some(volumes) = service.get_mut("volumes").and_then(Value::as_array_mut) {
+            for volume in volumes {
+                if let Some((source, target, read_only, kind)) = parse_volume_entry(volume) {
+                    if kind == "bind" && source.starts_with('.') {
+                        // Relative sources would otherwise resolve under RAST's
+                        // staging directory, not the original AppData directory.
+                        if Path::new(&source)
+                            .components()
+                            .any(|c| matches!(c, std::path::Component::ParentDir))
+                        {
+                            return Err(invalid());
+                        }
+                        let absolute = app_dir.join(&source).to_string_lossy().into_owned();
+                        match volume {
+                            Value::String(text) => {
+                                // Preserve all original mount flags, not just ro.
+                                let suffix = text.split_once(':').ok_or_else(invalid)?.1;
+                                *text = format!("{absolute}:{suffix}");
+                            }
+                            Value::Object(map) => {
+                                map.insert("source".into(), Value::String(absolute));
+                            }
+                            _ => return Err(invalid()),
+                        }
+                    }
+                    let _ = (target, read_only);
+                }
+            }
+        }
+    }
+    doc.as_object_mut().ok_or_else(invalid)?.remove("x-casaos");
+    // Interpolation outside environment could change mounts, identities or ports
+    // after policy review. Reject it instead of using the install-time defaults.
+    let mut structural = doc.clone();
+    if let Some(services) = structural
+        .get_mut("services")
+        .and_then(Value::as_object_mut)
+    {
+        for service in services.values_mut() {
+            if let Some(map) = service.as_object_mut() {
+                map.remove("environment");
+            }
+        }
+    }
+    if structural.to_string().contains('$') {
+        return Err(invalid());
+    }
+    let rendered = value_to_yaml(&doc);
+    let schema = extract_install_schema(&rendered, &project)?;
+    if schema.compatibility.status == CompatibilityStatus::Unsupported {
+        return Err(AppError::bad_request(
+            "Compose features are not supported for safe adoption",
+        ));
+    }
+    if schema.compatibility.status == CompatibilityStatus::RequiresOverride && !approve_overrides {
+        return Err(AppError::bad_request(
+            "admin override confirmation required",
+        ));
+    }
+    let policy = ComposePolicy {
+        allowed_bind_roots: schema
+            .compatibility
+            .requested_bind_roots
+            .iter()
+            .map(PathBuf::from)
+            .collect(),
+        allow_host_network: schema.compatibility.requested_host_network,
+        allowed_caps: schema.compatibility.requested_caps.clone(),
+        allowed_devices: schema.compatibility.requested_devices.clone(),
+    };
+    compose::validate_policy(&policy)
+        .map_err(|_| AppError::bad_request("unsafe adoption policy"))?;
+    compose::check_compose_text(&rendered, &project)
+        .map_err(|_| AppError::bad_request("unsupported adoption Compose configuration"))?;
+    Ok(RenderedInstallPlan {
+        project_name: project,
+        appdata_dir: app_dir.to_string_lossy().into_owned(),
+        compose_yaml: rendered,
+        env_entries,
+        policy,
+        host_ports: schema
+            .ports
+            .iter()
+            .filter_map(|p| p.host_port.parse().ok())
+            .collect(),
+        webui_port: schema.ports.first().map(|p| p.host_port.clone()),
+        compatibility: schema.compatibility,
+    })
+}
+
+#[cfg(test)]
+mod adoption_tests {
+    use super::*;
+
+    #[test]
+    fn adoption_preserves_identity_mount_flags_and_service_scoped_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let compose = r#"
+name: original_project
+services:
+  web:
+    image: alpine:3
+    container_name: CasaOS-Original
+    ports:
+      - "127.0.0.1:8181:80/tcp"
+    volumes:
+      - ./data:/config:ro,z
+      - original_volume:/shared
+    env_file: .env
+    environment:
+      PASSWORD: ${PASSWORD}
+      IDENTICAL_KEY: web-value
+  database:
+    image: alpine:3
+    environment:
+      IDENTICAL_KEY: db-value
+volumes:
+  original_volume: {}
+"#;
+        let plan =
+            prepare_adoption(compose, "PASSWORD=never-show-this\n", dir.path(), true).unwrap();
+        assert_eq!(plan.project_name, "original_project");
+        assert_eq!(plan.appdata_dir, dir.path().to_string_lossy());
+        let doc = yaml::parse_yaml(&plan.compose_yaml).unwrap();
+        assert_eq!(doc["services"]["web"]["container_name"], "CasaOS-Original");
+        assert_eq!(doc["services"]["web"]["ports"][0], "127.0.0.1:8181:80/tcp");
+        assert!(doc["services"]["web"]["volumes"][0]
+            .as_str()
+            .unwrap()
+            .ends_with("data:/config:ro,z"));
+        assert_eq!(
+            doc["services"]["web"]["volumes"][1],
+            "original_volume:/shared"
+        );
+        assert!(!plan.compose_yaml.contains("never-show-this"));
+        assert!(!plan.compose_yaml.contains("web-value"));
+        assert!(!plan.compose_yaml.contains("db-value"));
+        assert!(!plan.compose_yaml.contains("env_file"));
+        assert!(plan.env_entries.iter().all(|(_, _, secret)| *secret));
+        assert!(plan
+            .env_entries
+            .iter()
+            .any(|(_, v, _)| v == "never-show-this"));
+        assert_ne!(
+            doc["services"]["web"]["environment"]["IDENTICAL_KEY"],
+            doc["services"]["database"]["environment"]["IDENTICAL_KEY"]
+        );
+        compose::check_compose_text(&plan.compose_yaml, &plan.project_name).unwrap();
+    }
+
+    #[test]
+    fn adoption_refuses_ambiguous_identity_paths_environment_and_unsafe_features() {
+        let dir = tempfile::tempdir().unwrap();
+        for source in [
+            "services:\n  web:\n    image: alpine\n",
+            "name: ProjectToNormalize\nservices:\n  web:\n    image: alpine\n",
+            "name: original\nservices:\n  web:\n    image: alpine\n    env_file: /etc/passwd\n",
+            "name: original\nservices:\n  web:\n    image: alpine\n    volumes:\n      - ../data:/data\n",
+            "name: original\nservices:\n  web:\n    image: alpine\n    ports:\n      - ${PORT}:80\n",
+            "name: original\nservices:\n  web:\n    image: alpine\n    environment:\n      - UNKNOWN_HOST_VALUE\n",
+            "name: original\nservices:\n  web:\n    image: alpine\n    privileged: true\n",
+        ] {
+            assert!(prepare_adoption(source, "", dir.path(), true).is_err());
+        }
+        let source = "name: original\nservices:\n  web:\n    image: alpine\n";
+        for dotenv in [
+            "TOKEN=${HOST_SECRET}",
+            "TOKEN=abc # comment",
+            "TOKEN=\"unterminated",
+            "not-an-assignment",
+        ] {
+            assert!(prepare_adoption(source, dotenv, dir.path(), true).is_err());
+        }
+    }
+}
+
 /// Check whether any requested host ports conflict with RAST's bind port or
 /// currently running Docker containers.
 pub async fn detect_port_conflicts(

@@ -1355,6 +1355,54 @@ pub async fn get_app_detail(pool: &SqlitePool, id: &str) -> AppResult<Option<Cas
     }))
 }
 
+/// Find the best matching catalog entry in `casa_store_apps` for an installed
+/// CasaOS app using candidate identifiers (folder name, Compose project name,
+/// normalized app_id).
+pub async fn find_catalog_match(
+    pool: &SqlitePool,
+    candidates: &[String],
+) -> AppResult<Option<CasaStoreAppDetail>> {
+    let mut keys = Vec::new();
+    for cand in candidates {
+        let trimmed = cand.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !keys
+            .iter()
+            .any(|k: &String| k.eq_ignore_ascii_case(trimmed))
+        {
+            keys.push(trimmed.to_string());
+        }
+        let norm = template::normalize_app_id(trimmed);
+        if !keys.iter().any(|k| k.eq_ignore_ascii_case(&norm)) {
+            keys.push(norm);
+        }
+    }
+
+    for key in keys {
+        let matched_id: Option<String> = sqlx::query_scalar(
+            "SELECT a.id FROM casa_store_apps a
+             JOIN casa_store_sources s ON s.id = a.source_id
+             WHERE s.enabled = 1 AND LOWER(a.app_id) = LOWER(?)
+             ORDER BY CASE WHEN a.source_id = 'official' THEN 0 ELSE 1 END,
+                      a.featured DESC, a.id ASC
+             LIMIT 1",
+        )
+        .bind(&key)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| AppError::internal(format!("cannot match CasaOS store catalog: {e}")))?;
+
+        if let Some(id) = matched_id {
+            if let Some(detail) = get_app_detail(pool, &id).await? {
+                return Ok(Some(detail));
+            }
+        }
+    }
+    Ok(None)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

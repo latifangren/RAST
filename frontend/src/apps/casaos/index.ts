@@ -747,6 +747,13 @@ class CasaOsApp {
                 "Preview import",
               )
             : h("span", {}, ""),
+          app.compose
+            ? h("button", {
+                class: "btn btn-sm",
+                type: "button",
+                onClick: () => void this.adoptToStore(app),
+              }, "Adopt to Store")
+            : null,
           app.compose && !imported
             ? h(
                 "button",
@@ -764,6 +771,46 @@ class CasaOsApp {
       ),
     );
     return row;
+  }
+
+  private async adoptToStore(app: AppView): Promise<void> {
+    const endpoint = `/api/admin/casa-store/adopt/${encodeURIComponent(app.name)}`;
+    try {
+      const plan = await this.ctx.api.get<{
+        projectName: string;
+        appdataDir: string;
+        alreadyAdopted: boolean;
+        matchedStoreApp: { title: string } | null;
+        envKeys: string[];
+        compatibility: { status: string; reasons: string[] };
+      }>(`${endpoint}/plan`);
+      if (plan.alreadyAdopted) {
+        this.ctx.toast.info("This app is already managed by RAST Store");
+        return;
+      }
+      const requiresOverride = plan.compatibility.status === "requires_override";
+      const ok = await confirmDialog({
+        title: "Adopt into RAST Store",
+        message: [
+          `App: ${plan.matchedStoreApp?.title ?? app.name}`,
+          `Compose project: ${plan.projectName}`,
+          `Existing data: ${plan.appdataDir}`,
+          `${plan.envKeys.length} environment value(s) will be encrypted.`,
+          "This registers the app without starting, stopping, or recreating containers. Original files and data are not modified.",
+          "CasaOS must no longer be used to manage this app after adoption. Template updates for adopted apps are not enabled yet.",
+          ...(requiresOverride ? ["Explicit policy override approval is required:", ...plan.compatibility.reasons] : []),
+        ].join("\n"),
+        confirmLabel: requiresOverride ? "Approve policy & adopt" : "Adopt to Store",
+        danger: requiresOverride,
+        session: this.ctx.dialog("casaos-adopt-store", { app: app.name }),
+      });
+      if (!ok) return;
+      await this.ctx.api.post(endpoint, { confirm: true, approveOverrides: requiresOverride });
+      this.ctx.toast.success(`${app.name} registered in RAST Store; containers were not restarted`);
+      await this.refresh();
+    } catch (error) {
+      this.ctx.toast.error(`Store adoption refused: ${errorMessage(error)}`);
+    }
   }
 
   private async showPreview(app: AppView, row: HTMLElement): Promise<void> {
