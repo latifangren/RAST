@@ -233,7 +233,7 @@ Dokumen ini menjadi roadmap teknis untuk mengembangkan fork **`dev-rastplus`** a
 **Dependensi:** Phase 3, Phase 4.
 
 ### Checklist Implementasi
-- [x] **Static dan unit review jalur adopsi:** API, report/readiness, guardrails, dan tes terkait ditinjau; perubahan tidak mengambil alih lifecycle container secara otomatis.
+- [x] **Inspeksi implementasi tahap 5 dan unit test (`src/host_storage/casaos.rs`, `e549635`):** mount adoption non-`/DATA`, import metadata app, autostart handover, dan `removal_gates` bersifat eksplisit dan non-destruktif; validasi terhadap layanan host live masih terbuka.
 - [ ] **Persiapan sebelum validasi host:** inventaris snapshot (container aktif, Compose project, env, mount, share SMB) dan backup `/DATA/AppData` serta Compose files secara read-only.
 - [ ] **Validasi live read-only:** audit `GET /api/admin/storage/casaos` terhadap mount `/DATA` dan container berjalan, tanpa mengubah layanan.
 - [ ] **Uji adopsi aman yang disetujui:** validasi positif mount non-`/DATA`; uji impor metadata app tanpa lifecycle handover; catat bukti dan cara membatalkan setiap langkah.
