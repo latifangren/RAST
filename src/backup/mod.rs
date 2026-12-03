@@ -225,7 +225,11 @@ async fn create_inner(
         let archive_name = format!("rast-data-{id}.tar.gz");
         let backup_dir = cfg.backup_dir();
         let info = crate::host_storage::client::StorageHelperClient::default()
-            .backup_data(&backup_dir.to_string_lossy(), &archive_name)
+            .backup_data_with_excludes(
+                &backup_dir.to_string_lossy(),
+                &archive_name,
+                &cfg.backup_data_excludes,
+            )
             .await
             .map_err(|error| {
                 AppError::internal(format!("/DATA backup helper failed: {}", error.message()))
@@ -1387,12 +1391,30 @@ pub async fn test_restore(archive: &Path) -> AppResult<Value> {
                     mismatches.extend(actual_data_paths.difference(&expected_paths).cloned());
                 }
                 data_ok = !entries.is_empty() && mismatches.is_empty();
+                let excludes: Vec<String> = value
+                    .get("excludes")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let excludes_note = if excludes.is_empty() {
+                    String::new()
+                } else {
+                    format!(" (excludes: {})", excludes.join(", "))
+                };
                 steps.push(json!({
                     "id": "data",
                     "label": "/DATA archive contents and SHA-256",
                     "ok": data_ok,
                     "detail": if data_ok {
-                        format!("Verified {} privileged /DATA file entries; restore remains a dry run", entries.len())
+                        format!(
+                            "Verified {} privileged /DATA file entries{excludes_note}; restore remains a dry run",
+                            entries.len()
+                        )
                     } else {
                         format!("/DATA entry mismatch: {}", mismatches.join(", "))
                     },
@@ -1424,35 +1446,19 @@ pub async fn test_restore(archive: &Path) -> AppResult<Value> {
                 "detail": "Archive declares the system scope but system/server.tar.gz is missing",
             }));
         } else {
-            let inspect_res: Result<(u64, u64), String> = (|| {
-                let f = File::open(&sys_tar)
-                    .map_err(|e| format!("cannot open system/server.tar.gz: {e}"))?;
-                let mut t =
-                    tar::Archive::new(GzDecoder::new(BufReader::with_capacity(256 * 1024, f)));
-                let mut count = 0u64;
-                let mut bytes = 0u64;
-                for entry in t
-                    .entries()
-                    .map_err(|e| format!("corrupt server.tar.gz: {e}"))?
-                {
-                    let entry = entry.map_err(|e| format!("corrupt server.tar.gz entry: {e}"))?;
-                    let rel = entry.path().map_err(|e| format!("invalid path: {e}"))?;
-                    if rel
-                        .components()
-                        .any(|c| matches!(c, std::path::Component::ParentDir))
-                    {
-                        return Err(format!(
-                            "unsafe path inside server.tar.gz: {}",
-                            rel.display()
-                        ));
+            let inspect_res: Result<(u64, u64, CasaosRollbackInspection), String> = (|| {
+                let mut report = inspect_server_tar_for_casaos(&sys_tar)?;
+                let services_list = extract_dir.join("system/services.list");
+                if services_list.is_file() {
+                    if let Ok(text) = std::fs::read_to_string(&services_list) {
+                        merge_casaos_services_list(&mut report, &text);
                     }
-                    count += 1;
-                    bytes += entry.header().size().unwrap_or(0);
                 }
-                Ok((count, bytes))
+                report.finalize();
+                Ok((report.total_entries, report.uncompressed_bytes, report))
             })();
             match inspect_res {
-                Ok((entries_count, total_bytes)) => {
+                Ok((entries_count, total_bytes, casaos_rollback)) => {
                     let meta_json = extract_dir.join("system/meta.json");
                     let meta_val: Value = std::fs::read_to_string(&meta_json)
                         .ok()
@@ -1499,6 +1505,7 @@ pub async fn test_restore(archive: &Path) -> AppResult<Value> {
                         "databases": db_dumps,
                         "dockerVolumeEntries": docker_vol_entries,
                         "meta": meta_val,
+                        "casaosRollback": casaos_rollback,
                     });
                     let mut extra = Vec::new();
                     if !db_dumps.is_empty() {
@@ -1567,6 +1574,196 @@ pub async fn test_restore(archive: &Path) -> AppResult<Value> {
         "warnings": warnings,
         "sizeBytes": std::fs::metadata(archive).map(|m| m.len()).unwrap_or(0),
     }))
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CasaosRollbackInspection {
+    pub has_system_snapshot: bool,
+    pub total_entries: u64,
+    pub uncompressed_bytes: u64,
+    pub has_etc_casaos: bool,
+    pub has_var_lib_casaos: bool,
+    pub has_smb_conf: bool,
+    pub has_smb_casa_conf: bool,
+    pub smb_conf_includes_casa: bool,
+    pub casaos_service_units: Vec<String>,
+    pub rollback_ready: bool,
+    pub restore_steps: Vec<String>,
+}
+
+impl CasaosRollbackInspection {
+    fn finalize(&mut self) {
+        self.casaos_service_units.sort();
+        self.casaos_service_units.dedup();
+        self.rollback_ready = self.has_system_snapshot
+            && (self.has_etc_casaos || self.has_var_lib_casaos || self.has_smb_casa_conf);
+        let mut steps = Vec::new();
+        if self.has_system_snapshot {
+            steps.push(
+                "Extract backup into an isolated staging directory (`restore_system_snapshot` with `staging_root`) before modifying live `/etc` or `/var/lib/casaos`.".into(),
+            );
+        }
+        if self.has_etc_casaos || self.has_var_lib_casaos {
+            steps.push(
+                "Stop RAST services during maintenance window and restore staged `etc/casaos` and `var/lib/casaos` state.".into(),
+            );
+        }
+        if self.has_smb_conf || self.has_smb_casa_conf {
+            steps.push(
+                "Restore staged `etc/samba/smb.conf` and `etc/samba/smb.casa.conf`, verify with `testparm -s`, and reload `smbd`.".into(),
+            );
+        }
+        if !self.casaos_service_units.is_empty() {
+            steps.push(format!(
+                "Re-enable and start CasaOS services: {}",
+                self.casaos_service_units.join(", ")
+            ));
+        }
+        self.restore_steps = steps;
+    }
+}
+
+fn normalize_tar_rel_path(path: &Path) -> String {
+    let raw = path.to_string_lossy().replace('\\', "/");
+    raw.trim_start_matches("./")
+        .trim_start_matches('/')
+        .to_string()
+}
+
+fn inspect_server_tar_for_casaos(sys_tar: &Path) -> Result<CasaosRollbackInspection, String> {
+    let f = File::open(sys_tar).map_err(|e| format!("cannot open system/server.tar.gz: {e}"))?;
+    let mut t = tar::Archive::new(GzDecoder::new(BufReader::with_capacity(256 * 1024, f)));
+    let mut report = CasaosRollbackInspection {
+        has_system_snapshot: true,
+        ..Default::default()
+    };
+    for entry in t
+        .entries()
+        .map_err(|e| format!("corrupt server.tar.gz: {e}"))?
+    {
+        let mut entry = entry.map_err(|e| format!("corrupt server.tar.gz entry: {e}"))?;
+        let rel = entry.path().map_err(|e| format!("invalid path: {e}"))?;
+        if rel
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(format!(
+                "unsafe path inside server.tar.gz: {}",
+                rel.display()
+            ));
+        }
+        let norm = normalize_tar_rel_path(&rel);
+        report.total_entries += 1;
+        report.uncompressed_bytes += entry.header().size().unwrap_or(0);
+
+        if norm == "etc/casaos" || norm.starts_with("etc/casaos/") {
+            report.has_etc_casaos = true;
+        }
+        if norm == "var/lib/casaos" || norm.starts_with("var/lib/casaos/") {
+            report.has_var_lib_casaos = true;
+        }
+        if norm == "etc/samba/smb.casa.conf" {
+            report.has_smb_casa_conf = true;
+        }
+        if norm == "etc/samba/smb.conf" {
+            report.has_smb_conf = true;
+            if entry.header().entry_type().is_file()
+                && entry.header().size().unwrap_or(0) <= 1024 * 1024
+            {
+                let mut text = String::new();
+                if entry.read_to_string(&mut text).is_ok()
+                    && text.contains("smb.casa.conf")
+                {
+                    report.smb_conf_includes_casa = true;
+                }
+            }
+        }
+        if let Some(unit_name) = norm.strip_prefix("etc/systemd/system/") {
+            if !unit_name.contains('/')
+                && unit_name.starts_with("casaos")
+                && unit_name.ends_with(".service")
+            {
+                report.casaos_service_units.push(unit_name.to_string());
+            }
+        }
+    }
+    Ok(report)
+}
+
+fn merge_casaos_services_list(report: &mut CasaosRollbackInspection, text: &str) {
+    for line in text.lines() {
+        let trimmed = line.trim();
+        let Some(unit) = trimmed.split_whitespace().next() else {
+            continue;
+        };
+        if unit.starts_with("casaos") && unit.ends_with(".service") {
+            report.casaos_service_units.push(unit.to_string());
+        }
+    }
+}
+
+/// Inspect a backup archive safely (without extracting to live host paths) to
+/// verify whether it contains the CasaOS rollback bundle (`etc/casaos`,
+/// `var/lib/casaos`, `etc/samba/smb.conf`, `etc/samba/smb.casa.conf`, and
+/// enabled `casaos*.service` units).
+pub fn inspect_casaos_rollback_archive(archive: &Path) -> AppResult<CasaosRollbackInspection> {
+    if !archive.is_file() {
+        return Err(AppError::bad_request("backup archive not found"));
+    }
+    let work = tempfile_dir()?;
+    let _guard = TempDirGuard(work.clone());
+    let f = File::open(archive)?;
+    let mut t = tar::Archive::new(GzDecoder::new(BufReader::with_capacity(256 * 1024, f)));
+    let sys_tar_out = work.join("server.tar.gz");
+    let services_out = work.join("services.list");
+    let mut has_sys_tar = false;
+    let mut has_services = false;
+
+    for entry in t
+        .entries()
+        .map_err(|e| AppError::bad_request(format!("corrupt archive: {e}")))?
+    {
+        let mut entry =
+            entry.map_err(|e| AppError::bad_request(format!("corrupt archive entry: {e}")))?;
+        let rel = entry
+            .path()
+            .map_err(|e| AppError::bad_request(format!("invalid path: {e}")))?
+            .to_path_buf();
+        if rel.is_absolute()
+            || rel
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+            || !is_safe_restore_entry(entry.header().entry_type())
+        {
+            return Err(AppError::bad_request(format!(
+                "unsafe backup archive entry: {}",
+                rel.display()
+            )));
+        }
+        let norm = normalize_tar_rel_path(&rel);
+        if norm == "system/server.tar.gz" {
+            let mut out = File::create(&sys_tar_out)?;
+            std::io::copy(&mut entry, &mut out)?;
+            has_sys_tar = true;
+        } else if norm == "system/services.list" {
+            let mut out = File::create(&services_out)?;
+            std::io::copy(&mut entry, &mut out)?;
+            has_services = true;
+        }
+    }
+
+    if !has_sys_tar {
+        return Ok(CasaosRollbackInspection::default());
+    }
+    let mut report = inspect_server_tar_for_casaos(&sys_tar_out).map_err(AppError::bad_request)?;
+    if has_services {
+        if let Ok(text) = std::fs::read_to_string(&services_out) {
+            merge_casaos_services_list(&mut report, &text);
+        }
+    }
+    report.finalize();
+    Ok(report)
 }
 
 async fn inspect_restored_database(path: &Path) -> AppResult<Value> {
@@ -1747,7 +1944,7 @@ fi
 
 # Paths included in the full-server rollback snapshot.
 PATHS=""
-for p in etc var/www opt usr/local srv root home var/spool/cron; do
+for p in etc var/www opt usr/local srv root home var/spool/cron var/lib/casaos; do
   if [ -e "/$p" ]; then
     PATHS="$PATHS $p"
   fi
@@ -1773,6 +1970,7 @@ tar --one-file-system --numeric-owner --xattrs --acls -I "$GZIP_BIN" -cf "$OUT/s
   --exclude='proc/*' --exclude='sys/*' --exclude='dev/*' --exclude='run/*' \
   --exclude='tmp/*' --exclude='var/tmp/*' --exclude='var/cache/*' \
   --exclude='var/log/*' --exclude='var/lib/docker/*' --exclude='var/lib/containerd/*' \
+  --exclude='var/lib/casaos/appstore/*' \
   --exclude={backup_exclude} --exclude={tmp_exclude} --exclude={rast_storage_exclude} \
   --exclude='root/rast-backups' --exclude='root/rast-deploy-backup' --exclude='root/backups' \
   --exclude='root/windows-vm-storage' --exclude='home/*/backups' \
@@ -3472,5 +3670,191 @@ mod tests {
             .find(|step| step["id"] == "data")
             .unwrap();
         assert_eq!(data_step["ok"], false);
+    }
+
+    #[tokio::test]
+    async fn synthetic_data_excludes_skip_excluded_paths_and_surface_in_dry_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = tempfile::tempdir_in("/dev/shm").unwrap();
+        let data_root = dir.path().join("DATA");
+        std::fs::create_dir_all(data_root.join("AppData/vault")).unwrap();
+        std::fs::create_dir_all(data_root.join("Media/Movies")).unwrap();
+        std::fs::write(data_root.join("AppData/vault/db.sqlite"), b"vault-db").unwrap();
+        std::fs::write(data_root.join("Media/Movies/big.mkv"), b"bulk-video").unwrap();
+        std::fs::write(data_root.join("backup.iso"), b"iso-blob").unwrap();
+
+        let excludes = vec!["Media".to_string(), "*.iso".to_string()];
+        let helper_info = crate::host_storage::daemon::create_data_archive_with_excludes(
+            &data_root,
+            output.path(),
+            "helper-excluded.tar.gz",
+            &excludes,
+        )
+        .unwrap();
+        assert_eq!(helper_info.entries, 1);
+
+        let work = tempfile::tempdir().unwrap();
+        let backup_archive = work.path().join("rast-excluded-data.tar.gz");
+        let created_at = 1_700_000_000_000i64;
+        {
+            let file = File::create(&backup_archive).unwrap();
+            let encoder = GzEncoder::new(file, Compression::fast());
+            let mut builder = tar::Builder::new(encoder);
+            let mut entries = Vec::new();
+            import_data_archive(
+                &mut builder,
+                &mut entries,
+                Path::new(&helper_info.path),
+                created_at,
+            )
+            .unwrap();
+            let manifest_bytes = serde_json::to_vec_pretty(&Manifest {
+                format: BACKUP_FORMAT,
+                app: crate::NAME.to_string(),
+                app_version: crate::VERSION.to_string(),
+                schema_version: db::embedded_schema_version(),
+                created_at,
+                hostname: "synthetic-staging".into(),
+                scopes: vec!["data".into()],
+                note: "synthetic /DATA exclude drill".into(),
+                entries,
+            })
+            .unwrap();
+            let mut header = tar::Header::new_gnu();
+            header.set_size(manifest_bytes.len() as u64);
+            header.set_mode(0o600);
+            header.set_mtime((created_at / 1000) as u64);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, "manifest.json", manifest_bytes.as_slice())
+                .unwrap();
+            let encoder = builder.into_inner().unwrap();
+            encoder.finish().unwrap();
+        }
+
+        assert_eq!(verify(&backup_archive).await.unwrap()["ok"], true);
+        let dry_run = test_restore(&backup_archive).await.unwrap();
+        assert_eq!(dry_run["ok"], true, "{dry_run}");
+        let data_step = dry_run["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|step| step["id"] == "data")
+            .unwrap();
+        assert_eq!(data_step["ok"], true);
+        let detail = data_step["detail"].as_str().unwrap();
+        assert!(detail.contains("excludes: Media, *.iso"), "{detail}");
+    }
+
+    #[tokio::test]
+    async fn casaos_rollback_bundle_inspection_and_staged_rollback_verification() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = test_cfg(dir.path());
+        cfg.ensure_dirs().unwrap();
+
+        let source = dir.path().join("source");
+        std::fs::create_dir_all(source.join("etc/casaos")).unwrap();
+        std::fs::create_dir_all(source.join("etc/samba")).unwrap();
+        std::fs::create_dir_all(source.join("etc/systemd/system")).unwrap();
+        std::fs::create_dir_all(source.join("var/lib/casaos/db")).unwrap();
+        std::fs::write(source.join("etc/casaos/casaos.conf"), b"port=80\n").unwrap();
+        std::fs::write(
+            source.join("etc/samba/smb.conf"),
+            b"[global]\ninclude = /etc/samba/smb.casa.conf\n",
+        )
+        .unwrap();
+        std::fs::write(source.join("etc/samba/smb.casa.conf"), b"[Media]\n").unwrap();
+        std::fs::write(
+            source.join("etc/systemd/system/casaos.service"),
+            b"[Unit]\nDescription=CasaOS\n",
+        )
+        .unwrap();
+        std::fs::write(source.join("var/lib/casaos/db/user.db"), b"sqlite-bytes").unwrap();
+
+        let system_tar = dir.path().join("server.tar.gz");
+        {
+            let tar_file = File::create(&system_tar).unwrap();
+            let encoder = GzEncoder::new(tar_file, Compression::fast());
+            let mut inner = tar::Builder::new(encoder);
+            inner.append_dir_all(".", &source).unwrap();
+            let encoder = inner.into_inner().unwrap();
+            encoder.finish().unwrap();
+        }
+        let system_bytes = std::fs::read(&system_tar).unwrap();
+        let services_bytes =
+            b"casaos-gateway.service enabled\ncasaos-app-management.service enabled\n";
+
+        let entries = vec![
+            fixture_manifest_entry("system/server.tar.gz", &system_bytes),
+            fixture_manifest_entry("system/services.list", services_bytes),
+        ];
+        let manifest_bytes = serde_json::to_vec(&Manifest {
+            scopes: vec!["system".into()],
+            ..serde_json::from_slice::<Manifest>(&restore_manifest(entries)).unwrap()
+        })
+        .unwrap();
+        let archive_path = dir.path().join("casaos-rollback.tar.gz");
+        write_restore_fixture(
+            &archive_path,
+            &[
+                (
+                    "system/server.tar.gz",
+                    &system_bytes,
+                    tar::EntryType::Regular,
+                ),
+                (
+                    "system/services.list",
+                    services_bytes,
+                    tar::EntryType::Regular,
+                ),
+                ("manifest.json", &manifest_bytes, tar::EntryType::Regular),
+            ],
+        );
+
+        let inspection = inspect_casaos_rollback_archive(&archive_path).unwrap();
+        assert!(inspection.has_system_snapshot);
+        assert!(inspection.has_etc_casaos);
+        assert!(inspection.has_var_lib_casaos);
+        assert!(inspection.has_smb_conf);
+        assert!(inspection.has_smb_casa_conf);
+        assert!(inspection.smb_conf_includes_casa);
+        assert!(inspection.rollback_ready);
+        assert_eq!(
+            inspection.casaos_service_units,
+            vec![
+                "casaos-app-management.service".to_string(),
+                "casaos-gateway.service".to_string(),
+                "casaos.service".to_string(),
+            ]
+        );
+        assert!(!inspection.restore_steps.is_empty());
+
+        let dry_run = test_restore(&archive_path).await.unwrap();
+        assert_eq!(dry_run["ok"], true, "{dry_run}");
+        assert_eq!(
+            dry_run["summary"]["system"]["casaosRollback"]["rollbackReady"],
+            true
+        );
+
+        let staging_root = dir.path().join("staged-rollback");
+        let staged = restore_system_snapshot(
+            &cfg,
+            &archive_path,
+            FullRestoreOptions {
+                staging_root: Some(staging_root.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(staged["systemRestored"], true);
+        assert_eq!(
+            std::fs::read(staging_root.join("etc/samba/smb.casa.conf")).unwrap(),
+            b"[Media]\n"
+        );
+        assert_eq!(
+            std::fs::read(staging_root.join("var/lib/casaos/db/user.db")).unwrap(),
+            b"sqlite-bytes"
+        );
     }
 }

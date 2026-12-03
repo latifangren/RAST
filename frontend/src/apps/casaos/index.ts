@@ -9,7 +9,7 @@
 
 import type { AppContext, AppDefinition } from "../../core/app";
 import { clear, h } from "../../core/dom";
-import { confirmDialog, errorMessage } from "../../core/ui";
+import { confirmDialog, errorMessage, promptDialog } from "../../core/ui";
 
 interface MarkerView {
   path: string;
@@ -130,6 +130,23 @@ interface CasaSmbPreview {
   }>;
 }
 
+interface HostRootItem {
+  id: string;
+  label: string;
+  kind: string;
+  path: string;
+  mode: string;
+  status: string;
+}
+
+interface SmbSharesListResponse {
+  shares: Array<{
+    id: string;
+    shareName: string;
+    resolvedPath: string;
+  }>;
+}
+
 class CasaOsApp {
   private readonly ctx: AppContext;
   private readonly content: HTMLElement;
@@ -177,7 +194,7 @@ class CasaOsApp {
         signal: controller.signal,
       });
       if (this.disposed || controller.signal.aborted) return;
-      const [readiness, smbPreview] = await Promise.all([
+      const [readiness, smbPreview, hostRoots, smbShares] = await Promise.all([
         this.ctx.api
           .get<ReadinessView>("/api/admin/storage/casaos/removal-readiness", undefined, {
             signal: controller.signal,
@@ -188,9 +205,19 @@ class CasaOsApp {
             signal: controller.signal,
           })
           .catch(() => null),
+        this.ctx.api
+          .get<HostRootItem[]>("/api/admin/files/roots", undefined, {
+            signal: controller.signal,
+          })
+          .catch(() => [] as HostRootItem[]),
+        this.ctx.api
+          .get<SmbSharesListResponse>("/api/admin/smb/shares", undefined, {
+            signal: controller.signal,
+          })
+          .catch(() => ({ shares: [] })),
       ]);
       if (this.disposed || controller.signal.aborted) return;
-      this.render(report, readiness, smbPreview);
+      this.render(report, readiness, smbPreview, hostRoots, smbShares.shares);
       this.status.textContent = `Report from ${new Date(report.generatedAtMs).toLocaleString()}. Read-only: nothing here moves, deletes or starts anything.`;
     } catch (error) {
       if (this.disposed || controller.signal.aborted) return;
@@ -206,6 +233,8 @@ class CasaOsApp {
     report: ReportView,
     readiness: ReadinessView | null,
     smbPreview: CasaSmbPreview | null,
+    hostRoots: HostRootItem[],
+    smbShares: SmbSharesListResponse["shares"],
   ): void {
     clear(this.content);
     const detection = report.detected
@@ -377,7 +406,7 @@ class CasaOsApp {
       h(
         "p",
         { class: "small muted" },
-        "Read-only preview of /etc/samba/smb.casa.conf. Nothing is imported or written; choose shares manually after reviewing warnings.",
+        "Read-only preview of /etc/samba/smb.casa.conf. Opt-in import stages a disabled least-privilege draft in RAST without touching smb.casa.conf.",
       ),
       !smbPreview
         ? h("p", { class: "muted" }, "SMB preview endpoint is unavailable.")
@@ -391,13 +420,32 @@ class CasaOsApp {
                 h(
                   "thead",
                   {},
-                  h("tr", {}, h("th", {}, "Share"), h("th", {}, "Path"), h("th", {}, "Settings"), h("th", {}, "Warnings")),
+                  h(
+                    "tr",
+                    {},
+                    h("th", {}, "Share"),
+                    h("th", {}, "Path"),
+                    h("th", {}, "Settings"),
+                    h("th", {}, "Warnings"),
+                    h("th", {}, ""),
+                  ),
                 ),
                 h(
                   "tbody",
                   {},
-                  ...smbPreview.shares.map((share) =>
-                    h(
+                  ...smbPreview.shares.map((share) => {
+                    const matchingRoot = hostRoots.find(
+                      (r) =>
+                        r.kind === "registered" &&
+                        r.status === "ok" &&
+                        (share.path === r.path || share.path.startsWith(`${r.path.replace(/\/+$/, "")}/`)),
+                    );
+                    const alreadyImported = smbShares.some(
+                      (s) =>
+                        s.shareName.toLowerCase() === share.shareName.toLowerCase() ||
+                        s.resolvedPath === share.path,
+                    );
+                    return h(
                       "tr",
                       {},
                       h("td", {}, `[${share.shareName}]`),
@@ -415,8 +463,28 @@ class CasaOsApp {
                           ? h("span", { class: "badge ok" }, "Review required")
                           : h("span", { class: "badge warn" }, share.warnings.join("; ") || "Unsafe path"),
                       ),
-                    ),
-                  ),
+                      h(
+                        "td",
+                        {},
+                        alreadyImported
+                          ? h("span", { class: "small faint" }, "in RAST SMB")
+                          : !share.safePath
+                            ? h("span", { class: "small muted" }, "Unsafe path")
+                            : !matchingRoot
+                              ? h("span", { class: "small muted" }, "Register host root first")
+                              : h(
+                                  "button",
+                                  {
+                                    class: "btn btn-sm",
+                                    type: "button",
+                                    onClick: () =>
+                                      void this.importCasaSmbShare(share.shareName, share.path, matchingRoot),
+                                  },
+                                  "Stage Draft",
+                                ),
+                      ),
+                    );
+                  }),
                 ),
               ),
     );
@@ -513,6 +581,47 @@ class CasaOsApp {
       await this.refresh();
     } catch (error) {
       this.ctx.toast.error(`Could not adopt mount: ${errorMessage(error)}`);
+    }
+  }
+
+  private async importCasaSmbShare(
+    casaShareName: string,
+    sharePath: string,
+    root: HostRootItem,
+  ): Promise<void> {
+    const rawUsers = await promptDialog({
+      title: `Stage SMB draft for [${casaShareName}]`,
+      label: `Enter comma-separated Unix usernames for valid users (path ${sharePath} under ${root.label}). The share is saved disabled (enabled: false) and /etc/samba/smb.casa.conf is not modified.`,
+      placeholder: "ubuntu",
+      confirmLabel: "Stage draft",
+      validate: (value) => {
+        const users = value
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean);
+        return users.length === 0 ? "Provide at least one valid user." : null;
+      },
+      session: this.ctx.dialog("casaos-smb-import", { casaShareName }),
+    });
+    if (rawUsers === null) return;
+    const validUsers = rawUsers
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    try {
+      await this.ctx.api.post("/api/admin/storage/casaos/smb-import", {
+        casaShareName,
+        hostRootId: root.id,
+        validUsers,
+        guestOk: false,
+        enabled: false,
+      });
+      this.ctx.toast.success(
+        `Staged [${casaShareName}] as a disabled RAST SMB draft (smb.casa.conf untouched)`,
+      );
+      await this.refresh();
+    } catch (error) {
+      this.ctx.toast.error(`Could not stage SMB share: ${errorMessage(error)}`);
     }
   }
 

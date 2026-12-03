@@ -92,6 +92,9 @@ pub struct FileConfig {
     /// Also link the defaults into /usr/local/bin so sudo, services and
     /// scripts run them (needs `packages_shell_path`; root-run link step).
     pub packages_system_wide: Option<bool>,
+    /// Optional relative path or glob exclusions applied when backing up
+    /// `/DATA` (for example `Media`, `Downloads/ISO`, `*.iso`).
+    pub backup_data_excludes: Option<Vec<String>>,
 }
 
 /// Fully resolved configuration.
@@ -120,6 +123,7 @@ pub struct Config {
     pub packages_github_token: Option<String>,
     pub packages_shell_path: bool,
     pub packages_system_wide: bool,
+    pub backup_data_excludes: Vec<String>,
     /// Config file that was actually loaded, if any.
     pub loaded_from: Option<PathBuf>,
 }
@@ -353,6 +357,18 @@ impl Config {
         let packages_system_wide =
             parse_env_bool(&env, "RAST_PACKAGES_SYSTEM_WIDE", file.packages_system_wide)?
                 .unwrap_or(false);
+        let raw_backup_data_excludes: Vec<String> = match env("RAST_BACKUP_DATA_EXCLUDES") {
+            Some(raw) => raw
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect(),
+            None => file.backup_data_excludes.unwrap_or_default(),
+        };
+        let backup_data_excludes =
+            crate::host_storage::protocol::normalize_data_excludes(&raw_backup_data_excludes)
+                .map_err(ConfigError::Invalid)?;
 
         if data_dir.as_os_str().is_empty() || storage_dir.as_os_str().is_empty() {
             return Err(ConfigError::Invalid(
@@ -384,6 +400,7 @@ impl Config {
             packages_github_token,
             packages_shell_path,
             packages_system_wide,
+            backup_data_excludes,
             loaded_from,
         })
     }
@@ -563,6 +580,7 @@ pub fn to_toml_example(cfg: &Config) -> String {
         packages_check_interval_minutes: u64,
         packages_shell_path: bool,
         packages_system_wide: bool,
+        backup_data_excludes: &'a [String],
         // packages_github_token is a secret and is never written here.
     }
     let ex = Example {
@@ -588,6 +606,7 @@ pub fn to_toml_example(cfg: &Config) -> String {
         packages_check_interval_minutes: cfg.packages_check_interval_minutes,
         packages_shell_path: cfg.packages_shell_path,
         packages_system_wide: cfg.packages_system_wide,
+        backup_data_excludes: &cfg.backup_data_excludes,
     };
     let body = toml::to_string_pretty(&ex).unwrap_or_default();
     format!(
@@ -726,5 +745,30 @@ mod tests {
         );
         assert_eq!(parsed.packages_check_interval_minutes, Some(360));
         assert!(!text.contains("packages_github_token"));
+    }
+
+    #[test]
+    fn backup_data_excludes_parses_and_rejects_traversal() {
+        let env = |k: &str| match k {
+            "RAST_BACKUP_DATA_EXCLUDES" => Some("Media/, Downloads/ISO , *.iso, Media".into()),
+            _ => None,
+        };
+        let cfg = Config::from_parts(None, FileConfig::default(), env).unwrap();
+        assert_eq!(
+            cfg.backup_data_excludes,
+            vec!["Media", "Downloads/ISO", "*.iso"]
+        );
+
+        let bad_env = |k: &str| match k {
+            "RAST_BACKUP_DATA_EXCLUDES" => Some("../etc".into()),
+            _ => None,
+        };
+        assert!(Config::from_parts(None, FileConfig::default(), bad_env).is_err());
+
+        let abs_env = |k: &str| match k {
+            "RAST_BACKUP_DATA_EXCLUDES" => Some("/DATA/Media".into()),
+            _ => None,
+        };
+        assert!(Config::from_parts(None, FileConfig::default(), abs_env).is_err());
     }
 }

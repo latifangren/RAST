@@ -378,6 +378,33 @@ async fn smb_and_casaos_migration_gates_behave_safely() {
         .await;
     assert_eq!(status, StatusCode::OK, "{del_smb}");
 
+    // CasaOS SMB migration preview stays read-only & opt-in; smb-import refuses unknown shares cleanly.
+    let (status, _, smb_preview) = srv
+        .request(
+            "GET",
+            "/api/admin/storage/casaos/smb-preview",
+            None,
+            admin.clone(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{smb_preview}");
+    assert_eq!(smb_preview["migrationIsOptIn"], true);
+    assert_eq!(smb_preview["writesConfig"], false);
+
+    let (status, _, missing_import) = srv
+        .request(
+            "POST",
+            "/api/admin/storage/casaos/smb-import",
+            Some(json!({
+                "casaShareName": "__nonexistent_casa_share__",
+                "hostRootId": root_id,
+                "validUsers": ["ubuntu"]
+            })),
+            admin.clone(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{missing_import}");
+
     // CasaOS removal readiness and remove endpoint stay safely blocked until backup/rollback gates pass.
     let (status, _, readiness) = srv
         .request(

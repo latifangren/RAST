@@ -195,14 +195,17 @@ async fn serve_connection(stream: UnixStream) {
         Request::BackupData {
             backup_dir,
             archive_name,
+            excludes,
         } => match std::env::var_os("RAST_BACKUP_DIR").filter(|path| !path.is_empty()) {
             Some(configured) if Path::new(&configured) == Path::new(&backup_dir) => {
                 let backup_dir = PathBuf::from(backup_dir);
-                tokio::task::spawn_blocking(move || do_backup_data(&backup_dir, &archive_name))
-                    .await
-                    .unwrap_or_else(|_| {
-                        Response::failed("helper_error", "data backup task failed".into())
-                    })
+                tokio::task::spawn_blocking(move || {
+                    do_backup_data(&backup_dir, &archive_name, &excludes)
+                })
+                .await
+                .unwrap_or_else(|_| {
+                    Response::failed("helper_error", "data backup task failed".into())
+                })
             }
             _ => Response::failed(
                 "invalid",
@@ -1745,10 +1748,75 @@ fn hash_reader<R: std::io::Read>(reader: &mut R) -> std::io::Result<String> {
     Ok(format!("{:x}", hasher.finalize()))
 }
 
+fn glob_match(pattern: &str, text: &str, stop_at_slash: bool) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == t[ti] || (p[pi] == '?' && (!stop_at_slash || t[ti] != '/'))) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_pi = Some(pi);
+            star_ti = ti;
+            pi += 1;
+        } else if let Some(sp) = star_pi {
+            if stop_at_slash && t[star_ti] == '/' {
+                return false;
+            }
+            star_ti += 1;
+            ti = star_ti;
+            pi = sp + 1;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn matches_data_exclude(relative_under_data: &str, rules: &[String]) -> bool {
+    if relative_under_data.is_empty() {
+        return false;
+    }
+    for rule in rules {
+        if rule.contains('/') {
+            if glob_match(rule, relative_under_data, true)
+                || relative_under_data
+                    .strip_prefix(rule.as_str())
+                    .is_some_and(|rest| rest.starts_with('/'))
+            {
+                return true;
+            }
+        } else if relative_under_data
+            .split('/')
+            .any(|seg| glob_match(rule, seg, false))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(test)]
 pub(crate) fn create_data_archive(
     source_root: &Path,
     output_dir: &Path,
     archive_name: &str,
+) -> Result<protocol::DataBackupInfo, String> {
+    create_data_archive_with_excludes(source_root, output_dir, archive_name, &[])
+}
+
+pub(crate) fn create_data_archive_with_excludes(
+    source_root: &Path,
+    output_dir: &Path,
+    archive_name: &str,
+    excludes: &[String],
 ) -> Result<protocol::DataBackupInfo, String> {
     use sha2::Digest;
     use std::io::{Seek, SeekFrom, Write};
@@ -1757,6 +1825,7 @@ pub(crate) fn create_data_archive(
     if !safe_archive_name(archive_name) {
         return Err("invalid /DATA backup archive name".into());
     }
+    let normalized_excludes = protocol::normalize_data_excludes(excludes)?;
     let root_meta =
         std::fs::symlink_metadata(source_root).map_err(|e| format!("cannot inspect /DATA: {e}"))?;
     if !root_meta.is_dir() || root_meta.file_type().is_symlink() {
@@ -1800,6 +1869,22 @@ pub(crate) fn create_data_archive(
         let mut count = 0u64;
         let mut stack = vec![(source_root.to_path_buf(), PathBuf::from("DATA"))];
         while let Some((source, relative)) = stack.pop() {
+            let relative_text = relative
+                .to_str()
+                .ok_or_else(|| "non-UTF-8 path in /DATA is unsupported".to_string())?
+                .replace('\\', "/");
+            if relative.is_absolute()
+                || relative
+                    .components()
+                    .any(|component| matches!(component, std::path::Component::ParentDir))
+            {
+                return Err("unsafe relative path while archiving /DATA".into());
+            }
+            if let Some(sub_rel) = relative_text.strip_prefix("DATA/") {
+                if matches_data_exclude(sub_rel, &normalized_excludes) {
+                    continue;
+                }
+            }
             let meta = std::fs::symlink_metadata(&source)
                 .map_err(|e| format!("cannot inspect {}: {e}", source.display()))?;
             if meta.file_type().is_symlink() {
@@ -1825,17 +1910,6 @@ pub(crate) fn create_data_archive(
             count += 1;
             if count > 2_000_000 {
                 return Err("/DATA exceeds the two million file safety limit".into());
-            }
-            let relative_text = relative
-                .to_str()
-                .ok_or_else(|| "non-UTF-8 path in /DATA is unsupported".to_string())?
-                .replace('\\', "/");
-            if relative.is_absolute()
-                || relative
-                    .components()
-                    .any(|component| matches!(component, std::path::Component::ParentDir))
-            {
-                return Err("unsafe relative path while archiving /DATA".into());
             }
             let mut input = std::fs::OpenOptions::new()
                 .read(true)
@@ -1879,7 +1953,13 @@ pub(crate) fn create_data_archive(
             }
             entries.push((relative_text, size, format!("{:x}", hasher.finalize())));
         }
-        let manifest = serde_json::json!({"format": 1, "scope": "data", "source": "/DATA", "entries": entries.iter().map(|(path, size, sha256)| serde_json::json!({"path": path, "size": size, "sha256": sha256})).collect::<Vec<_>>()});
+        let manifest = serde_json::json!({
+            "format": 1,
+            "scope": "data",
+            "source": "/DATA",
+            "excludes": normalized_excludes,
+            "entries": entries.iter().map(|(path, size, sha256)| serde_json::json!({"path": path, "size": size, "sha256": sha256})).collect::<Vec<_>>()
+        });
         let bytes = serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?;
         let mut header = tar::Header::new_gnu();
         header.set_size(bytes.len() as u64);
@@ -1957,8 +2037,9 @@ impl<R: std::io::Read> std::io::Read for HashingReader<'_, R> {
     }
 }
 
-fn do_backup_data(backup_dir: &Path, archive_name: &str) -> Response {
-    match create_data_archive(Path::new("/DATA"), backup_dir, archive_name) {
+fn do_backup_data(backup_dir: &Path, archive_name: &str, excludes: &[String]) -> Response {
+    match create_data_archive_with_excludes(Path::new("/DATA"), backup_dir, archive_name, excludes)
+    {
         Ok(info) => Response {
             data_backup: Some(info),
             ..Response::ok()
@@ -2180,5 +2261,71 @@ mod tests {
         assert_eq!(info.reallocated_sectors, Some(0));
         assert_eq!(info.pending_sectors, Some(2));
         assert_eq!(info.uncorrectable_sectors, Some(0));
+    }
+
+    #[test]
+    fn data_archive_applies_and_records_exclusions() {
+        use std::io::Read;
+
+        let source = tempfile::tempdir().unwrap();
+        let output = tempfile::tempdir_in("/dev/shm").unwrap();
+        let data = source.path().join("DATA");
+        std::fs::create_dir_all(data.join("AppData/vault/Cache")).unwrap();
+        std::fs::create_dir_all(data.join("Media/Movies")).unwrap();
+        std::fs::create_dir_all(data.join("Downloads/ISO")).unwrap();
+        std::fs::write(data.join("AppData/vault/db.sqlite"), b"keep-db").unwrap();
+        std::fs::write(data.join("AppData/vault/Cache/blob.bin"), b"skip-cache").unwrap();
+        std::fs::write(data.join("Media/Movies/film.mkv"), b"skip-media").unwrap();
+        std::fs::write(data.join("Downloads/ISO/ubuntu.iso"), b"skip-iso").unwrap();
+        std::fs::write(data.join("Downloads/notes.txt"), b"keep-notes").unwrap();
+        std::fs::write(data.join("Downloads/temp.iso"), b"skip-wildcard-iso").unwrap();
+
+        let excludes = vec![
+            "Media/".to_string(),
+            "Downloads/ISO".to_string(),
+            "AppData/*/Cache".to_string(),
+            "*.iso".to_string(),
+        ];
+        let info =
+            create_data_archive_with_excludes(&data, output.path(), "excluded.tar.gz", &excludes)
+                .unwrap();
+        assert_eq!(info.entries, 2);
+
+        let archive = std::fs::File::open(&info.path).unwrap();
+        let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(archive));
+        let mut names = Vec::new();
+        let mut manifest = None;
+        for entry in tar.entries().unwrap() {
+            let mut entry = entry.unwrap();
+            let name = entry.path().unwrap().to_string_lossy().to_string();
+            if name == "manifest-data.json" {
+                let mut bytes = Vec::new();
+                entry.read_to_end(&mut bytes).unwrap();
+                manifest = Some(serde_json::from_slice::<serde_json::Value>(&bytes).unwrap());
+            } else {
+                names.push(name);
+            }
+        }
+        names.sort();
+        assert_eq!(
+            names,
+            vec![
+                "DATA/AppData/vault/db.sqlite".to_string(),
+                "DATA/Downloads/notes.txt".to_string(),
+            ]
+        );
+        let manifest = manifest.unwrap();
+        assert_eq!(
+            manifest["excludes"],
+            serde_json::json!(["Media", "Downloads/ISO", "AppData/*/Cache", "*.iso"])
+        );
+
+        assert!(create_data_archive_with_excludes(
+            &data,
+            output.path(),
+            "bad-exclude.tar.gz",
+            &["../etc".to_string()],
+        )
+        .is_err());
     }
 }

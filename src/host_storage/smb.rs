@@ -11,7 +11,7 @@
 //!   `testparm -s` on a staged config, and writes `/etc/samba/smb.rast.conf`
 //!   atomically without touching CasaOS's `/etc/samba/smb.casa.conf`.
 
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 use super::protocol::SmbShareSpec;
 
@@ -290,6 +290,73 @@ pub fn parse_casa_smb_conf(text: &str) -> Vec<CasaSmbSharePreview> {
     shares
 }
 
+/// Map a parsed CasaOS Samba share into an approved RAST `host_roots` base
+/// directory, validating that the share path is safe, is a real directory
+/// (no symlinks anywhere below `root_base`), and resides inside `root_base`.
+///
+/// Returns `(relative_path, resolved_path)` ready for `smb_shares` insertion.
+pub fn map_casa_share_into_root(
+    casa: &CasaSmbSharePreview,
+    root_base: &Path,
+) -> Result<(String, PathBuf), String> {
+    if !casa.safe_path {
+        return Err(format!(
+            "CasaOS share '{}' exports an unsafe or protected path ({})",
+            casa.share_name, casa.path
+        ));
+    }
+    let share_path_str = validate_smb_share_path(&casa.path)?;
+    let share_path = Path::new(&share_path_str);
+    if share_path
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err("CasaOS share path contains '..'".into());
+    }
+    let root_meta = std::fs::symlink_metadata(root_base)
+        .map_err(|e| format!("cannot inspect host root: {e}"))?;
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        return Err("host root is not a real directory".into());
+    }
+    let share_meta = std::fs::symlink_metadata(share_path)
+        .map_err(|e| format!("CasaOS share folder '{}' does not exist: {e}", casa.path))?;
+    if share_meta.file_type().is_symlink() || !share_meta.is_dir() {
+        return Err("CasaOS share path must be a real directory (not a symlink)".into());
+    }
+
+    let canon_root =
+        std::fs::canonicalize(root_base).map_err(|e| format!("cannot resolve host root: {e}"))?;
+    let canon_share = std::fs::canonicalize(share_path)
+        .map_err(|e| format!("cannot resolve CasaOS share path: {e}"))?;
+    let rel = canon_share.strip_prefix(&canon_root).map_err(|_| {
+        format!(
+            "CasaOS share path '{}' is outside selected host root",
+            casa.path
+        )
+    })?;
+
+    // Ensure no intermediate component beneath `root_base` is a symlink.
+    let mut cursor = root_base.to_path_buf();
+    for component in rel.components() {
+        let Component::Normal(seg) = component else {
+            return Err("unexpected component in CasaOS share path".into());
+        };
+        cursor.push(seg);
+        let meta = std::fs::symlink_metadata(&cursor)
+            .map_err(|e| format!("cannot inspect share path component: {e}"))?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err("CasaOS share path traverses a symlink".into());
+        }
+    }
+
+    let rel_str = if rel.as_os_str().is_empty() {
+        "/".to_string()
+    } else {
+        format!("/{}", rel.to_string_lossy().replace('\\', "/"))
+    };
+    Ok((rel_str, canon_share))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -348,5 +415,32 @@ read only = No
         assert!(parsed[0].guest_ok);
         assert_eq!(parsed[0].force_user.as_deref(), Some("root"));
         assert!(parsed[0].warnings.len() >= 3);
+    }
+
+    #[test]
+    fn maps_safe_casaos_share_into_registered_host_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("DATA");
+        let media = root.join("Media/Movies");
+        let outside = dir.path().join("Outside");
+        let linked = root.join("Linked");
+        std::fs::create_dir_all(&media).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, &linked).unwrap();
+
+        let good_conf = format!(
+            "[Movies]\npath = {}\nread only = yes\nguest ok = no\n",
+            media.display()
+        );
+        let good = &parse_casa_smb_conf(&good_conf)[0];
+        let (rel, resolved) = map_casa_share_into_root(good, &root).unwrap();
+        assert_eq!(rel, "/Media/Movies");
+        assert_eq!(resolved, std::fs::canonicalize(&media).unwrap());
+
+        let outside_conf = format!("[Out]\npath = {}\n", outside.display());
+        assert!(map_casa_share_into_root(&parse_casa_smb_conf(&outside_conf)[0], &root).is_err());
+
+        let linked_conf = format!("[Link]\npath = {}\n", linked.display());
+        assert!(map_casa_share_into_root(&parse_casa_smb_conf(&linked_conf)[0], &root).is_err());
     }
 }

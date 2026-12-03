@@ -306,6 +306,7 @@ mod tests {
             packages_github_token: None,
             packages_shell_path: false,
             packages_system_wide: false,
+            backup_data_excludes: Vec::new(),
             loaded_from: None,
         }
     }

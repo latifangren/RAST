@@ -254,9 +254,9 @@ Dokumen ini menjadi roadmap teknis untuk mengembangkan fork **`dev-rastplus`** a
     - Baca `docker-compose.yml` asli di `/DATA/AppData/<app>` serta `.env` / environment dari container aktif secara aman di server (disimpan terenkripsi di `apps.env_json`, tidak pernah diekspos ke log/UI sebagai plaintext setelah disimpan).
     - Cocokkan dengan entri katalog di `casa_store_apps` (jika ada) untuk mendapatkan ikon, kategori, dan konfigurasi WebUI `Launch & Open`.
     - Buat record di `apps` + `casa_app_instances` menggunakan project Compose yang sama sehingga RAST mengambil alih pengelolaan container secara mulus tanpa menghapus data volume.
-- [ ] **Migrasi Share SMB Opt-In (`smb.casa.conf` → `smb.rast.conf`):**
+- [x] **Migrasi Share SMB Opt-In (`smb.casa.conf` → draft `smb_shares`, backend + UI):**
   - Selama koeksistensi, `/etc/samba/smb.casa.conf` dibiarkan **tidak tersentuh** sampai tahap cutover.
-  - Implementasi saat ini hanya menyediakan preview read-only. Konversi share CasaOS yang dipilih admin belum tersedia.
+  - Endpoint `POST /api/admin/storage/casaos/smb-import` + tombol `Stage Draft` di halaman `CasaOS Migration` mengimpor share terpilih dari `smb.casa.conf` ke `smb_shares` dalam status `enabled = false` dan `guestOk = false` (wajib `validUsers` + `host_root` terdaftar, diverifikasi via `smb::map_casa_share_into_root`). Apply ke `/etc/samba/smb.rast.conf` tetap menunggu admin mengaktifkan share tersebut saat `rast-storage-helper` berjalan.
 - [ ] **Verifikasi Uji Live Bersama Host/Hardware Nyata:**
   - Jalankan `tests/host-storage-smoke.sh` di host dengan loop device nyata (untuk memverifikasi seluruh 115+ checks termasuk mount & partisi Tahap 3–4 yang sebelumnya belum jalan di VM).
 
@@ -284,13 +284,12 @@ Dokumen ini menjadi roadmap teknis untuk mengembangkan fork **`dev-rastplus`** a
   - Tambahkan scope baru `"data"` (atau `"casa_data"` yang dipetakan sesuai query `scope LIKE '%"data"%'` pada `casaos::removal_readiness`) untuk mem-backup:
     - `/DATA/AppData` (atau daftar bind-mount direktori app teradopsi) dan file Compose/konfigurasi app.
     - Opsional: snapshot konfigurasi CasaOS (`/etc/casaos`, `/var/lib/casaos/db`, `/etc/samba/smb.casa.conf`, daftar service systemd aktif).
-  - Pastikan pengecualian folder media raksasa yang tidak perlu ikut arsip sistem (mis. folder film/ISO di disk sekunder) dapat dikonfigurasi agar ukuran backup realistis dan tidak memenuhi disk.
-  - Hitung SHA-256 manifest (`backups.sha256`) + validasi integritas arsip (`verify_backup`) sebelum menandai `status = 'completed'`.
+  - [x] Pengecualian `/DATA` dapat dikonfigurasi (`backup_data_excludes` / `RAST_BACKUP_DATA_EXCLUDES`, divalidasi di `protocol::normalize_data_excludes` dan diterapkan sebelum traversal di `daemon::create_data_archive_with_excludes`, tercatat di `manifest-data.json` + terverifikasi pada dry-run `test_restore`).
+  - [x] Snapshot `system` (`server.tar.gz`) kini menyertakan `var/lib/casaos` (dengan `--exclude='var/lib/casaos/appstore/*'`) bersama `/etc/casaos` & `/etc/samba/smb.casa.conf`, serta menyediakan `inspect_casaos_rollback_archive` + ringkasan `casaosRollback` pada `test_restore` dengan panduan langkah rollback dan uji staging terisolasi.
+  - [ ] Aktifkan `"data"` pada `backup::SCOPES` setelah uji backup `/DATA` live dengan `rast-storage-helper` selesai dilakukan.
 - [ ] **Mekanisme Restore & Rollback CasaOS (`src/backup/` & `docs/`):**
-  - Tambahkan endpoint/CLI **Backup Verify & Dry-Run Restore** untuk memastikan arsip `/DATA` benar-benar terbaca dan konsisten.
-  - Definisikan prosedur **Rollback Package** (otomatis atau terpandu):
-    - Mengembalikan `/etc/casaos`, `/var/lib/casaos`, `/etc/samba/smb.casa.conf` (serta baris `include` di `smb.conf`), dan mengaktifkan kembali `casaos*.service` bila diperlukan.
-  - Uji restore/rollback pada direktori staging terlebih dahulu.
+  - [x] `verify` + dry-run `test_restore` memeriksa arsip `/DATA` dan kelengkapan paket rollback CasaOS pada fixture sintetis.
+  - [ ] Verifikasi prosedur rollback end-to-end dengan snapshot live host pada maintenance window.
 - [ ] **Aktifkan Gate di `src/host_storage/casaos.rs`:**
   - Perbarui `evaluate_removal_gates` agar gate `rollback-ready` dapat mengevaluasi ketersediaan paket/snapshot rollback yang terverifikasi, bukan hardcoded `false`.
 

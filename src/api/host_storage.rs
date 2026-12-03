@@ -130,6 +130,10 @@ pub fn routes() -> Router<AppState> {
             get(casaos_smb_preview),
         )
         .route(
+            "/api/admin/storage/casaos/smb-import",
+            post(import_casaos_smb_share),
+        )
+        .route(
             "/api/admin/storage/casaos/apps/{app}/adopt",
             post(adopt_casaos_app_metadata),
         )
@@ -1577,6 +1581,179 @@ async fn casaos_smb_preview(_admin: AdminUser) -> AppResult<Json<serde_json::Val
     })))
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ImportCasaSmbShareBody {
+    casa_share_name: String,
+    host_root_id: String,
+    #[serde(default)]
+    target_share_name: Option<String>,
+    #[serde(default)]
+    comment: Option<String>,
+    #[serde(default)]
+    read_only: Option<bool>,
+    #[serde(default)]
+    guest_ok: Option<bool>,
+    #[serde(default)]
+    browseable: Option<bool>,
+    #[serde(default)]
+    valid_users: Vec<String>,
+    #[serde(default)]
+    enabled: Option<bool>,
+}
+
+/// POST /api/admin/storage/casaos/smb-import — opt-in conversion of one
+/// selected CasaOS share from `/etc/samba/smb.casa.conf` into RAST's
+/// `smb_shares` table. Never modifies `/etc/samba/smb.casa.conf`, and defaults
+/// `enabled = false` + `guestOk = false` so the share is staged safely until
+/// cutover.
+async fn import_casaos_smb_share(
+    State(state): State<AppState>,
+    admin: AdminUser,
+    ip: ClientIp,
+    Json(body): Json<ImportCasaSmbShareBody>,
+) -> AppResult<(StatusCode, Json<serde_json::Value>)> {
+    let casa_text = match tokio::fs::read_to_string(smb::CASA_SMB_CONF_PATH).await {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(AppError::NotFound("CasaOS SMB configuration file not found"));
+        }
+        Err(e) => {
+            return Err(AppError::internal(format!(
+                "cannot read CasaOS SMB config: {e}"
+            )));
+        }
+    };
+    import_casaos_smb_share_from_text(&state, &admin, &ip, &casa_text, body).await
+}
+
+async fn import_casaos_smb_share_from_text(
+    state: &AppState,
+    admin: &AdminUser,
+    ip: &ClientIp,
+    casa_text: &str,
+    body: ImportCasaSmbShareBody,
+) -> AppResult<(StatusCode, Json<serde_json::Value>)> {
+    let parsed = smb::parse_casa_smb_conf(casa_text);
+    let casa_share = parsed
+        .into_iter()
+        .find(|s| s.share_name == body.casa_share_name)
+        .ok_or(AppError::NotFound(
+            "selected share was not found in CasaOS SMB configuration",
+        ))?;
+
+    let root = host_storage::resolve_registered_root(&state.db, &body.host_root_id).await?;
+    let (relative_path, resolved) =
+        smb::map_casa_share_into_root(&casa_share, &root.base).map_err(AppError::bad_request)?;
+    let read_only = body
+        .read_only
+        .unwrap_or_else(|| casa_share.read_only || root.readonly());
+    if root.readonly() && !read_only {
+        return Err(AppError::bad_request(
+            "selected host root is read-only; SMB share must also be read-only",
+        ));
+    }
+    let guest_ok = body.guest_ok.unwrap_or(false);
+    let browseable = body.browseable.unwrap_or(true);
+    let share_name = body
+        .target_share_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&casa_share.share_name)
+        .to_string();
+    let comment = body
+        .comment
+        .unwrap_or_else(|| format!("Imported from CasaOS share {}", casa_share.share_name));
+    let resolved_str = resolved.to_string_lossy().into_owned();
+    let spec = smb::validate_share_spec(&SmbShareSpec {
+        share_name,
+        path: resolved_str.clone(),
+        comment,
+        read_only,
+        guest_ok,
+        browseable,
+        valid_users: body.valid_users,
+    })
+    .map_err(AppError::bad_request)?;
+
+    let existing = load_smb_shares(state).await?;
+    if existing
+        .iter()
+        .any(|s| s.share_name.eq_ignore_ascii_case(&spec.share_name))
+    {
+        return Err(AppError::conflict(format!(
+            "SMB share '{}' already exists",
+            spec.share_name
+        )));
+    }
+
+    let enabled = body.enabled.unwrap_or(false);
+    let id = uuid::Uuid::new_v4().to_string();
+    let now = crate::db::now_ms();
+    let users_json = serde_json::to_string(&spec.valid_users).unwrap_or_else(|_| "[]".into());
+    sqlx::query(
+        "INSERT INTO smb_shares \
+         (id, share_name, host_root_id, relative_path, resolved_path, comment, read_only, \
+          guest_ok, browseable, valid_users_json, enabled, created_by, created_at, updated_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&id)
+    .bind(&spec.share_name)
+    .bind(&root.id)
+    .bind(&relative_path)
+    .bind(&resolved_str)
+    .bind(&spec.comment)
+    .bind(if spec.read_only { 1 } else { 0 })
+    .bind(if spec.guest_ok { 1 } else { 0 })
+    .bind(if spec.browseable { 1 } else { 0 })
+    .bind(&users_json)
+    .bind(if enabled { 1 } else { 0 })
+    .bind(&admin.0.username)
+    .bind(now)
+    .bind(now)
+    .execute(&state.db)
+    .await
+    .map_err(|e| AppError::internal(format!("cannot save imported SMB share: {e}")))?;
+
+    let (applied, status, apply_warning) = if enabled {
+        let mut proposed_specs = shares_to_specs(&existing);
+        proposed_specs.push(spec.clone());
+        try_apply_smb_specs(proposed_specs).await?
+    } else {
+        (false, fallback_smb_status(), None)
+    };
+
+    audit::record_with_events(
+        &state.db,
+        &state.events,
+        AuditLog::new("casaos.smb.import")
+            .actor(&admin.0)
+            .object("smb_share", &id)
+            .success()
+            .detail(format!(
+                "Opt-in imported CasaOS SMB share '{}' -> {} (enabled={enabled}, smb.casa.conf untouched)",
+                casa_share.share_name, resolved_str
+            ))
+            .ip(ip.as_string()),
+    )
+    .await;
+
+    let shares = load_smb_shares(state).await?;
+    let created = shares.into_iter().find(|s| s.id == id);
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "share": created,
+            "sourceShare": casa_share,
+            "applied": applied,
+            "status": status,
+            "applyWarning": apply_warning,
+            "casaConfUntouched": true,
+        })),
+    ))
+}
+
 // ---------------------------------------------------------------------------
 // Tahap 5 step 2 — ownership transition, staged and gated (proposal §12)
 // ---------------------------------------------------------------------------
@@ -2593,4 +2770,118 @@ async fn disable_smb_account(
     .await;
 
     Ok(Json(json!({ "ok": true, "username": username })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::{AuthUser, Role};
+    use crate::config::{Config, FileConfig};
+
+    #[tokio::test]
+    async fn casaos_smb_import_stages_least_privilege_share_without_touching_casa_conf() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_pool = dir.path().join("pool");
+        let media = data_pool.join("Media");
+        std::fs::create_dir_all(&media).unwrap();
+        let cfg = Config::from_parts(
+            None,
+            FileConfig {
+                data_dir: Some(dir.path().join("rast-data")),
+                storage_dir: Some(dir.path().join("rast-storage")),
+                docker_enabled: Some(false),
+                packages_check_interval_minutes: Some(0),
+                ..Default::default()
+            },
+            |_| None,
+        )
+        .unwrap();
+        let state = AppState::new(cfg).await.unwrap();
+        let admin_row = crate::users::create(
+            &state.db,
+            &state.config,
+            "admin",
+            "AdminPass!1234",
+            Role::Admin,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let admin = AdminUser(AuthUser {
+            id: admin_row.id,
+            username: admin_row.username,
+            display_name: admin_row.display_name,
+            role: Role::Admin,
+            must_change_password: false,
+            quota_bytes: admin_row.quota_bytes,
+            session_id: "test".into(),
+        });
+        let ip = ClientIp("127.0.0.1".parse().unwrap());
+        let canon_pool = std::fs::canonicalize(&data_pool).unwrap();
+        let root_id = host_storage::insert_registered_root(
+            &state.db,
+            "Pool",
+            &canon_pool,
+            "read-write",
+            admin_row.id,
+        )
+        .await
+        .unwrap();
+
+        let casa_conf = format!(
+            "[Media]\npath = {}\nread only = no\nguest ok = yes\nforce user = root\n",
+            media.display()
+        );
+
+        // Refuses importing without validUsers when guestOk defaults to false.
+        let err = import_casaos_smb_share_from_text(
+            &state,
+            &admin,
+            &ip,
+            &casa_conf,
+            ImportCasaSmbShareBody {
+                casa_share_name: "Media".into(),
+                host_root_id: root_id.clone(),
+                target_share_name: None,
+                comment: None,
+                read_only: None,
+                guest_ok: None,
+                browseable: None,
+                valid_users: vec![],
+                enabled: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, AppError::BadRequest(_)));
+
+        // Succeeds with explicit validUsers, staging disabled by default (`enabled: false`).
+        let (status, Json(res)) = import_casaos_smb_share_from_text(
+            &state,
+            &admin,
+            &ip,
+            &casa_conf,
+            ImportCasaSmbShareBody {
+                casa_share_name: "Media".into(),
+                host_root_id: root_id,
+                target_share_name: Some("MediaRast".into()),
+                comment: None,
+                read_only: Some(true),
+                guest_ok: Some(false),
+                browseable: Some(true),
+                valid_users: vec!["ubuntu".into()],
+                enabled: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(res["casaConfUntouched"], true);
+        assert_eq!(res["applied"], false);
+        assert_eq!(res["share"]["shareName"], "MediaRast");
+        assert_eq!(res["share"]["relativePath"], "/Media");
+        assert_eq!(res["share"]["guestOk"], false);
+        assert_eq!(res["share"]["enabled"], false);
+    }
 }

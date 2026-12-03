@@ -126,7 +126,65 @@ pub enum Request {
         backup_dir: String,
         #[serde(rename = "archiveName")]
         archive_name: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        excludes: Vec<String>,
     },
+}
+
+/// Maximum number of `/DATA` backup exclusion patterns accepted by the helper
+/// and RAST config.
+pub const MAX_DATA_EXCLUDES: usize = 64;
+
+/// Validate and normalize one `/DATA` backup exclusion rule.
+///
+/// Rules are relative to `/DATA` (for example `Media`, `Downloads/ISO`, or
+/// `*.iso`). Leading/trailing slashes are stripped; absolute paths (`/` at the
+/// start after normalization would point outside `/DATA`, so we reject leading
+/// `/`), `.` / `..` traversal, backslashes, and control characters are refused.
+pub fn validate_data_exclude_rule(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("empty /DATA backup exclusion rule".into());
+    }
+    if trimmed.len() > 256 {
+        return Err("/DATA backup exclusion rule exceeds 256 characters".into());
+    }
+    if trimmed.chars().any(|c| c.is_control() || c == '\\') {
+        return Err("invalid characters in /DATA backup exclusion rule".into());
+    }
+    if trimmed.starts_with('/') {
+        return Err("/DATA backup exclusion rule must be relative (no leading '/')".into());
+    }
+    let normalized = trimmed.trim_end_matches('/');
+    if normalized.is_empty() {
+        return Err("empty /DATA backup exclusion rule".into());
+    }
+    for segment in normalized.split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return Err(format!(
+                "invalid path segment in /DATA backup exclusion rule: {normalized}"
+            ));
+        }
+    }
+    Ok(normalized.to_string())
+}
+
+/// Validate, normalize, and deduplicate `/DATA` backup exclusion rules while
+/// preserving order.
+pub fn normalize_data_excludes(rules: &[String]) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    for raw in rules {
+        let rule = validate_data_exclude_rule(raw)?;
+        if !out.contains(&rule) {
+            if out.len() >= MAX_DATA_EXCLUDES {
+                return Err(format!(
+                    "too many /DATA backup exclusion rules (max {MAX_DATA_EXCLUDES})"
+                ));
+            }
+            out.push(rule);
+        }
+    }
+    Ok(out)
 }
 
 /// The identity of a partition as the server observed it in the live

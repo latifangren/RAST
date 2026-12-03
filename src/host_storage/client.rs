@@ -273,10 +273,26 @@ impl StorageHelperClient {
         backup_dir: &str,
         archive_name: &str,
     ) -> Result<protocol::DataBackupInfo, HelperError> {
+        self.backup_data_with_excludes(backup_dir, archive_name, &[])
+            .await
+    }
+
+    pub async fn backup_data_with_excludes(
+        &self,
+        backup_dir: &str,
+        archive_name: &str,
+        excludes: &[String],
+    ) -> Result<protocol::DataBackupInfo, HelperError> {
+        let excludes =
+            protocol::normalize_data_excludes(excludes).map_err(|message| HelperError::Failed {
+                code: "invalid".into(),
+                message,
+            })?;
         let response = self
             .roundtrip(Request::BackupData {
                 backup_dir: backup_dir.to_string(),
                 archive_name: archive_name.to_string(),
+                excludes,
             })
             .await?;
         response.data_backup.ok_or_else(|| {
