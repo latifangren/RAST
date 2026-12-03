@@ -33,8 +33,8 @@ use tokio::{
 use super::{
     policy,
     protocol::{
-        self, DeviceIdentity, FormattedInfo, MountedInfo, PartitionIdentity,
-        PartitionInfo, Request, Response, SmartHealthInfo, SmbShareSpec, SmbStatusInfo,
+        self, DeviceIdentity, FormattedInfo, MountedInfo, PartitionIdentity, PartitionInfo,
+        Request, Response, SmartHealthInfo, SmbShareSpec, SmbStatusInfo,
     },
     smb,
 };
@@ -172,11 +172,11 @@ async fn serve_connection(stream: UnixStream) {
             operation_id,
             username,
             password,
-        } => tokio::task::spawn_blocking(move || do_smb_set_password(operation_id, username, password))
-            .await
-            .unwrap_or_else(|_| {
-                Response::failed("helper_error", "smb password task failed".into())
-            }),
+        } => tokio::task::spawn_blocking(move || {
+            do_smb_set_password(operation_id, username, password)
+        })
+        .await
+        .unwrap_or_else(|_| Response::failed("helper_error", "smb password task failed".into())),
         Request::SmbDisableUser {
             operation_id,
             username,
@@ -193,11 +193,22 @@ async fn serve_connection(stream: UnixStream) {
                 })
         }
         Request::BackupData {
-            output_dir,
+            backup_dir,
             archive_name,
-        } => tokio::task::spawn_blocking(move || do_backup_data(&output_dir, &archive_name))
-            .await
-            .unwrap_or_else(|_| Response::failed("helper_error", "data backup task failed".into())),
+        } => match std::env::var_os("RAST_BACKUP_DIR").filter(|path| !path.is_empty()) {
+            Some(configured) if Path::new(&configured) == Path::new(&backup_dir) => {
+                let backup_dir = PathBuf::from(backup_dir);
+                tokio::task::spawn_blocking(move || do_backup_data(&backup_dir, &archive_name))
+                    .await
+                    .unwrap_or_else(|_| {
+                        Response::failed("helper_error", "data backup task failed".into())
+                    })
+            }
+            _ => Response::failed(
+                "invalid",
+                "backup directory does not match configured RAST backup path".into(),
+            ),
+        },
     };
     respond_async(&mut writer, response).await;
 }
@@ -1293,7 +1304,11 @@ fn verify_share_dir_no_symlinks(path: &Path) -> Result<(), (String, String)> {
         if meta.file_type().is_symlink() {
             return Err((
                 "mountpoint_conflict".to_string(),
-                format!("share path {} traverses a symlink at {}", path.display(), cur.display()),
+                format!(
+                    "share path {} traverses a symlink at {}",
+                    path.display(),
+                    cur.display()
+                ),
             ));
         }
     }
@@ -1716,68 +1731,75 @@ fn safe_archive_name(name: &str) -> bool {
         && !name.starts_with('.')
 }
 
-fn hash_file(path: &Path) -> std::io::Result<String> {
+fn hash_reader<R: std::io::Read>(reader: &mut R) -> std::io::Result<String> {
     use sha2::{Digest, Sha256};
-    let mut file = std::fs::File::open(path)?;
     let mut hasher = Sha256::new();
-    let mut buf = [0u8; 64 * 1024];
+    let mut buffer = [0u8; 64 * 1024];
     loop {
-        let n = std::io::Read::read(&mut file, &mut buf)?;
-        if n == 0 {
+        let read = reader.read(&mut buffer)?;
+        if read == 0 {
             break;
         }
-        hasher.update(&buf[..n]);
+        hasher.update(&buffer[..read]);
     }
     Ok(format!("{:x}", hasher.finalize()))
 }
 
-fn do_backup_data(output_dir: &str, archive_name: &str) -> Response {
-    if !safe_archive_name(archive_name) {
-        return Response::failed("invalid", "invalid /DATA backup archive name".into());
-    }
-    let requested_dir = match std::fs::canonicalize(output_dir) {
-        Ok(path) => path,
-        Err(e) => return Response::failed("identity_conflict", format!("backup directory unavailable: {e}")),
-    };
-    let allowed_dir = match std::fs::canonicalize("/var/lib/rast/backups") {
-        Ok(path) => path,
-        Err(e) => return Response::failed("identity_conflict", format!("RAST backup directory unavailable: {e}")),
-    };
-    if requested_dir != allowed_dir {
-        return Response::failed("invalid", "data backup output must be /var/lib/rast/backups".into());
-    }
-    let data = Path::new("/DATA");
-    if std::fs::metadata(data)
-        .ok()
-        .is_some_and(|m| m.dev() == requested_dir.metadata().map(|m| m.dev()).unwrap_or(0))
-    {
-        return Response::failed("invalid", "refusing to place /DATA backup on the backed-up filesystem".into());
-    }
-    let data_meta = match std::fs::symlink_metadata(data) {
-        Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => meta,
-        _ => return Response::failed("identity_conflict", "/DATA is missing or is not a real directory".into()),
-    };
-    let _ = data_meta;
+fn create_data_archive(
+    source_root: &Path,
+    output_dir: &Path,
+    archive_name: &str,
+) -> Result<protocol::DataBackupInfo, String> {
+    use sha2::Digest;
+    use std::io::{Seek, SeekFrom, Write};
+    use tar::Builder;
 
-    let out = requested_dir.join(archive_name);
-    if out.exists() {
-        return Response::failed("invalid", "data backup archive already exists".into());
+    if !safe_archive_name(archive_name) {
+        return Err("invalid /DATA backup archive name".into());
     }
-    let tmp = requested_dir.join(format!(".rast-data-{}.tmp", std::process::id()));
-    let result = (|| -> Result<(u64, u64, String), String> {
-        use sha2::{Digest, Sha256};
+    let root_meta =
+        std::fs::symlink_metadata(source_root).map_err(|e| format!("cannot inspect /DATA: {e}"))?;
+    if !root_meta.is_dir() || root_meta.file_type().is_symlink() {
+        return Err("/DATA is missing or is not a real directory".into());
+    }
+    let output_meta = std::fs::symlink_metadata(output_dir)
+        .map_err(|e| format!("backup directory unavailable: {e}"))?;
+    if !output_meta.is_dir() || output_meta.file_type().is_symlink() {
+        return Err("backup output must be a real directory".into());
+    }
+    if root_meta.dev() == output_meta.dev() {
+        return Err("refusing to place /DATA backup on the backed-up filesystem".into());
+    }
+    let output_dir = std::fs::canonicalize(output_dir)
+        .map_err(|e| format!("cannot resolve backup directory: {e}"))?;
+    let root_meta =
+        std::fs::metadata(source_root).map_err(|e| format!("cannot restat /DATA: {e}"))?;
+    let output_meta = std::fs::metadata(&output_dir)
+        .map_err(|e| format!("cannot restat backup directory: {e}"))?;
+    if root_meta.dev() == output_meta.dev() {
+        return Err("backup directory resolves to the /DATA filesystem".into());
+    }
+    let final_path = output_dir.join(archive_name);
+    let temp_path = output_dir.join(format!(
+        ".rast-data-{}-{}.tmp",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    let mut finalized = false;
+    let result = (|| -> Result<protocol::DataBackupInfo, String> {
         let file = std::fs::OpenOptions::new()
+            .read(true)
             .write(true)
             .create_new(true)
             .mode(0o600)
-            .open(&tmp)
+            .open(&temp_path)
             .map_err(|e| format!("cannot create data backup staging file: {e}"))?;
         let encoder = flate2::write::GzEncoder::new(file, flate2::Compression::fast());
-        let mut archive = tar::Builder::new(encoder);
+        let mut archive = Builder::new(encoder);
         let mut entries = Vec::new();
         let mut count = 0u64;
-        let mut stack = vec![(data.to_path_buf(), PathBuf::from("DATA"))];
-        while let Some((source, rel)) = stack.pop() {
+        let mut stack = vec![(source_root.to_path_buf(), PathBuf::from("DATA"))];
+        while let Some((source, relative)) = stack.pop() {
             let meta = std::fs::symlink_metadata(&source)
                 .map_err(|e| format!("cannot inspect {}: {e}", source.display()))?;
             if meta.file_type().is_symlink() {
@@ -1788,83 +1810,161 @@ fn do_backup_data(output_dir: &str, archive_name: &str) -> Response {
                     .map_err(|e| format!("cannot read {}: {e}", source.display()))?
                     .collect::<Result<Vec<_>, _>>()
                     .map_err(|e| format!("cannot enumerate {}: {e}", source.display()))?;
-                children.sort_by_key(|e| e.file_name());
+                children.sort_by_key(|entry| entry.file_name());
                 for child in children.into_iter().rev() {
-                    let child_rel = rel.join(child.file_name());
-                    stack.push((child.path(), child_rel));
+                    stack.push((child.path(), relative.join(child.file_name())));
                 }
                 continue;
             }
             if !meta.is_file() {
-                return Err(format!("refusing special file in /DATA at {}", source.display()));
+                return Err(format!(
+                    "refusing special file in /DATA at {}",
+                    source.display()
+                ));
             }
             count += 1;
             if count > 2_000_000 {
                 return Err("/DATA exceeds the two million file safety limit".into());
             }
-            let rel_text = rel.to_string_lossy().replace('\\', "/");
-            if rel_text.contains("../") || rel_text.starts_with('/') {
+            let relative_text = relative
+                .to_str()
+                .ok_or_else(|| "non-UTF-8 path in /DATA is unsupported".to_string())?
+                .replace('\\', "/");
+            if relative.is_absolute()
+                || relative
+                    .components()
+                    .any(|component| matches!(component, std::path::Component::ParentDir))
+            {
                 return Err("unsafe relative path while archiving /DATA".into());
             }
-            let mut input = std::fs::File::open(&source)
+            let mut input = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&source)
                 .map_err(|e| format!("cannot open {}: {e}", source.display()))?;
-            let size = input.metadata().map_err(|e| format!("cannot stat file: {e}"))?.len();
-            let mut hasher = Sha256::new();
-            let mut bytes = Vec::new();
-            use std::io::Read;
-            input.read_to_end(&mut bytes).map_err(|e| format!("cannot read {}: {e}", source.display()))?;
-            hasher.update(&bytes);
-            let digest = format!("{:x}", hasher.finalize());
+            let before = input
+                .metadata()
+                .map_err(|e| format!("cannot stat file: {e}"))?;
+            if !before.is_file() || before.dev() != meta.dev() || before.ino() != meta.ino() {
+                return Err(format!(
+                    "/DATA entry changed while scanning: {}",
+                    source.display()
+                ));
+            }
+            let size = before.len();
+            let mut hasher = sha2::Sha256::new();
+            let mut hashing_reader = HashingReader::new(&mut input, &mut hasher);
             let mut header = tar::Header::new_gnu();
             header.set_size(size);
             header.set_mode(0o600);
             header.set_cksum();
-            archive.append_data(&mut header, &rel_text, bytes.as_slice())
+            archive
+                .append_data(&mut header, &relative_text, &mut hashing_reader)
                 .map_err(|e| format!("cannot archive {}: {e}", source.display()))?;
-            entries.push((rel_text, size, digest));
+            let bytes_read = hashing_reader.bytes_read;
+            drop(hashing_reader);
+            let after = input
+                .metadata()
+                .map_err(|e| format!("cannot restat file: {e}"))?;
+            if bytes_read != size
+                || after.len() != size
+                || after.dev() != before.dev()
+                || after.ino() != before.ino()
+                || after.mtime() != before.mtime()
+                || after.mtime_nsec() != before.mtime_nsec()
+            {
+                return Err(format!(
+                    "/DATA file changed while being backed up: {}",
+                    source.display()
+                ));
+            }
+            entries.push((relative_text, size, format!("{:x}", hasher.finalize())));
         }
-        let manifest = serde_json::json!({
-            "format": 1,
-            "scope": "data",
-            "source": "/DATA",
-            "entries": entries.iter().map(|(path, size, sha256)| serde_json::json!({"path":path,"size":size,"sha256":sha256})).collect::<Vec<_>>(),
-        });
+        let manifest = serde_json::json!({"format": 1, "scope": "data", "source": "/DATA", "entries": entries.iter().map(|(path, size, sha256)| serde_json::json!({"path": path, "size": size, "sha256": sha256})).collect::<Vec<_>>()});
         let bytes = serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?;
         let mut header = tar::Header::new_gnu();
         header.set_size(bytes.len() as u64);
         header.set_mode(0o600);
         header.set_cksum();
-        archive.append_data(&mut header, "manifest-data.json", bytes.as_slice())
+        archive
+            .append_data(&mut header, "manifest-data.json", bytes.as_slice())
             .map_err(|e| format!("cannot append data manifest: {e}"))?;
-        let encoder = archive.into_inner().map_err(|e| format!("cannot finish tar: {e}"))?;
-        let mut file = encoder.finish().map_err(|e| format!("cannot finish gzip: {e}"))?;
-        use std::io::Write;
-        file.flush().map_err(|e| format!("cannot flush archive: {e}"))?;
-        file.sync_all().map_err(|e| format!("cannot sync archive: {e}"))?;
-        let size = file.metadata().map_err(|e| e.to_string())?.len();
-        let digest = hash_file(&tmp).map_err(|e| e.to_string())?;
-        Ok((size, count, digest))
+        let encoder = archive
+            .into_inner()
+            .map_err(|e| format!("cannot finish tar: {e}"))?;
+        let mut file = encoder
+            .finish()
+            .map_err(|e| format!("cannot finish gzip: {e}"))?;
+        file.flush()
+            .map_err(|e| format!("cannot flush archive: {e}"))?;
+        file.sync_all()
+            .map_err(|e| format!("cannot sync archive: {e}"))?;
+        let size_bytes = file.metadata().map_err(|e| e.to_string())?.len();
+        let mut digest_file = file.try_clone().map_err(|e| e.to_string())?;
+        digest_file
+            .seek(SeekFrom::Start(0))
+            .map_err(|e| e.to_string())?;
+        let sha256 = hash_reader(&mut digest_file).map_err(|e| e.to_string())?;
+        drop(file);
+        if final_path.exists() {
+            return Err("data backup archive already exists".into());
+        }
+        std::fs::hard_link(&temp_path, &final_path)
+            .map_err(|e| format!("cannot finalize data backup without replacement: {e}"))?;
+        finalized = true;
+        std::fs::remove_file(&temp_path)
+            .map_err(|e| format!("cannot remove staging archive: {e}"))?;
+        let directory = std::fs::File::open(&output_dir).map_err(|e| e.to_string())?;
+        directory.sync_all().map_err(|e| e.to_string())?;
+        Ok(protocol::DataBackupInfo {
+            path: final_path.to_string_lossy().into_owned(),
+            size_bytes,
+            sha256,
+            entries: count,
+        })
     })();
-    match result {
-        Ok((size, entries, sha256)) => {
-            if let Err(e) = std::fs::rename(&tmp, &out) {
-                let _ = std::fs::remove_file(&tmp);
-                return Response::failed("helper_error", format!("cannot finalize data backup: {e}"));
-            }
-            Response {
-                data_backup: Some(protocol::DataBackupInfo {
-                    path: out.to_string_lossy().into_owned(),
-                    size_bytes: size,
-                    sha256,
-                    entries,
-                }),
-                ..Response::ok()
-            }
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp_path);
+        if finalized {
+            let _ = std::fs::remove_file(&final_path);
         }
-        Err(message) => {
-            let _ = std::fs::remove_file(&tmp);
-            Response::failed("helper_error", message)
+    }
+    result
+}
+
+struct HashingReader<'a, R> {
+    inner: &'a mut R,
+    hasher: &'a mut sha2::Sha256,
+    bytes_read: u64,
+}
+
+impl<'a, R> HashingReader<'a, R> {
+    fn new(inner: &'a mut R, hasher: &'a mut sha2::Sha256) -> Self {
+        Self {
+            inner,
+            hasher,
+            bytes_read: 0,
         }
+    }
+}
+
+impl<R: std::io::Read> std::io::Read for HashingReader<'_, R> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        use sha2::Digest;
+        let bytes = self.inner.read(buffer)?;
+        self.hasher.update(&buffer[..bytes]);
+        self.bytes_read += bytes as u64;
+        Ok(bytes)
+    }
+}
+
+fn do_backup_data(backup_dir: &Path, archive_name: &str) -> Response {
+    match create_data_archive(Path::new("/DATA"), backup_dir, archive_name) {
+        Ok(info) => Response {
+            data_backup: Some(info),
+            ..Response::ok()
+        },
+        Err(message) => Response::failed("helper_error", message),
     }
 }
 
@@ -1923,6 +2023,78 @@ pub async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha2::Digest;
+    use std::io::{Read, Write};
+
+    #[test]
+    fn data_archive_streams_large_files_and_verifies_manifest() {
+        let source = tempfile::tempdir().unwrap();
+        let output = tempfile::tempdir_in("/dev/shm").unwrap();
+        let data = source.path().join("DATA");
+        std::fs::create_dir(&data).unwrap();
+        let payload = data.join("large.bin");
+        let mut file = std::fs::File::create(&payload).unwrap();
+        let block = vec![0x5au8; 128 * 1024];
+        for _ in 0..16 {
+            file.write_all(&block).unwrap();
+        }
+        drop(file);
+
+        let info = create_data_archive(&data, output.path(), "backup.tar.gz").unwrap();
+        assert_eq!(info.entries, 1);
+        assert!(info.size_bytes > 0);
+        let archive = std::fs::File::open(&info.path).unwrap();
+        let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(archive));
+        let mut files = std::collections::HashMap::new();
+        let mut manifest = None;
+        for entry in tar.entries().unwrap() {
+            let mut entry = entry.unwrap();
+            let name = entry.path().unwrap().to_string_lossy().to_string();
+            if name == "manifest-data.json" {
+                let mut bytes = Vec::new();
+                entry.read_to_end(&mut bytes).unwrap();
+                manifest = Some(serde_json::from_slice::<serde_json::Value>(&bytes).unwrap());
+            } else {
+                let mut hasher = sha2::Sha256::new();
+                let mut reader = HashingReader::new(&mut entry, &mut hasher);
+                std::io::copy(&mut reader, &mut std::io::sink()).unwrap();
+                files.insert(
+                    name,
+                    (reader.bytes_read, format!("{:x}", hasher.finalize())),
+                );
+            }
+        }
+        let manifest = manifest.unwrap();
+        let expected = &manifest["entries"][0];
+        assert_eq!(
+            files.get(expected["path"].as_str().unwrap()).unwrap().0,
+            expected["size"].as_u64().unwrap()
+        );
+        assert_eq!(
+            files.get(expected["path"].as_str().unwrap()).unwrap().1,
+            expected["sha256"].as_str().unwrap()
+        );
+    }
+
+    #[test]
+    fn data_archive_rejects_symlinks_existing_targets_and_same_device() {
+        let source = tempfile::tempdir().unwrap();
+        let output = tempfile::tempdir_in("/dev/shm").unwrap();
+        let data = source.path().join("DATA");
+        std::fs::create_dir(&data).unwrap();
+        std::fs::write(data.join("file"), b"content").unwrap();
+
+        let existing = output.path().join("exists.tar.gz");
+        std::fs::write(&existing, b"keep me").unwrap();
+        assert!(create_data_archive(&data, output.path(), "exists.tar.gz").is_err());
+        assert_eq!(std::fs::read(&existing).unwrap(), b"keep me");
+        assert!(create_data_archive(&data, source.path(), "same-device.tar.gz").is_err());
+
+        let link = data.join("link");
+        std::os::unix::fs::symlink(data.join("file"), &link).unwrap();
+        assert!(create_data_archive(&data, output.path(), "symlink.tar.gz").is_err());
+        assert!(!output.path().join("symlink.tar.gz").exists());
+    }
 
     #[test]
     fn same_device_matches_by_number() {

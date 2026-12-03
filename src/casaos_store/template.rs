@@ -167,7 +167,13 @@ pub fn normalize_app_id(raw: &str) -> String {
         .trim()
         .to_ascii_lowercase()
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
         .collect();
     let trimmed = clean.trim_matches(['-', '_']).to_string();
     if trimmed.is_empty() {
@@ -220,9 +226,19 @@ pub fn substitute_casa_vars(input: &str, app_id: &str, appdata_dir: &str, tz: &s
 
 fn is_secret_key(key: &str) -> bool {
     let upper = key.to_ascii_uppercase();
-    ["PASSWORD", "PASSWD", "PASS", "SECRET", "TOKEN", "API_KEY", "APIKEY", "PRIVATE_KEY", "AUTH_KEY"]
-        .iter()
-        .any(|needle| upper.contains(needle))
+    [
+        "PASSWORD",
+        "PASSWD",
+        "PASS",
+        "SECRET",
+        "TOKEN",
+        "API_KEY",
+        "APIKEY",
+        "PRIVATE_KEY",
+        "AUTH_KEY",
+    ]
+    .iter()
+    .any(|needle| upper.contains(needle))
 }
 
 fn localized_desc(val: Option<&Value>) -> String {
@@ -284,9 +300,21 @@ fn parse_port_entry(entry: &Value) -> Option<(String, String, String)> {
             };
             let parts: Vec<&str> = base.split(':').collect();
             match parts.len() {
-                1 => Some((parts[0].trim().to_string(), parts[0].trim().to_string(), proto)),
-                2 => Some((parts[0].trim().to_string(), parts[1].trim().to_string(), proto)),
-                3 => Some((parts[1].trim().to_string(), parts[2].trim().to_string(), proto)),
+                1 => Some((
+                    parts[0].trim().to_string(),
+                    parts[0].trim().to_string(),
+                    proto,
+                )),
+                2 => Some((
+                    parts[0].trim().to_string(),
+                    parts[1].trim().to_string(),
+                    proto,
+                )),
+                3 => Some((
+                    parts[1].trim().to_string(),
+                    parts[2].trim().to_string(),
+                    proto,
+                )),
                 _ => None,
             }
         }
@@ -326,11 +354,12 @@ fn parse_volume_entry(entry: &Value) -> Option<(String, String, bool, String)> {
                 .get(2)
                 .map(|m| m.split(',').any(|f| f.trim() == "ro"))
                 .unwrap_or(false);
-            let kind = if source.starts_with('/') || source.starts_with('$') || source.starts_with('.') {
-                "bind".to_string()
-            } else {
-                "volume".to_string()
-            };
+            let kind =
+                if source.starts_with('/') || source.starts_with('$') || source.starts_with('.') {
+                    "bind".to_string()
+                } else {
+                    "volume".to_string()
+                };
             Some((source, target, ro, kind))
         }
         Value::Object(obj) => {
@@ -406,7 +435,9 @@ pub fn extract_install_schema(compose_yaml: &str, raw_app_id: &str) -> AppResult
         .and_then(Value::as_object)
         .ok_or_else(|| AppError::bad_request("compose template has no services"))?;
     if services.is_empty() {
-        return Err(AppError::bad_request("compose template defines no services"));
+        return Err(AppError::bad_request(
+            "compose template defines no services",
+        ));
     }
 
     let app_id = doc
@@ -443,11 +474,17 @@ pub fn extract_install_schema(compose_yaml: &str, raw_app_id: &str) -> AppResult
         let vol_descs = casa_descriptions(svc, "volumes", "container");
         let env_descs = casa_descriptions(svc, "envs", "container");
 
-        if svc.get("privileged").and_then(Value::as_bool).unwrap_or(false) {
+        if svc
+            .get("privileged")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
             unsupported_reasons.push(format!("service '{svc_name}' requires privileged: true"));
         }
         if svc.get("build").is_some() {
-            unsupported_reasons.push(format!("service '{svc_name}' requires a local Docker build"));
+            unsupported_reasons.push(format!(
+                "service '{svc_name}' requires a local Docker build"
+            ));
         }
         if svc.get("env_file").is_some()
             || svc.get("extends").is_some()
@@ -480,9 +517,8 @@ pub fn extract_install_schema(compose_yaml: &str, raw_app_id: &str) -> AppResult
                     ));
                 } else {
                     requested_caps.insert(norm.to_string());
-                    override_reasons.push(format!(
-                        "service '{svc_name}' requests capability '{norm}'"
-                    ));
+                    override_reasons
+                        .push(format!("service '{svc_name}' requests capability '{norm}'"));
                 }
             }
         }
@@ -490,7 +526,11 @@ pub fn extract_install_schema(compose_yaml: &str, raw_app_id: &str) -> AppResult
             for dev in devs {
                 let src = match dev {
                     Value::String(s) => s.split(':').next().unwrap_or("").trim(),
-                    Value::Object(obj) => obj.get("source").and_then(Value::as_str).unwrap_or("").trim(),
+                    Value::Object(obj) => obj
+                        .get("source")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim(),
                     _ => "",
                 };
                 if !src.is_empty() {
@@ -511,10 +551,7 @@ pub fn extract_install_schema(compose_yaml: &str, raw_app_id: &str) -> AppResult
         if let Some(arr) = svc.get("ports").and_then(Value::as_array) {
             for p in arr {
                 if let Some((host_port, container_port, protocol)) = parse_port_entry(p) {
-                    let description = port_descs
-                        .get(&container_port)
-                        .cloned()
-                        .unwrap_or_default();
+                    let description = port_descs.get(&container_port).cloned().unwrap_or_default();
                     ports.push(TemplatePort {
                         service: svc_name.clone(),
                         host_port,
@@ -533,7 +570,9 @@ pub fn extract_install_schema(compose_yaml: &str, raw_app_id: &str) -> AppResult
                     let resolved_target = substitute_casa_vars(&target, &app_id, &appdata_dir, &tz);
                     if kind == "bind" {
                         let p = Path::new(&resolved_src);
-                        if resolved_src.contains("docker.sock") || resolved_src.contains("secret.key") {
+                        if resolved_src.contains("docker.sock")
+                            || resolved_src.contains("secret.key")
+                        {
                             unsupported_reasons.push(format!(
                                 "service '{svc_name}' mounts host Docker socket or secret ({resolved_src})"
                             ));
@@ -550,10 +589,7 @@ pub fn extract_install_schema(compose_yaml: &str, raw_app_id: &str) -> AppResult
                             }
                         }
                     }
-                    let description = vol_descs
-                        .get(&resolved_target)
-                        .cloned()
-                        .unwrap_or_default();
+                    let description = vol_descs.get(&resolved_target).cloned().unwrap_or_default();
                     volumes.push(TemplateVolume {
                         service: svc_name.clone(),
                         source: resolved_src,
@@ -680,9 +716,10 @@ pub fn render_install_plan(
                     let mut new_ports = Vec::new();
                     for item in port_arr.iter() {
                         if let Some((orig_host, target, proto)) = parse_port_entry(item) {
-                            let ov = overrides.ports.iter().find(|p| {
-                                p.service == *svc_name && p.container_port == target
-                            });
+                            let ov = overrides
+                                .ports
+                                .iter()
+                                .find(|p| p.service == *svc_name && p.container_port == target);
                             let host = ov
                                 .map(|p| p.host_port.trim().to_string())
                                 .filter(|s| !s.is_empty())
@@ -698,9 +735,7 @@ pub fn render_install_plan(
                             if svc_name == &schema.main_service && webui_port.is_none() {
                                 webui_port = Some(host.clone());
                             }
-                            new_ports.push(Value::String(format!(
-                                "{host}:{target}/{final_proto}"
-                            )));
+                            new_ports.push(Value::String(format!("{host}:{target}/{final_proto}")));
                         }
                     }
                     *port_arr = new_ports;
@@ -712,10 +747,12 @@ pub fn render_install_plan(
                     for item in vol_arr.iter() {
                         if let Some((raw_src, raw_target, orig_ro, kind)) = parse_volume_entry(item)
                         {
-                            let target = substitute_casa_vars(&raw_target, &app_id, &appdata_dir, &tz);
-                            let ov = overrides.volumes.iter().find(|v| {
-                                v.service == *svc_name && v.target == target
-                            });
+                            let target =
+                                substitute_casa_vars(&raw_target, &app_id, &appdata_dir, &tz);
+                            let ov = overrides
+                                .volumes
+                                .iter()
+                                .find(|v| v.service == *svc_name && v.target == target);
                             let source = ov
                                 .map(|v| v.source.trim().to_string())
                                 .filter(|s| !s.is_empty())
@@ -747,18 +784,16 @@ pub fn render_install_plan(
 
                 // Environment -> extract into `.env` + reference `${KEY}` in compose
                 let parsed_envs = parse_env_entries(svc_obj.get("environment"));
-                if !parsed_envs.is_empty()
-                    || overrides.env.iter().any(|e| e.service == *svc_name)
-                {
+                if !parsed_envs.is_empty() || overrides.env.iter().any(|e| e.service == *svc_name) {
                     let mut svc_env_map = Map::new();
                     for (k, v) in parsed_envs {
                         let ov = overrides
                             .env
                             .iter()
                             .find(|e| e.service == *svc_name && e.key == k);
-                        let val = ov
-                            .map(|e| e.value.clone())
-                            .unwrap_or_else(|| substitute_casa_vars(&v, &app_id, &appdata_dir, &tz));
+                        let val = ov.map(|e| e.value.clone()).unwrap_or_else(|| {
+                            substitute_casa_vars(&v, &app_id, &appdata_dir, &tz)
+                        });
                         let secret = ov.map(|e| e.secret).unwrap_or_else(|| is_secret_key(&k));
                         if env_seen.insert(k.clone()) {
                             env_entries.push((k.clone(), val, secret));
@@ -1009,8 +1044,14 @@ x-casaos:
         assert_eq!(schema.compatibility.status, CompatibilityStatus::Supported);
         assert_eq!(schema.volumes[0].source, "/DATA/AppData/alist/data");
         assert_eq!(schema.ports[0].description, "WebUI Port");
-        assert!(schema.env.iter().any(|e| e.key == "ADMIN_PASSWORD" && e.secret));
-        assert!(schema.env.iter().any(|e| e.key == "PUID" && e.value == "1000" && !e.secret));
+        assert!(schema
+            .env
+            .iter()
+            .any(|e| e.key == "ADMIN_PASSWORD" && e.secret));
+        assert!(schema
+            .env
+            .iter()
+            .any(|e| e.key == "PUID" && e.value == "1000" && !e.secret));
     }
 
     #[test]
@@ -1024,11 +1065,16 @@ services:
       - /DATA/AppData/$AppID/conf:/opt/adguardhome/conf
 "#;
         let schema = extract_install_schema(host_net_yaml, "adguard").unwrap();
-        assert_eq!(schema.compatibility.status, CompatibilityStatus::RequiresOverride);
+        assert_eq!(
+            schema.compatibility.status,
+            CompatibilityStatus::RequiresOverride
+        );
         assert!(schema.compatibility.requested_host_network);
 
         // Rendering without approve_overrides fails.
-        assert!(render_install_plan(host_net_yaml, "adguard", &InstallOverrides::default()).is_err());
+        assert!(
+            render_install_plan(host_net_yaml, "adguard", &InstallOverrides::default()).is_err()
+        );
         // Rendering with approve_overrides succeeds and enables allow_host_network in policy.
         let plan = render_install_plan(
             host_net_yaml,
@@ -1090,7 +1136,10 @@ services:
         .unwrap();
         assert_eq!(plan.appdata_dir, "/DATA/AppData/karakeep");
         assert_eq!(plan.host_ports, vec![3100]);
-        assert!(plan.env_entries.iter().any(|(k, v, sec)| k == "NEXTAUTH_SECRET" && v == "supersecret" && *sec));
+        assert!(plan
+            .env_entries
+            .iter()
+            .any(|(k, v, sec)| k == "NEXTAUTH_SECRET" && v == "supersecret" && *sec));
         assert!(plan
             .policy
             .allowed_bind_roots

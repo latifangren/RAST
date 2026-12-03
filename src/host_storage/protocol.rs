@@ -119,11 +119,11 @@ pub enum Request {
         #[serde(rename = "expected")]
         expected: DeviceIdentity,
     },
-    /// Create a bounded archive of `/DATA` without following symlinks or
-    /// including special files. The helper writes only beneath the RAST backup directory.
+    /// Create a streamed archive of `/DATA` under the configured RAST backup
+    /// directory. The helper only accepts the exact configured directory.
     BackupData {
-        #[serde(rename = "outputDir")]
-        output_dir: String,
+        #[serde(rename = "backupDir")]
+        backup_dir: String,
         #[serde(rename = "archiveName")]
         archive_name: String,
     },
@@ -299,7 +299,11 @@ pub struct Response {
     pub smb_status: Option<SmbStatusInfo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub smart: Option<SmartHealthInfo>,
-    #[serde(rename = "dataBackup", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "dataBackup",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub data_backup: Option<DataBackupInfo>,
 }
 

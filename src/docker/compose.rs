@@ -166,9 +166,7 @@ pub fn validate_policy(policy: &ComposePolicy) -> Result<(), String> {
     }
     for dev in &policy.allowed_devices {
         if !is_safe_device_path(dev) {
-            return Err(format!(
-                "device '{dev}' is not permitted in compose policy"
-            ));
+            return Err(format!("device '{dev}' is not permitted in compose policy"));
         }
     }
     Ok(())
@@ -462,12 +460,19 @@ pub fn validate_normalized_config_with_policy(
             for dev in devices {
                 let source = match dev {
                     Value::String(s) => s.split(':').next().unwrap_or("").trim(),
-                    Value::Object(obj) => obj.get("source").and_then(Value::as_str).unwrap_or("").trim(),
+                    Value::Object(obj) => obj
+                        .get("source")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim(),
                     _ => "",
                 };
                 if source.is_empty()
                     || !is_safe_device_path(source)
-                    || !policy.allowed_devices.iter().any(|allowed| allowed == source)
+                    || !policy
+                        .allowed_devices
+                        .iter()
+                        .any(|allowed| allowed == source)
                 {
                     return Err(format!(
                         "service '{service_name}' requests device access ('{source}'), which is not allowed"

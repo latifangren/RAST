@@ -269,7 +269,7 @@ Dokumen ini menjadi roadmap teknis untuk mengembangkan fork **`dev-rastplus`** a
 **Dependensi:** Phase 4, Phase 5.
 
 ### Checklist Implementasi
-- [ ] **Status Saat Ini:** Scope `data` tetap nonaktif; helper arsip privileged belum terintegrasi dengan backup engine/DB dan restore verification belum membuktikan seluruh isi arsip. Gate `backup-verified` sengaja selalu `false`; gate rollback juga tetap `false` sampai artefak rollback teruji tersedia.
+- [ ] **Status Saat Ini:** Scope `data` tetap nonaktif; jalur arsip streaming dan perbandingan manifest/isi sudah memiliki tes sementara, tetapi integrasi dengan helper terpasang dan restore `/DATA` belum diuji pada staging. Gate `backup-verified` sengaja selalu `false`. Gate rollback tetap `false` sampai artefak rollback teruji tersedia.
 - [ ] **Perluas Backup Engine (`src/backup/mod.rs`):**
   - Tambahkan scope baru `"data"` (atau `"casa_data"` yang dipetakan sesuai query `scope LIKE '%"data"%'` pada `casaos::removal_readiness`) untuk mem-backup:
     - `/DATA/AppData` (atau daftar bind-mount direktori app teradopsi) dan file Compose/konfigurasi app.

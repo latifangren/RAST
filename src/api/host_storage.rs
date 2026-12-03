@@ -135,7 +135,10 @@ pub fn routes() -> Router<AppState> {
         )
         .route("/api/admin/storage/disks/{name}/smart", get(disk_smart))
         .route("/api/admin/smb/status", get(smb_status))
-        .route("/api/admin/smb/shares", get(list_smb_shares).post(create_smb_share))
+        .route(
+            "/api/admin/smb/shares",
+            get(list_smb_shares).post(create_smb_share),
+        )
         .route(
             "/api/admin/smb/shares/{id}",
             axum::routing::patch(update_smb_share).delete(delete_smb_share),
@@ -1549,9 +1552,7 @@ async fn casaos_app_preview(
 
 /// GET /api/admin/storage/casaos/smb-preview — read-only parse of CasaOS's
 /// Samba include. Never imports or writes either Samba configuration file.
-async fn casaos_smb_preview(
-    _admin: AdminUser,
-) -> AppResult<Json<serde_json::Value>> {
+async fn casaos_smb_preview(_admin: AdminUser) -> AppResult<Json<serde_json::Value>> {
     let include_mode = std::fs::read_to_string(smb::MAIN_SMB_CONF_PATH)
         .map(|text| smb::detect_include_mode(&text).to_string())
         .unwrap_or_else(|_| "unreadable".into());
@@ -1559,7 +1560,11 @@ async fn casaos_smb_preview(
     let (readable, shares, error) = match std::fs::read_to_string(conf_path) {
         Ok(text) => (true, smb::parse_casa_smb_conf(&text), None),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => (false, Vec::new(), None),
-        Err(e) => (false, Vec::new(), Some(format!("cannot read CasaOS SMB config: {e}"))),
+        Err(e) => (
+            false,
+            Vec::new(),
+            Some(format!("cannot read CasaOS SMB config: {e}")),
+        ),
     };
     Ok(Json(json!({
         "configPath": smb::CASA_SMB_CONF_PATH,
@@ -1641,7 +1646,9 @@ async fn adopt_casaos_app_metadata(
             .actor(&admin.0)
             .object("casaos_app", app.clone())
             .success()
-            .detail(format!("Recorded {app} as metadata; CasaOS lifecycle retained"))
+            .detail(format!(
+                "Recorded {app} as metadata; CasaOS lifecycle retained"
+            ))
             .ip(ip.as_string()),
     )
     .await;
@@ -2041,8 +2048,12 @@ async fn load_smb_shares(state: &AppState) -> AppResult<Vec<SmbShareDto>> {
             id: row.get("id"),
             share_name: row.get("share_name"),
             host_root_id: root_id,
-            root_label: root.map(|r| r.label.clone()).unwrap_or_else(|| "(missing root)".into()),
-            root_status: root.map(|r| r.status.clone()).unwrap_or_else(|| "degraded".into()),
+            root_label: root
+                .map(|r| r.label.clone())
+                .unwrap_or_else(|| "(missing root)".into()),
+            root_status: root
+                .map(|r| r.status.clone())
+                .unwrap_or_else(|| "degraded".into()),
             relative_path: row.get("relative_path"),
             resolved_path: row.get("resolved_path"),
             comment: row.get("comment"),
@@ -2108,7 +2119,11 @@ async fn audit_smb_change(
     audit::record_with_events(
         &state.db,
         &state.events,
-        if applied { log.success() } else { log.failure() },
+        if applied {
+            log.success()
+        } else {
+            log.failure()
+        },
     )
     .await;
 }
@@ -2166,7 +2181,9 @@ async fn create_smb_share(
         .await
         .map_err(|_| AppError::NotFound("target folder does not exist under host root"))?;
     if !meta.is_dir() {
-        return Err(AppError::bad_request("SMB share target must be a directory"));
+        return Err(AppError::bad_request(
+            "SMB share target must be a directory",
+        ));
     }
     let resolved_str = resolved.to_string_lossy().into_owned();
     let spec = smb::validate_share_spec(&SmbShareSpec {
@@ -2379,7 +2396,6 @@ async fn delete_smb_share(
         })
         .collect();
     let (applied, status, apply_warning) = try_apply_smb_specs(remaining_specs).await?;
-
 
     audit_smb_change(
         &state,

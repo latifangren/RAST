@@ -19,6 +19,7 @@ use std::{
     collections::HashSet,
     fs::{File, OpenOptions},
     io::{BufReader, BufWriter, Read, Write},
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -103,7 +104,7 @@ pub fn normalize_scopes(scopes: &[String]) -> AppResult<Vec<String>> {
         }
         if !known.contains(scope.as_str()) {
             return Err(AppError::bad_request(format!(
-                "unknown backup scope {scope:?}; valid scopes: db, config, users, apps, system, data"
+                "unknown backup scope {scope:?}; valid scopes: db, config, users, apps, system"
             )));
         }
         if !out.contains(&scope) {
@@ -128,10 +129,19 @@ pub async fn create(
     progress: Option<ProgressFn>,
 ) -> AppResult<BackupMeta> {
     let scopes = normalize_scopes(scopes)?;
+    let configured = cfg.backup_dir();
     let out_dir = out_dir
         .map(Path::to_path_buf)
         .unwrap_or_else(|| default_out_dir(cfg));
     std::fs::create_dir_all(&out_dir)?;
+    if scopes.iter().any(|scope| scope == "data") {
+        let selected = std::fs::canonicalize(&out_dir)?;
+        if selected != std::fs::canonicalize(&configured)? {
+            return Err(AppError::bad_request(
+                "the DATA scope requires the configured RAST backup directory",
+            ));
+        }
+    }
 
     let now = db::now_ms();
     let stamp = format_stamp(now);
@@ -143,6 +153,32 @@ pub async fn create(
     let result = create_inner(cfg, pool, &scopes, note, &final_path, now, &progress).await;
     guard.release();
     let meta = result?;
+    let checks = async {
+        let verification = verify(Path::new(&meta.path)).await?;
+        if !verification
+            .get("ok")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            return Err(AppError::internal(format!(
+                "backup archive verification failed: {verification}"
+            )));
+        }
+        if meta.scopes.iter().any(|scope| scope == "data") {
+            let restore = test_restore(Path::new(&meta.path)).await?;
+            if !restore.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+                return Err(AppError::internal(format!(
+                    "backup restore drill failed: {restore}"
+                )));
+            }
+        }
+        Ok::<(), AppError>(())
+    }
+    .await;
+    if let Err(error) = checks {
+        let _ = std::fs::remove_file(&meta.path);
+        return Err(error);
+    }
 
     if let Some(pool) = pool {
         sqlx::query(
@@ -182,6 +218,49 @@ async fn create_inner(
     let _guard = TempDirGuard(work_dir.clone());
 
     emit(progress, 0, 100, "preparing".to_string());
+
+    let mut data_archive: Option<PathBuf> = None;
+    let mut helper_archive_guard: Option<TempFileGuard> = None;
+    if scopes.iter().any(|scope| scope == "data") {
+        let archive_name = format!("rast-data-{id}.tar.gz");
+        let backup_dir = cfg.backup_dir();
+        let info = crate::host_storage::client::StorageHelperClient::default()
+            .backup_data(&backup_dir.to_string_lossy(), &archive_name)
+            .await
+            .map_err(|error| {
+                AppError::internal(format!("/DATA backup helper failed: {}", error.message()))
+            })?;
+        let archive_path = PathBuf::from(&info.path);
+        let canonical_backup_dir = std::fs::canonicalize(&backup_dir)?;
+        let canonical_archive = std::fs::canonicalize(&archive_path)
+            .map_err(|_| AppError::internal("/DATA helper returned an invalid archive path"))?;
+        if canonical_archive.parent() != Some(canonical_backup_dir.as_path())
+            || canonical_archive.file_name().and_then(|name| name.to_str()) != Some(&archive_name)
+            || !canonical_archive.is_file()
+        {
+            return Err(AppError::internal(
+                "/DATA helper returned an invalid archive path",
+            ));
+        }
+        helper_archive_guard = Some(TempFileGuard(canonical_archive.clone()));
+        let data_meta = std::fs::metadata("/DATA").map_err(|error| {
+            AppError::internal(format!("cannot inspect /DATA filesystem: {error}"))
+        })?;
+        let backup_meta = std::fs::metadata(&backup_dir)?;
+        if data_meta.dev() == backup_meta.dev() {
+            return Err(AppError::internal(
+                "/DATA backup directory is on the same filesystem as /DATA",
+            ));
+        }
+        let (hash, size) = sha256_and_size(&archive_path)?;
+        if hash != info.sha256 || size != info.size_bytes {
+            return Err(AppError::internal(
+                "/DATA helper archive hash or size verification failed",
+            ));
+        }
+        data_archive = Some(archive_path);
+    }
+    let _helper_archive_guard = helper_archive_guard;
 
     // ---- consistent database snapshot -------------------------------------
     let db_snapshot = work_dir.join("rast.db");
@@ -411,6 +490,145 @@ async fn create_inner(
             });
         }
 
+        if let Some(path) = &data_archive {
+            let file = File::open(path)?;
+            let mut archive = tar::Archive::new(GzDecoder::new(BufReader::new(file)));
+            let data_entries = archive.entries().map_err(|e| {
+                AppError::internal(format!("cannot read helper /DATA archive: {e}"))
+            })?;
+            let mut data_manifest: Option<Value> = None;
+            let mut imported = std::collections::HashMap::new();
+            for entry in data_entries {
+                let mut entry = entry.map_err(|e| {
+                    AppError::internal(format!("invalid helper /DATA archive entry: {e}"))
+                })?;
+                if !entry.header().entry_type().is_file() {
+                    return Err(AppError::internal(
+                        "helper /DATA archive contains a non-file entry",
+                    ));
+                }
+                let path = entry
+                    .path()
+                    .map_err(|e| AppError::internal(format!("invalid helper path: {e}")))?
+                    .into_owned();
+                if path.is_absolute()
+                    || path
+                        .components()
+                        .any(|component| matches!(component, std::path::Component::ParentDir))
+                {
+                    return Err(AppError::internal(
+                        "helper /DATA archive contains an unsafe path",
+                    ));
+                }
+                let name = path
+                    .to_str()
+                    .ok_or_else(|| AppError::internal("non-UTF-8 helper archive path"))?
+                    .to_string();
+                if name == "manifest-data.json" {
+                    if data_manifest.is_some() {
+                        return Err(AppError::internal("duplicate helper /DATA manifest"));
+                    }
+                    let mut bytes = Vec::new();
+                    entry.read_to_end(&mut bytes)?;
+                    let value: Value = serde_json::from_slice(&bytes).map_err(|e| {
+                        AppError::internal(format!("invalid helper /DATA manifest: {e}"))
+                    })?;
+                    if value.get("scope").and_then(Value::as_str) != Some("data")
+                        || value.get("source").and_then(Value::as_str) != Some("/DATA")
+                    {
+                        return Err(AppError::internal(
+                            "helper /DATA manifest has unexpected scope/source",
+                        ));
+                    }
+                    data_manifest = Some(value);
+                    let mut header = tar::Header::new_gnu();
+                    header.set_size(bytes.len() as u64);
+                    header.set_mode(0o600);
+                    header.set_mtime((created_at / 1000) as u64);
+                    header.set_cksum();
+                    builder
+                        .append_data(&mut header, "manifest-data.json", bytes.as_slice())
+                        .map_err(|e| {
+                            AppError::internal(format!("cannot append /DATA manifest: {e}"))
+                        })?;
+                    continue;
+                }
+                if !name.starts_with("DATA/") || imported.contains_key(&name) {
+                    return Err(AppError::internal(
+                        "unexpected or duplicate helper /DATA path",
+                    ));
+                }
+                let size = entry
+                    .header()
+                    .size()
+                    .map_err(|e| AppError::internal(format!("invalid helper entry size: {e}")))?;
+                let mut hasher = Sha256::new();
+                let mut reader = BackupHashingReader::new(&mut entry, &mut hasher);
+                let target = format!("data/{name}");
+                let mut header = tar::Header::new_gnu();
+                header.set_size(size);
+                header.set_mode(0o600);
+                header.set_mtime((created_at / 1000) as u64);
+                header.set_cksum();
+                builder
+                    .append_data(&mut header, &target, &mut reader)
+                    .map_err(|e| AppError::internal(format!("cannot import /DATA entry: {e}")))?;
+                if reader.bytes_read != size {
+                    return Err(AppError::internal("short read while importing /DATA entry"));
+                }
+                let digest = hex::encode(hasher.finalize());
+                imported.insert(name.clone(), (size, digest.clone()));
+                entries.push(ManifestEntry {
+                    path: target,
+                    size,
+                    sha256: digest,
+                });
+            }
+            let manifest = data_manifest
+                .ok_or_else(|| AppError::internal("helper /DATA manifest is missing"))?;
+            let expected = manifest
+                .get("entries")
+                .and_then(Value::as_array)
+                .ok_or_else(|| AppError::internal("helper /DATA entries are missing"))?;
+            let mut expected_paths = HashSet::new();
+            for item in expected {
+                let rel = item
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| AppError::internal("helper manifest path is missing"))?;
+                if !expected_paths.insert(rel.to_string())
+                    || !rel.starts_with("DATA/")
+                    || Path::new(rel)
+                        .components()
+                        .any(|component| matches!(component, std::path::Component::ParentDir))
+                {
+                    return Err(AppError::internal(
+                        "unsafe or duplicate helper manifest path",
+                    ));
+                }
+                let size = item
+                    .get("size")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| AppError::internal("helper manifest size is missing"))?;
+                let sha = item
+                    .get("sha256")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| AppError::internal("helper manifest hash is missing"))?;
+                if imported.get(rel).is_none_or(|(actual_size, actual_sha)| {
+                    *actual_size != size || actual_sha != sha
+                }) {
+                    return Err(AppError::internal(format!(
+                        "helper manifest verification failed for {rel}"
+                    )));
+                }
+            }
+            if imported.keys().cloned().collect::<HashSet<_>>() != expected_paths {
+                return Err(AppError::internal(
+                    "helper /DATA archive has missing or extra files",
+                ));
+            }
+        }
+
         // User files (streamed one by one, bounded memory)
         let user_total = user_files.len() as u64;
         for (index, (source, target)) in user_files.iter().enumerate() {
@@ -477,8 +695,16 @@ async fn create_inner(
     emit(progress, 90, total_units, "checksum".to_string());
 
     let (sha256, size_bytes) = sha256_and_size(&tmp_archive)?;
-    // Move into place (same filesystem, atomic rename).
-    std::fs::rename(&tmp_archive, final_path)?;
+    // Link atomically without replacing any existing backup with a colliding name.
+    std::fs::hard_link(&tmp_archive, final_path).map_err(|error| {
+        AppError::internal(format!(
+            "cannot finalize backup without replacement: {error}"
+        ))
+    })?;
+    if let Err(error) = std::fs::remove_file(&tmp_archive) {
+        let _ = std::fs::remove_file(final_path);
+        return Err(error.into());
+    }
     emit(progress, 100, total_units, "done".to_string());
 
     Ok(BackupMeta {
@@ -512,6 +738,7 @@ pub async fn verify(path: &Path) -> AppResult<Value> {
 
     let mut actual_digests: std::collections::HashMap<String, (u64, String)> =
         std::collections::HashMap::new();
+    let mut duplicate_entries = false;
     let mut buf = vec![0u8; 64 * 1024];
 
     for entry in archive
@@ -523,6 +750,9 @@ pub async fn verify(path: &Path) -> AppResult<Value> {
             .path()
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_default();
+        if actual_digests.contains_key(&entry_path) {
+            duplicate_entries = true;
+        }
         if entry_path == "manifest.json" || entry_path == "db/rast.db" {
             let mut data = Vec::new();
             entry
@@ -568,11 +798,20 @@ pub async fn verify(path: &Path) -> AppResult<Value> {
 
     // Compare streamed digests against the manifest.
     let mut mismatches = Vec::new();
+    if duplicate_entries {
+        mismatches.push("duplicate archive entry".to_string());
+    }
     let expected: std::collections::HashMap<String, &ManifestEntry> = manifest
         .entries
         .iter()
         .map(|e| (e.path.clone(), e))
         .collect();
+    if expected.len() != manifest.entries.len() {
+        mismatches.push("duplicate manifest entry".to_string());
+    }
+    if expected.contains_key("manifest.json") {
+        mismatches.push("manifest.json must not list itself as a payload entry".to_string());
+    }
     let mut seen = 0usize;
     for (entry_path, expected_entry) in &expected {
         match actual_digests.get(entry_path) {
@@ -581,6 +820,12 @@ pub async fn verify(path: &Path) -> AppResult<Value> {
             }
             _ => mismatches.push(entry_path.clone()),
         }
+    }
+    for extra in actual_digests
+        .keys()
+        .filter(|path| path.as_str() != "manifest.json" && !expected.contains_key(*path))
+    {
+        mismatches.push(format!("unexpected archive entry: {extra}"));
     }
     checks["checksums"] = json!(mismatches.is_empty() && seen == expected.len());
 
@@ -734,11 +979,14 @@ pub async fn test_restore(archive: &Path) -> AppResult<Value> {
     // 1. Extract the entire archive into the isolated sandbox while hashing
     //    every entry and guarding against path traversal.
     let mut manifest: Option<Manifest> = None;
+    let mut data_manifest: Option<Value> = None;
     let mut actual_entries: std::collections::HashMap<String, (u64, String)> =
         std::collections::HashMap::new();
     let mut user_files = 0u64;
     let mut user_bytes = 0u64;
     let mut config_files: Vec<String> = Vec::new();
+    let mut seen_entries = HashSet::new();
+    let mut control_entries = HashSet::new();
 
     let extract_result: Result<(), String> = (|| {
         let file = File::open(archive).map_err(|e| format!("cannot open archive: {e}"))?;
@@ -763,7 +1011,15 @@ pub async fn test_restore(archive: &Path) -> AppResult<Value> {
                 return Err(format!("unsafe archive path: {entry_path}"));
             }
             if !entry.header().entry_type().is_file() {
-                continue;
+                return Err(format!("unsupported non-file archive entry: {entry_path}"));
+            }
+            if !seen_entries.insert(entry_path.clone()) {
+                return Err(format!("duplicate archive entry: {entry_path}"));
+            }
+            if (entry_path == "manifest.json" || entry_path == "manifest-data.json")
+                && !control_entries.insert(entry_path.clone())
+            {
+                return Err(format!("duplicate archive control entry: {entry_path}"));
             }
             let out_path = extract_dir.join(&rel);
             if let Some(parent) = out_path.parent() {
@@ -792,6 +1048,11 @@ pub async fn test_restore(archive: &Path) -> AppResult<Value> {
                 let raw = std::fs::read(&out_path)
                     .map_err(|e| format!("cannot read manifest.json: {e}"))?;
                 manifest = serde_json::from_slice(&raw).ok();
+            } else if entry_path == "manifest-data.json" {
+                let raw = std::fs::read(&out_path)
+                    .map_err(|e| format!("cannot read manifest-data.json: {e}"))?;
+                data_manifest = serde_json::from_slice(&raw).ok();
+                actual_entries.insert(entry_path.clone(), (size, digest));
             } else {
                 actual_entries.insert(entry_path.clone(), (size, digest));
                 if entry_path.starts_with("users/") {
@@ -848,11 +1109,22 @@ pub async fn test_restore(archive: &Path) -> AppResult<Value> {
     };
 
     let mut mismatches = Vec::new();
+    let mut expected_paths = HashSet::new();
     for expected in &manifest.entries {
+        if !expected_paths.insert(expected.path.clone()) {
+            mismatches.push(format!("duplicate manifest entry: {}", expected.path));
+            continue;
+        }
         match actual_entries.get(&expected.path) {
             Some((size, sha)) if *size == expected.size && *sha == expected.sha256 => {}
             _ => mismatches.push(expected.path.clone()),
         }
+    }
+    for extra in actual_entries
+        .keys()
+        .filter(|path| !expected_paths.contains(*path))
+    {
+        mismatches.push(format!("unexpected archive entry: {extra}"));
     }
     let checksums_ok = mismatches.is_empty();
     steps.push(json!({
@@ -1048,35 +1320,51 @@ pub async fn test_restore(archive: &Path) -> AppResult<Value> {
     // unprivileged walker intentionally cannot claim completeness for /DATA.
     let mut data_ok = true;
     if manifest.scopes.iter().any(|s| s == "data") {
-        let data_manifest_path = extract_dir.join("manifest-data.json");
-        let data_manifest: Option<Value> = std::fs::read_to_string(&data_manifest_path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok());
-        match data_manifest {
+        match data_manifest.clone() {
             Some(ref value)
                 if value.get("scope").and_then(Value::as_str) == Some("data")
                     && value.get("source").and_then(Value::as_str) == Some("/DATA") =>
             {
-                let entries = value.get("entries").and_then(Value::as_array).cloned().unwrap_or_default();
+                let entries = value
+                    .get("entries")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
                 let mut mismatches = Vec::new();
+                let mut expected_paths = HashSet::new();
                 for expected in &entries {
                     let Some(path) = expected.get("path").and_then(Value::as_str) else {
                         mismatches.push("(missing path)".to_string());
                         continue;
                     };
                     let rel = Path::new(path);
-                    if rel.is_absolute() || rel.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+                    if rel.is_absolute()
+                        || rel
+                            .components()
+                            .any(|c| matches!(c, std::path::Component::ParentDir))
+                        || !path.starts_with("DATA/")
+                        || !expected_paths.insert(format!("data/{path}"))
+                    {
                         mismatches.push(path.to_string());
                         continue;
                     }
-                    match actual_entries.get(path) {
+                    match actual_entries.get(&format!("data/{path}")) {
                         Some((size, sha))
                             if Some(*size) == expected.get("size").and_then(Value::as_u64)
-                                && Some(sha.as_str()) == expected.get("sha256").and_then(Value::as_str) => {}
+                                && Some(sha.as_str())
+                                    == expected.get("sha256").and_then(Value::as_str) => {}
                         _ => mismatches.push(path.to_string()),
                     }
                 }
-                data_ok = mismatches.is_empty();
+                let actual_data_paths: HashSet<String> = actual_entries
+                    .keys()
+                    .filter(|path| path.starts_with("data/DATA/"))
+                    .cloned()
+                    .collect();
+                if actual_data_paths != expected_paths {
+                    mismatches.extend(actual_data_paths.difference(&expected_paths).cloned());
+                }
+                data_ok = !entries.is_empty() && mismatches.is_empty();
                 steps.push(json!({
                     "id": "data",
                     "label": "/DATA archive contents and SHA-256",
@@ -2036,6 +2324,39 @@ fn tempfile_dir() -> AppResult<PathBuf> {
     Ok(dir)
 }
 
+struct BackupHashingReader<'a, R> {
+    inner: &'a mut R,
+    hasher: &'a mut Sha256,
+    bytes_read: u64,
+}
+
+impl<'a, R> BackupHashingReader<'a, R> {
+    fn new(inner: &'a mut R, hasher: &'a mut Sha256) -> Self {
+        Self {
+            inner,
+            hasher,
+            bytes_read: 0,
+        }
+    }
+}
+
+impl<R: Read> Read for BackupHashingReader<'_, R> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let count = self.inner.read(buffer)?;
+        self.hasher.update(&buffer[..count]);
+        self.bytes_read += count as u64;
+        Ok(count)
+    }
+}
+
+struct TempFileGuard(PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 struct TempDirGuard(PathBuf);
 
 impl Drop for TempDirGuard {
@@ -2272,6 +2593,114 @@ mod tests {
     async fn verify_rejects_missing_archive() {
         let err = verify(Path::new("/nonexistent/file.tar.gz")).await;
         assert!(err.is_err());
+    }
+
+    fn write_restore_fixture(path: &Path, entries: &[(&str, &[u8], tar::EntryType)]) {
+        let file = File::create(path).unwrap();
+        let encoder = GzEncoder::new(file, Compression::fast());
+        let mut archive = tar::Builder::new(encoder);
+        for (name, data, entry_type) in entries {
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(*entry_type);
+            header.set_size(data.len() as u64);
+            header.set_mode(0o600);
+            if name.contains("..") {
+                let raw_name = name.as_bytes();
+                header.as_mut_bytes()[..raw_name.len()].copy_from_slice(raw_name);
+                header.set_cksum();
+                archive.append(&mut header, *data).unwrap();
+            } else {
+                header.set_cksum();
+                archive.append_data(&mut header, *name, *data).unwrap();
+            }
+        }
+        archive.finish().unwrap();
+    }
+
+    fn restore_manifest(entries: Vec<ManifestEntry>) -> Vec<u8> {
+        serde_json::to_vec(&Manifest {
+            format: BACKUP_FORMAT,
+            app: crate::NAME.to_string(),
+            app_version: crate::VERSION.to_string(),
+            schema_version: db::embedded_schema_version(),
+            created_at: 1,
+            hostname: "fixture".into(),
+            scopes: vec!["config".into()],
+            note: String::new(),
+            entries,
+        })
+        .unwrap()
+    }
+
+    fn fixture_manifest_entry(path: &str, data: &[u8]) -> ManifestEntry {
+        ManifestEntry {
+            path: path.into(),
+            size: data.len() as u64,
+            sha256: sha256_bytes(data),
+        }
+    }
+
+    #[tokio::test]
+    async fn restore_drill_rejects_extra_and_missing_archive_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = restore_manifest(vec![fixture_manifest_entry("config/expected", b"ok")]);
+        let extra = dir.path().join("extra.tar.gz");
+        write_restore_fixture(
+            &extra,
+            &[
+                ("manifest.json", &manifest, tar::EntryType::Regular),
+                ("config/expected", b"ok", tar::EntryType::Regular),
+                ("config/extra", b"extra", tar::EntryType::Regular),
+            ],
+        );
+        assert_eq!(test_restore(&extra).await.unwrap()["ok"], false);
+        assert_eq!(verify(&extra).await.unwrap()["ok"], false);
+
+        let missing_manifest =
+            restore_manifest(vec![fixture_manifest_entry("config/missing", b"no")]);
+        let missing = dir.path().join("missing.tar.gz");
+        write_restore_fixture(
+            &missing,
+            &[("manifest.json", &missing_manifest, tar::EntryType::Regular)],
+        );
+        assert_eq!(test_restore(&missing).await.unwrap()["ok"], false);
+    }
+
+    #[tokio::test]
+    async fn restore_drill_rejects_duplicate_traversal_and_non_file_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = restore_manifest(vec![]);
+        let duplicate = dir.path().join("duplicate.tar.gz");
+        write_restore_fixture(
+            &duplicate,
+            &[
+                ("manifest.json", &manifest, tar::EntryType::Regular),
+                ("config/repeated", b"one", tar::EntryType::Regular),
+                ("config/repeated", b"two", tar::EntryType::Regular),
+            ],
+        );
+        assert_eq!(test_restore(&duplicate).await.unwrap()["ok"], false);
+        assert_eq!(verify(&duplicate).await.unwrap()["ok"], false);
+
+        let traversal = dir.path().join("traversal.tar.gz");
+        write_restore_fixture(
+            &traversal,
+            &[
+                ("manifest.json", &manifest, tar::EntryType::Regular),
+                ("../escape", b"bad", tar::EntryType::Regular),
+            ],
+        );
+        assert_eq!(test_restore(&traversal).await.unwrap()["ok"], false);
+
+        let non_file = dir.path().join("non-file.tar.gz");
+        write_restore_fixture(
+            &non_file,
+            &[
+                ("manifest.json", &manifest, tar::EntryType::Regular),
+                ("config/directory", b"", tar::EntryType::Directory),
+            ],
+        );
+        assert_eq!(test_restore(&non_file).await.unwrap()["ok"], false);
     }
 
     #[tokio::test]

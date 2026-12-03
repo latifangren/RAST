@@ -221,9 +221,7 @@ fn is_blocked_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => v4.is_loopback() || v4.is_link_local() || v4.is_unspecified(),
         IpAddr::V6(v6) => {
-            v6.is_loopback()
-                || v6.is_unspecified()
-                || (v6.segments()[0] & 0xffc0) == 0xfe80
+            v6.is_loopback() || v6.is_unspecified() || (v6.segments()[0] & 0xffc0) == 0xfe80
         }
     }
 }
@@ -301,7 +299,10 @@ pub fn download_store_zip(
             .and_then(|v| v.to_str().ok())
             .unwrap_or("")
             .to_string();
-        let mut reader = resp.into_body().into_reader().take((MAX_ZIP_BYTES + 1) as u64);
+        let mut reader = resp
+            .into_body()
+            .into_reader()
+            .take((MAX_ZIP_BYTES + 1) as u64);
         let mut bytes = Vec::new();
         reader
             .read_to_end(&mut bytes)
@@ -339,8 +340,7 @@ pub fn parse_store_zip_bytes(zip_bytes: &[u8]) -> Result<ParsedStoreCatalog, Str
         return Err("zip archive exceeds size limit".into());
     }
     let cursor = Cursor::new(zip_bytes);
-    let mut archive =
-        ZipArchive::new(cursor).map_err(|e| format!("invalid zip archive: {e}"))?;
+    let mut archive = ZipArchive::new(cursor).map_err(|e| format!("invalid zip archive: {e}"))?;
     if archive.len() > MAX_ZIP_ENTRIES {
         return Err(format!("zip archive exceeds {MAX_ZIP_ENTRIES} entries"));
     }
@@ -715,14 +715,12 @@ fn source_from_row(row: &sqlx::sqlite::SqliteRow) -> CasaStoreSource {
     }
 }
 
-pub async fn add_source(
-    pool: &SqlitePool,
-    name: &str,
-    url: &str,
-) -> AppResult<CasaStoreSource> {
+pub async fn add_source(pool: &SqlitePool, name: &str, url: &str) -> AppResult<CasaStoreSource> {
     let name = name.trim();
     if name.is_empty() || name.len() > 80 {
-        return Err(AppError::bad_request("source name must be 1..80 characters"));
+        return Err(AppError::bad_request(
+            "source name must be 1..80 characters",
+        ));
     }
     let clean_url = validate_store_url(url).map_err(AppError::bad_request)?;
     let id = source_slug(name);
@@ -793,13 +791,14 @@ pub async fn set_source_enabled(
     enabled: bool,
 ) -> AppResult<CasaStoreSource> {
     let now = now_secs();
-    let done = sqlx::query("UPDATE casa_store_sources SET enabled = ?, updated_at = ? WHERE id = ?")
-        .bind(if enabled { 1 } else { 0 })
-        .bind(now)
-        .bind(id)
-        .execute(pool)
-        .await
-        .map_err(|e| AppError::internal(format!("cannot update store source: {e}")))?;
+    let done =
+        sqlx::query("UPDATE casa_store_sources SET enabled = ?, updated_at = ? WHERE id = ?")
+            .bind(if enabled { 1 } else { 0 })
+            .bind(now)
+            .bind(id)
+            .execute(pool)
+            .await
+            .map_err(|e| AppError::internal(format!("cannot update store source: {e}")))?;
     if done.rows_affected() == 0 {
         return Err(AppError::NotFound("store source not found"));
     }
@@ -861,18 +860,24 @@ pub async fn sync_sources(
     for src in sources {
         let url = src.url.clone();
         let etag = src.sha256.clone();
-        let prev_etag = sqlx::query_scalar::<_, String>(
-            "SELECT etag FROM casa_store_sources WHERE id = ?",
-        )
-        .bind(&src.id)
-        .fetch_optional(pool)
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or_default();
+        let prev_etag =
+            sqlx::query_scalar::<_, String>("SELECT etag FROM casa_store_sources WHERE id = ?")
+                .bind(&src.id)
+                .fetch_optional(pool)
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or_default();
 
         let dl = tokio::task::spawn_blocking(move || {
-            download_store_zip(&url, if prev_etag.is_empty() { None } else { Some(&prev_etag) })
+            download_store_zip(
+                &url,
+                if prev_etag.is_empty() {
+                    None
+                } else {
+                    Some(&prev_etag)
+                },
+            )
         })
         .await
         .map_err(|e| AppError::internal(format!("sync task panicked: {e}")))?;
@@ -925,14 +930,9 @@ pub async fn sync_sources(
 
                 match parsed {
                     Ok(catalog) => {
-                        let count = store_parsed_catalog(
-                            pool,
-                            &src.id,
-                            &catalog,
-                            &sha256,
-                            &new_etag,
-                        )
-                        .await?;
+                        let count =
+                            store_parsed_catalog(pool, &src.id, &catalog, &sha256, &new_etag)
+                                .await?;
                         results.push(SyncSourceResult {
                             source_id: src.id,
                             name: src.name,
@@ -1028,10 +1028,13 @@ pub async fn store_parsed_catalog(
             continue;
         }
         let row_id = format!("{source_id}:{}", app.app_id);
-        let screenshots_json = serde_json::to_string(&app.screenshots).unwrap_or_else(|_| "[]".into());
-        let architectures_json = serde_json::to_string(&app.architectures).unwrap_or_else(|_| "[]".into());
+        let screenshots_json =
+            serde_json::to_string(&app.screenshots).unwrap_or_else(|_| "[]".into());
+        let architectures_json =
+            serde_json::to_string(&app.architectures).unwrap_or_else(|_| "[]".into());
         let tips_json = serde_json::to_string(&app.tips).unwrap_or_else(|_| "{}".into());
-        let raw_metadata_json = serde_json::to_string(&app.raw_metadata).unwrap_or_else(|_| "{}".into());
+        let raw_metadata_json =
+            serde_json::to_string(&app.raw_metadata).unwrap_or_else(|_| "{}".into());
 
         sqlx::query(
             "INSERT INTO casa_store_apps \
@@ -1095,12 +1098,11 @@ pub async fn recompute_categories(pool: &SqlitePool) -> AppResult<()> {
         .await
         .map_err(|e| AppError::internal(format!("cannot reset category counts: {e}")))?;
 
-    let rows = sqlx::query(
-        "SELECT category, COUNT(*) AS cnt FROM casa_store_apps GROUP BY category",
-    )
-    .fetch_all(pool)
-    .await
-    .map_err(|e| AppError::internal(format!("cannot aggregate categories: {e}")))?;
+    let rows =
+        sqlx::query("SELECT category, COUNT(*) AS cnt FROM casa_store_apps GROUP BY category")
+            .fetch_all(pool)
+            .await
+            .map_err(|e| AppError::internal(format!("cannot aggregate categories: {e}")))?;
 
     for row in rows {
         let name: String = row.get("category");
@@ -1143,12 +1145,11 @@ pub async fn query_apps(pool: &SqlitePool, q: &AppQuery) -> AppResult<AppListPag
     let per_page = q.per_page.unwrap_or(48).clamp(1, 200);
     let offset = (page - 1) * per_page;
 
-    let search = q
-        .q
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| format!("%{}%", s.to_ascii_lowercase()));
+    let search =
+        q.q.as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| format!("%{}%", s.to_ascii_lowercase()));
     let category = q
         .category
         .as_deref()
@@ -1214,8 +1215,9 @@ pub async fn query_apps(pool: &SqlitePool, q: &AppQuery) -> AppResult<AppListPag
     let items = rows
         .iter()
         .map(|row| {
-            let arch: Vec<String> = serde_json::from_str(&row.get::<String, _>("architectures_json"))
-                .unwrap_or_default();
+            let arch: Vec<String> =
+                serde_json::from_str(&row.get::<String, _>("architectures_json"))
+                    .unwrap_or_default();
             CasaStoreAppSummary {
                 id: row.get("id"),
                 source_id: row.get("source_id"),
@@ -1311,10 +1313,8 @@ mod tests {
 
             zw.start_file("big-bear-casaos-master/category-list.json", opts)
                 .unwrap();
-            zw.write_all(
-                br#"[{"name":"Cloud","font":"cloud","description":"Cloud Apps"}]"#,
-            )
-            .unwrap();
+            zw.write_all(br#"[{"name":"Cloud","font":"cloud","description":"Cloud Apps"}]"#)
+                .unwrap();
 
             zw.start_file("big-bear-casaos-master/recommend-list.json", opts)
                 .unwrap();

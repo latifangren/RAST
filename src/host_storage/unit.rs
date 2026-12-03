@@ -22,8 +22,18 @@ pub const UNIT: &str = "rast-storage-helper.service";
 pub const UNIT_DIR: &str = "/etc/systemd/system";
 const MARKER: &str = "# Managed by RAST";
 
+fn systemd_escape_path(path: &Path) -> String {
+    path.to_string_lossy()
+        .replace('\\', "\\\\")
+        .replace(' ', "\\x20")
+        .replace('\t', "\\x09")
+        .replace('\n', "\\x0a")
+        .replace('"', "\\x22")
+        .replace('\'', "\\x27")
+}
 /// The unit file text. `peer_user` is the account `rast.service` runs as.
-pub fn unit_text(binary: &Path, peer_user: &str) -> String {
+pub fn unit_text(binary: &Path, peer_user: &str, backup_dir: &Path) -> String {
+    let backup_dir = systemd_escape_path(backup_dir);
     format!(
         "{MARKER} (`sudo rast storage enable`); `sudo rast storage disable` removes it.\n\
          [Unit]\n\
@@ -35,6 +45,7 @@ pub fn unit_text(binary: &Path, peer_user: &str) -> String {
          Type=simple\n\
          ExecStart={binary} storage helper\n\
          Environment=RAST_STORAGE_HELPER_PEER_USER={peer_user}\n\
+         Environment=RAST_BACKUP_DIR={backup_dir}\n\
          RuntimeDirectory=rast-storage\n\
          RuntimeDirectoryMode=0750\n\
          Restart=on-failure\n\
@@ -47,7 +58,7 @@ pub fn unit_text(binary: &Path, peer_user: &str) -> String {
          NoNewPrivileges=true\n\
          PrivateTmp=true\n\
          ProtectSystem=full\n\
-         ReadWritePaths=/etc/samba /var/lib/samba /var/lib/rast/backups\n\
+         ReadWritePaths=/etc/samba /var/lib/samba {backup_dir}\n\
          ReadOnlyPaths=/DATA\n\
          ProtectHome=true\n\
          ProtectHostname=true\n\
@@ -61,6 +72,7 @@ pub fn unit_text(binary: &Path, peer_user: &str) -> String {
          [Install]\n\
          WantedBy=multi-user.target\n",
         binary = binary.display(),
+        backup_dir = backup_dir,
     )
 }
 
@@ -113,7 +125,7 @@ fn require_root(action: &str) -> Result<(), String> {
 pub async fn enable(cfg: &Config) -> Result<Vec<String>, String> {
     require_root("enable")?;
     let path = Path::new(UNIT_DIR).join(UNIT);
-    let text = unit_text(&binary(), &service_account(cfg));
+    let text = unit_text(&binary(), &service_account(cfg), &cfg.backup_dir());
     let existing = std::fs::read_to_string(&path).ok();
     if existing.as_deref().is_some_and(|t| !t.starts_with(MARKER)) {
         return Err(format!(
@@ -190,11 +202,29 @@ mod tests {
 
     #[test]
     fn the_unit_runs_the_helper_for_the_service_account() {
-        let text = unit_text(Path::new("/usr/local/bin/rast"), "rast");
+        let escaped = unit_text(
+            Path::new("/usr/local/bin/rast"),
+            "rast",
+            Path::new("/srv/RAST Backups/it's\tOK"),
+        );
+        assert!(
+            escaped.contains("Environment=RAST_BACKUP_DIR=/srv/RAST\\x20Backups/it\\x27s\\x09OK\n")
+        );
+        assert!(escaped.contains(
+            "ReadWritePaths=/etc/samba /var/lib/samba /srv/RAST\\x20Backups/it\\x27s\\x09OK\n"
+        ));
+
+        let text = unit_text(
+            Path::new("/usr/local/bin/rast"),
+            "rast",
+            Path::new("/tmp/rast-backups"),
+        );
         assert!(text.starts_with(MARKER));
         assert!(text.contains("ExecStart=/usr/local/bin/rast storage helper\n"));
         assert!(text.contains("Environment=RAST_STORAGE_HELPER_PEER_USER=rast\n"));
         assert!(text.contains("RuntimeDirectory=rast-storage\n"));
+        assert!(text.contains("Environment=RAST_BACKUP_DIR=/tmp/rast-backups\n"));
+        assert!(text.contains("ReadWritePaths=/etc/samba /var/lib/samba /tmp/rast-backups\n"));
         assert!(!text.contains("User="), "the helper runs as root");
         assert!(
             text.contains("NoNewPrivileges=true"),

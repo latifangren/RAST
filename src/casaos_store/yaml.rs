@@ -137,7 +137,8 @@ fn parse_sequence(
             // Inline mapping inside sequence item: `- key: val` followed by indented keys.
             let item_indent = info.raw.len() - info.text.len() + 2;
             let mut map = Map::new();
-            let first_val = parse_value_after_colon(lines, idx, item_indent, v_rest, anchors, depth + 1)?;
+            let first_val =
+                parse_value_after_colon(lines, idx, item_indent, v_rest, anchors, depth + 1)?;
             insert_mapping_entry(&mut map, &k, first_val, anchors)?;
             // Continue reading sibling keys at >= seq_indent + 1 (usually item_indent).
             skip_non_content(lines, idx);
@@ -844,7 +845,10 @@ x-casaos:
         assert_eq!(v["services"]["alist"]["ports"][0]["published"], "5244");
         assert_eq!(v["x-casaos"]["title"]["en_us"], "Alist");
         assert_eq!(v["x-casaos"]["architectures"][1], "arm64");
-        assert_eq!(v["x-casaos"]["tips"]["before_install"]["en_us"], "Line one\nLine two\n");
+        assert_eq!(
+            v["x-casaos"]["tips"]["before_install"]["en_us"],
+            "Line one\nLine two\n"
+        );
     }
 
     #[test]
@@ -873,7 +877,10 @@ services:
         }
         let mut total = 0usize;
         let mut failures = Vec::new();
-        for entry in walkdir::WalkDir::new(root).into_iter().filter_map(Result::ok) {
+        for entry in walkdir::WalkDir::new(root)
+            .into_iter()
+            .filter_map(Result::ok)
+        {
             let name = entry.file_name().to_string_lossy();
             if name == "docker-compose.yml" || name == "docker-compose.yaml" {
                 total += 1;
@@ -888,6 +895,9 @@ services:
         for f in failures.iter().take(20) {
             println!("FAIL: {f}");
         }
-        assert!(failures.is_empty(), "some real compose files failed to parse");
+        assert!(
+            failures.is_empty(),
+            "some real compose files failed to parse"
+        );
     }
 }

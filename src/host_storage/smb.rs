@@ -27,8 +27,8 @@ const FORBIDDEN_EXACT_PATHS: &[&str] = &[
 ];
 
 const FORBIDDEN_PREFIXES: &[&str] = &[
-    "/bin/", "/boot/", "/dev/", "/etc/", "/lib/", "/lib64/", "/proc/", "/root/", "/run/",
-    "/sbin/", "/sys/", "/usr/",
+    "/bin/", "/boot/", "/dev/", "/etc/", "/lib/", "/lib64/", "/proc/", "/root/", "/run/", "/sbin/",
+    "/sys/", "/usr/",
 ];
 
 pub fn validate_share_name(name: &str) -> Result<String, String> {
@@ -74,18 +74,23 @@ pub fn validate_smb_username(name: &str) -> Result<String, String> {
 
 pub fn validate_smb_share_path(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.contains('\n') || trimmed.contains('\r') || trimmed.contains('\0') {
+    if trimmed.is_empty()
+        || trimmed.contains('\n')
+        || trimmed.contains('\r')
+        || trimmed.contains('\0')
+    {
         return Err("SMB share path is invalid".into());
     }
     let p = Path::new(trimmed);
-    if !p.is_absolute()
-        || p.components()
-            .any(|c| matches!(c, Component::ParentDir))
-    {
+    if !p.is_absolute() || p.components().any(|c| matches!(c, Component::ParentDir)) {
         return Err("SMB share path must be an absolute normalized path".into());
     }
     let normalized = trimmed.trim_end_matches('/');
-    let normalized = if normalized.is_empty() { "/" } else { normalized };
+    let normalized = if normalized.is_empty() {
+        "/"
+    } else {
+        normalized
+    };
     if FORBIDDEN_EXACT_PATHS.contains(&normalized)
         || FORBIDDEN_PREFIXES
             .iter()
@@ -161,7 +166,10 @@ pub fn render_smb_rast_conf(shares: &[SmbShareSpec]) -> Result<String, String> {
             if share.guest_ok { "yes" } else { "no" }
         ));
         if !share.valid_users.is_empty() {
-            out.push_str(&format!("   valid users = {}\n", share.valid_users.join(" ")));
+            out.push_str(&format!(
+                "   valid users = {}\n",
+                share.valid_users.join(" ")
+            ));
         }
         out.push_str("   create mask = 0640\n");
         out.push_str("   directory mask = 0750\n");
@@ -218,7 +226,8 @@ pub fn parse_casa_smb_conf(text: &str) -> Vec<CasaSmbSharePreview> {
             return;
         }
         if item.guest_ok {
-            item.warnings.push("allows anonymous guest access (guest ok = yes)".into());
+            item.warnings
+                .push("allows anonymous guest access (guest ok = yes)".into());
         }
         if matches!(item.force_user.as_deref(), Some("root")) {
             item.warnings.push("runs as force user = root".into());
@@ -261,7 +270,10 @@ pub fn parse_casa_smb_conf(text: &str) -> Vec<CasaSmbSharePreview> {
             let val = v.trim();
             match key.as_str() {
                 "path" => cur.path = val.to_string(),
-                "read only" => cur.read_only = matches!(val.to_ascii_lowercase().as_str(), "yes" | "true" | "1"),
+                "read only" => {
+                    cur.read_only =
+                        matches!(val.to_ascii_lowercase().as_str(), "yes" | "true" | "1")
+                }
                 "guest ok" | "public" => {
                     if matches!(val.to_ascii_lowercase().as_str(), "yes" | "true" | "1") {
                         cur.guest_ok = true;

@@ -485,11 +485,8 @@ async fn install_casa_instance(
     ip: &ClientIp,
     spec: InstallSpec,
 ) -> AppResult<Json<Value>> {
-    let plan = template::render_install_plan(
-        &spec.compose_template,
-        &spec.raw_app_id,
-        &spec.overrides,
-    )?;
+    let plan =
+        template::render_install_plan(&spec.compose_template, &spec.raw_app_id, &spec.overrides)?;
     protocol::validate_project_name(&plan.project_name).map_err(AppError::bad_request)?;
     ensure_project_available(state, &plan.project_name, None).await?;
 
@@ -871,16 +868,8 @@ async fn update_instance(
         .filter(|s| !s.is_empty())
         .unwrap_or(&inst.title)
         .to_string();
-    let new_scheme = normalize_scheme(
-        body.webui_scheme
-            .as_deref()
-            .unwrap_or(&inst.webui_scheme),
-    )?;
-    let new_index = normalize_index_path(
-        body.webui_index
-            .as_deref()
-            .unwrap_or(&inst.webui_index),
-    )?;
+    let new_scheme = normalize_scheme(body.webui_scheme.as_deref().unwrap_or(&inst.webui_scheme))?;
+    let new_index = normalize_index_path(body.webui_index.as_deref().unwrap_or(&inst.webui_index))?;
     let new_port = body
         .webui_port
         .map(i64::from)
@@ -1046,12 +1035,11 @@ async fn ensure_project_available(
     project_name: &str,
     ignore_instance_id: Option<&str>,
 ) -> AppResult<()> {
-    let existing: Option<String> = sqlx::query_scalar(
-        "SELECT id FROM casa_app_instances WHERE project_name = ?",
-    )
-    .bind(project_name)
-    .fetch_optional(&state.db)
-    .await?;
+    let existing: Option<String> =
+        sqlx::query_scalar("SELECT id FROM casa_app_instances WHERE project_name = ?")
+            .bind(project_name)
+            .fetch_optional(&state.db)
+            .await?;
     if let Some(id) = existing {
         if ignore_instance_id != Some(id.as_str()) {
             return Err(AppError::Conflict(format!(
@@ -1118,7 +1106,10 @@ fn collect_container_ports(containers: &[Value]) -> Vec<Value> {
             continue;
         };
         for port in ports {
-            let cport = port.get("containerPort").and_then(Value::as_u64).unwrap_or(0);
+            let cport = port
+                .get("containerPort")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
             let hport = port.get("hostPort").and_then(Value::as_u64);
             let proto = port
                 .get("protocol")
@@ -1178,14 +1169,18 @@ fn normalize_scheme(raw: &str) -> AppResult<String> {
     } else if s == "https" {
         Ok("https".to_string())
     } else {
-        Err(AppError::bad_request("webuiScheme must be 'http' or 'https'"))
+        Err(AppError::bad_request(
+            "webuiScheme must be 'http' or 'https'",
+        ))
     }
 }
 
 fn normalize_index_path(raw: &str) -> AppResult<String> {
     let trimmed = raw.trim();
     if trimmed.chars().any(|c| c.is_control()) {
-        return Err(AppError::bad_request("webuiIndex contains invalid characters"));
+        return Err(AppError::bad_request(
+            "webuiIndex contains invalid characters",
+        ));
     }
     if trimmed.is_empty() {
         Ok("/".to_string())
@@ -1202,12 +1197,10 @@ fn safe_remove_casa_appdata(appdata_dir: &str) -> Result<bool, String> {
 
 fn safe_remove_appdata_under(appdata_dir: &str, root: &FsPath) -> Result<bool, String> {
     let path = FsPath::new(appdata_dir);
-    if !path.is_absolute()
-        || path
-            .components()
-            .any(|c| matches!(c, Component::ParentDir))
-    {
-        return Err(format!("refused to remove unsafe appdata path {appdata_dir}"));
+    if !path.is_absolute() || path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(format!(
+            "refused to remove unsafe appdata path {appdata_dir}"
+        ));
     }
     if !path.starts_with(root) || path == root {
         return Err(format!(
@@ -1246,8 +1239,8 @@ fn safe_remove_appdata_under(appdata_dir: &str, root: &FsPath) -> Result<bool, S
             Err(err) => return Err(format!("cannot inspect {}: {err}", cursor.display())),
         }
     }
-    let canon_root = std::fs::canonicalize(root)
-        .map_err(|e| format!("cannot verify AppData root: {e}"))?;
+    let canon_root =
+        std::fs::canonicalize(root).map_err(|e| format!("cannot verify AppData root: {e}"))?;
     let canon_target = std::fs::canonicalize(&cursor)
         .map_err(|e| format!("cannot verify appdata path {appdata_dir}: {e}"))?;
     if !canon_target.starts_with(&canon_root) || canon_target == canon_root {

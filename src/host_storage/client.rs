@@ -262,9 +262,7 @@ impl StorageHelperClient {
         &self,
         expected: protocol::DeviceIdentity,
     ) -> Result<protocol::SmartHealthInfo, HelperError> {
-        let response = self
-            .roundtrip(Request::DiskSmart { expected })
-            .await?;
+        let response = self.roundtrip(Request::DiskSmart { expected }).await?;
         response.smart.ok_or_else(|| {
             HelperError::Protocol("helper answered disk-smart without SMART payload".into())
         })
@@ -272,12 +270,12 @@ impl StorageHelperClient {
 
     pub async fn backup_data(
         &self,
-        output_dir: &str,
+        backup_dir: &str,
         archive_name: &str,
     ) -> Result<protocol::DataBackupInfo, HelperError> {
         let response = self
             .roundtrip(Request::BackupData {
-                output_dir: output_dir.to_string(),
+                backup_dir: backup_dir.to_string(),
                 archive_name: archive_name.to_string(),
             })
             .await?;

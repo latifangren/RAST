@@ -2362,10 +2362,9 @@ pub(crate) async fn load_app_worker_override(
 
 async fn load_all_project_overrides(db: &sqlx::SqlitePool) -> BTreeMap<String, String> {
     let mut map = BTreeMap::new();
-    if let Ok(rows) =
-        sqlx::query("SELECT managed_app_id, project_name FROM casa_app_instances")
-            .fetch_all(db)
-            .await
+    if let Ok(rows) = sqlx::query("SELECT managed_app_id, project_name FROM casa_app_instances")
+        .fetch_all(db)
+        .await
     {
         for row in rows {
             let app_id: String = row.get("managed_app_id");
