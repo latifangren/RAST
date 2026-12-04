@@ -57,6 +57,7 @@ interface AppView {
   path: string;
   entries: number;
   compose?: { filename: string; bytes: number } | null;
+  nativeAdoptionSource?: boolean;
   mapping?: MappingView | null;
   mappingError?: string | null;
   mappingSkipped: boolean;
@@ -717,7 +718,7 @@ class CasaOsApp {
 
   private appRow(app: AppView, imports: ImportView[]): HTMLElement {
     const mappingState = !app.compose
-      ? "no Compose file"
+      ? app.nativeAdoptionSource ? "native CasaOS Compose (adoption only)" : "no Compose file"
       : app.mapping
         ? `${app.mapping.services.length} service(s) mapped`
         : app.mappingSkipped
@@ -747,7 +748,7 @@ class CasaOsApp {
                 "Preview import",
               )
             : h("span", {}, ""),
-          app.compose
+          app.compose || app.nativeAdoptionSource
             ? h("button", {
                 class: "btn btn-sm",
                 type: "button",

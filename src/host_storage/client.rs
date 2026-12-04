@@ -300,7 +300,24 @@ impl StorageHelperClient {
         })
     }
 
+    pub(crate) async fn casaos_adoption_source(
+        &self,
+        app: &str,
+    ) -> Result<Option<protocol::CasaosSource>, HelperError> {
+        let response = self
+            .roundtrip(Request::CasaosAdoptionSource {
+                app: app.to_string(),
+            })
+            .await?;
+        Ok(response.casaos_source)
+    }
+
     async fn roundtrip(&self, request: Request) -> Result<Response, HelperError> {
+        let max_line = if matches!(request, Request::CasaosAdoptionSource { .. }) {
+            protocol::MAX_CASAOS_SOURCE_RESPONSE
+        } else {
+            protocol::MAX_LINE
+        };
         let mut stream = tokio::time::timeout(
             Duration::from_secs(protocol::CONNECT_TIMEOUT_SECS),
             UnixStream::connect(&self.socket),
@@ -328,7 +345,7 @@ impl StorageHelperClient {
         let mut reader = BufReader::new(read);
         let bytes = tokio::time::timeout(
             Duration::from_secs(protocol::RESPONSE_TIMEOUT_SECS),
-            read_line_capped(&mut reader, protocol::MAX_LINE),
+            read_line_capped(&mut reader, max_line),
         )
         .await
         .map_err(|_| HelperError::Timeout)?

@@ -29,6 +29,8 @@
 //! OWNER: teammate `backend-storage`.
 
 pub mod casaos;
+#[cfg(target_os = "linux")]
+mod casaos_source;
 pub mod client;
 #[cfg(target_os = "linux")]
 pub mod daemon;

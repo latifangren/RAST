@@ -144,12 +144,27 @@ pub struct ComposeMapping {
     pub notes: Vec<String>,
 }
 
+/// A UI hint only. The worker performs the authoritative checks before reading.
+pub(crate) fn native_adoption_source(app: &str) -> bool {
+    use super::protocol::{
+        valid_casaos_app_name, CASAOS_INSTALL_ROOT, CASAOS_NATIVE_COMPOSE_FILENAME,
+    };
+    if !valid_casaos_app_name(app) {
+        return false;
+    }
+    let dir = Path::new(CASAOS_INSTALL_ROOT).join(app);
+    std::fs::symlink_metadata(&dir).is_ok_and(|meta| meta.is_dir())
+        && std::fs::symlink_metadata(dir.join(CASAOS_NATIVE_COMPOSE_FILENAME))
+            .is_ok_and(|meta| meta.is_file())
+}
+
 /// One CasaOS application in the report, with its mapping (when available).
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CasaAppReport {
     #[serde(flatten)]
     pub app: CasaAppDir,
+    pub native_adoption_source: bool,
     pub mapping: Option<ComposeMapping>,
     pub mapping_error: Option<String>,
     pub mapping_skipped: bool,
@@ -732,6 +747,7 @@ pub async fn build_report(
     for (index, app) in scanned.iter().enumerate() {
         let mut report = CasaAppReport {
             app: app.clone(),
+            native_adoption_source: native_adoption_source(&app.name),
             mapping: None,
             mapping_error: None,
             mapping_skipped: false,
@@ -784,6 +800,7 @@ pub async fn build_report(
                 for rest in scanned.iter().skip(index + 1) {
                     apps.push(CasaAppReport {
                         app: rest.clone(),
+                        native_adoption_source: native_adoption_source(&rest.name),
                         mapping: None,
                         mapping_error: Some("docker worker unavailable".to_string()),
                         mapping_skipped: true,
@@ -1566,6 +1583,7 @@ mod tests {
                 entries: 3,
                 compose: None,
             },
+            native_adoption_source: false,
             mapping: None,
             mapping_error: None,
             mapping_skipped: true,

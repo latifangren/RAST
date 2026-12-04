@@ -14,6 +14,10 @@ use crate::{
     casaos_store::{self, template},
     docker::{compose, protocol},
     error::{AppError, AppResult},
+    host_storage::{
+        client::{HelperError, StorageHelperClient},
+        protocol as storage,
+    },
     state::AppState,
 };
 
@@ -35,13 +39,7 @@ fn read_adoption_source(
             unix::fs::OpenOptionsExt,
         },
     };
-    if app.is_empty()
-        || app.len() > 128
-        || app.starts_with('.')
-        || !app
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
-    {
+    if !storage::valid_casaos_app_name(app) {
         return Err(AppError::bad_request("invalid CasaOS application name"));
     }
     let open_child = |dir: &File, name: &str, flags| -> io::Result<File> {
@@ -117,12 +115,40 @@ async fn load_adoption(
     template::AdoptionMetadata,
     std::path::PathBuf,
 )> {
-    let (compose, dotenv, compose_path) = read_adoption_source(root, app)?;
+    let (compose, dotenv, compose_path, native) = match read_adoption_source(root, app) {
+        Ok((compose, dotenv, path)) => (compose, dotenv, path, false),
+        Err(AppError::NotFound(_))
+            if root == FsPath::new(protocol::CASAOS_APPDATA_ROOT)
+                && crate::host_storage::casaos::native_adoption_source(app) =>
+        {
+            let source = StorageHelperClient::default()
+                .casaos_adoption_source(app)
+                .await
+                .map_err(|error| match error {
+                    HelperError::Failed { code, .. } if code == "invalid" => {
+                        AppError::bad_request("cannot safely read native CasaOS configuration")
+                    }
+                    _ => AppError::unavailable(
+                        "native CasaOS adoption requires the RAST storage helper",
+                    ),
+                })?
+                .ok_or(AppError::NotFound("CasaOS Compose file not found"))?;
+            let path = FsPath::new(storage::CASAOS_INSTALL_ROOT)
+                .join(app)
+                .join(storage::CASAOS_NATIVE_COMPOSE_FILENAME);
+            (source.compose, source.dotenv, path, true)
+        }
+        Err(error) => return Err(error),
+    };
     let dir = compose_path
         .parent()
         .ok_or_else(|| AppError::bad_request("invalid CasaOS directory"))?;
     // Approval is checked separately on POST; GET must show the requirements.
-    let plan = template::prepare_adoption(&compose, &dotenv, dir, true)?;
+    let mut plan = template::prepare_adoption(&compose, &dotenv, dir, true)?;
+    if native {
+        // Relative binds resolve next to Compose. AppData is the separate data path.
+        plan.appdata_dir = root.join(app).to_string_lossy().into_owned();
+    }
     let metadata = template::adoption_metadata(&compose)?;
     let catalog =
         casaos_store::find_catalog_match(&state.db, &[app.to_string(), plan.project_name.clone()])

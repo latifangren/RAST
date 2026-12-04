@@ -1,9 +1,9 @@
 # Uji registrasi dan detach CasaOS di staging
 
-**Draf: belum dijalankan dengan CasaOS nyata.** Ini prosedur untuk gate runtime
-[Phase 5](RAST-CASAOS-REPLACEMENT-PLAN.md), bukan bukti lulus atau izin cutover.
-Uji ini tidak mencakup handover lifecycle, rollback setelah handover, atau
-penghapusan CasaOS.
+**Gate adopsi dan detach lulus untuk satu aplikasi dummy di VM CasaOS nyata.**
+Hasil di bawah berlaku untuk alur API tersebut, bukan untuk seluruh
+[Phase 5](RAST-CASAOS-REPLACEMENT-PLAN.md) dan bukan izin cutover. Uji ini tidak
+mencakup handover lifecycle, rollback setelah handover, atau penghapusan CasaOS.
 
 ## Prasyarat
 
@@ -13,7 +13,10 @@ penghapusan CasaOS.
   Docker context, atau shared folder yang menunjuk ke host aktif.
 - Jalankan CasaOS asli di VM. Catat versi CasaOS, `docker version`, dan
   `docker compose version`. Gunakan biner RAST kandidat yang sama untuk server
-  dan worker. Catat SHA-256 binernya dan sumber build. Jalankan hanya di VM,
+  dan worker. Untuk layout bawaan CasaOS (`/var/lib/casaos/apps`), jalankan
+  juga storage helper RAST di VM dengan biner kandidat yang sama. Helper perlu
+  membaca file Compose milik root; jangan ubah izin file untuk meluluskan uji.
+  Catat SHA-256 binernya dan sumber build. Jalankan hanya di VM,
   misalnya lewat [`scripts/run-local.sh`](../scripts/run-local.sh) dengan
   direktori data baru. Jika perlu akses browser dari luar VM, gunakan SSH tunnel
   alih-alih membuka port RAST ke publik.
@@ -67,3 +70,27 @@ Detach membatalkan registrasi RAST, bukan rollback lifecycle. Jika uji menyimpan
 biarkan VM dan bukti apa adanya untuk diagnosis. Setelah bukti disimpan,
 VM staging boleh dibuang; jangan menyalin database, konfigurasi, atau `.env`
 staging kembali ke PC aktif.
+
+## Hasil staging — 4 Desember 2026
+
+Uji API dijalankan di VM KVM terisolasi dengan CasaOS `v0.4.15`, Docker
+`29.1.3`, dan Compose `2.40.3`. Kandidat RAST dibangun dari `cb3f187` dengan
+patch dukungan lokasi Compose bawaan CasaOS. SHA-256 biner:
+`cff5ae03439795fd8464fba2b8d18536bddad4c853e0bdf8d3016311230a4206`.
+
+- CasaOS memasang `phase5dummy` dengan Compose di
+  `/var/lib/casaos/apps/phase5dummy/docker-compose.yml` dan data di
+  `/DATA/AppData/phase5dummy/data`. Akun server RAST dan worker tidak dapat
+  membaca Compose asli secara langsung; storage helper membacanya tanpa
+  perubahan izin.
+- Inventaris menandai sumber native. Preview memberi HTTP `200` dan
+  memverifikasi satu container. Registrasi muncul di Store tanpa antrean
+  deployment. Detach menghapus registrasi dan salinan staging tanpa peringatan.
+- ID, status berjalan, waktu mulai/berhenti, hitungan restart, mount, label
+  container, serta SHA-256 Compose dan sentinel sama pada ketiga snapshot.
+  Dummy ini tidak memakai `.env`.
+- Salinan Compose yang valid tetapi tidak sesuai label Docker ditolak dengan
+  HTTP `409` di preview dan registrasi. Snapshot tetap sama.
+
+Alur browser, tampilan mount di Host Files, dan aplikasi nyata pengguna belum
+tercakup. Tidak ada deploy atau restart RAST maupun Docker di PC aktif.
