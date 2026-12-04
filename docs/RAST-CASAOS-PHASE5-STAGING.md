@@ -819,3 +819,88 @@ langkah rollback; restore aplikasi harus diuji di target terisolasi.
 Adopsi/import/handover host, perubahan Samba/mount/restart policy, reboot,
 cutover, dan penghapusan CasaOS memerlukan persetujuan perubahan tersendiri.
 Tidak ada langkah tersebut yang dijalankan dalam sesi persiapan ini.
+
+## Validasi live read-only: terblokir autentikasi — 5 Desember 2026
+
+**BLOCKED: GET ke listener RAST live mengembalikan 401, bukan laporan CasaOS.**
+Perbandingan report dengan mount `/DATA`, isi AppData, dan container berjalan
+belum dapat dilakukan. Item validasi live read-only pada
+[checklist Phase 5](RAST-CASAOS-REPLACEMENT-PLAN.md#phase-5--adopsi--migrasi-live-container-mount--share-dari-casaos)
+tetap **belum dicentang**. Tidak ada validasi atau uji migrasi live yang
+boleh disimpulkan lulus dari percobaan ini.
+
+### Identitas target dan respons yang diamati
+
+Pemeriksaan read-only dilakukan **5 Desember 2026 sekitar 00:27 WIB**, pada
+branch `fix/casaos-native-adoption`, HEAD `591fbfe`. `systemctl show`
+dan pemetaan socket TCP menggunakan `sudo -n ss -lntp` menunjukkan:
+
+| Pemeriksaan | Hasil |
+|---|---|
+| Unit RAST | `rast.service`, `active/running`, PID `1256` |
+| Executable/proses | `/usr/local/bin/rast serve`; `/proc/1256/exe` menunjuk ke `/usr/local/bin/rast` |
+| Waktu mulai RAST | 2 Desember 2026, 09:45:37 WIB |
+| Listener milik PID RAST | **`192.168.100.40:8720`**, bukan `127.0.0.1:7777` |
+| Konfigurasi proses | `RAST_CONFIG=/etc/rast/rast.toml`; nilai rahasia environment tidak ditampilkan |
+| Pemilik listener `*:7777` | Proses **`mihombreng`**, PID `1065`, bukan RAST |
+
+Satu permintaan GET tanpa cookie atau header autentikasi dikirim langsung ke
+listener RAST; proxy dilewati (`--noproxy '*'`), dengan timeout 10 detik,
+tanpa mengikuti redirect atau melakukan login. `curl` selesai tanpa error
+transport; alamat remote terkonfirmasi `192.168.100.40:8720`.
+
+```text
+GET http://192.168.100.40:8720/api/admin/storage/casaos
+HTTP/1.1 401 Unauthorized
+content-type: application/json
+cache-control: no-store
+
+{"error":{"code":"unauthorized","message":"authentication required"}}
+```
+
+Header HTTP `Date` adalah `Fri, 04 Dec 2026 17:27:59 GMT`, yaitu
+**5 Desember 2026, 00:27:59 WIB**. Respons tidak memuat inventaris CasaOS.
+Status 401 saja tidak membuktikan handler report tersedia pada build live;
+keberadaan dan hasil handler tetap harus diperiksa dengan akses admin yang sah.
+
+### Ketidakcocokan dan cakupan yang belum terverifikasi
+
+- **Alamat audit historis tidak sesuai proses RAST.** Hasil 404 dari
+  `127.0.0.1:7777` pada [baseline 3 Desember](RAST-CASAOS-PHASE5-LIVE-BASELINE.md)
+  tidak dapat dipakai sebagai bukti bahwa route tidak tersedia pada RAST live.
+  Pemetaan listener saat ini menunjukkan port tersebut milik proses lain;
+  identitas proses pada saat baseline historis tidak dibuktikan ulang.
+  Tidak ada dasar dari hasil ini untuk langsung mengganti build/deploy RAST.
+- **Report dibanding host: belum tersedia.** Respons 401 tidak mempunyai data
+  mount `/DATA`, direktori AppData, atau pemetaan container, sehingga tidak ada
+  kecocokan maupun selisih inventaris API yang dapat dinilai.
+- Setelah hambatan autentikasi ditemukan, pekerjaan dihentikan sebelum
+  inventaris ulang `/DATA` atau Docker. Snapshot dan backup **4 Desember 2026**
+  tetap bukti persiapan sebelumnya, bukan bukti kondisi host pada percobaan ini.
+- Tidak ada akses ke cookie/session store, penggunaan token atau password,
+  bypass autentikasi, POST login, pembuatan sesi, adopsi/import/handover,
+  deploy, restart/reload layanan, perubahan mount, atau lifecycle container.
+  Tidak ada penulisan ke `/DATA` maupun konfigurasi host. Hanya dua dokumen
+  hasil/checklist yang diubah untuk mencatat blocker; belum di-commit/push
+  karena syarat validasi selesai dan terverifikasi belum terpenuhi.
+
+### Yang diperlukan untuk melanjutkan
+
+1. Sediakan **hasil JSON sukses dari GET yang dijalankan melalui sesi admin
+   RAST yang sah** pada URL di atas, atau mekanisme akses admin yang telah
+   disetujui dan dapat digunakan khusus untuk GET tersebut. Jangan menaruh
+   cookie, token, password, atau nilai environment rahasia di dokumen/Git.
+2. Jika mekanisme tersebut membutuhkan POST login/pembuatan sesi atau
+   perubahan kredensial, diperlukan **persetujuan eksplisit di luar scope
+   read-only saat ini** sebelum menjalankannya. Kredensial tidak akan diambil
+   dari browser atau database host untuk melewati hambatan ini.
+3. Setelah report terautentikasi tersedia, ambil inventaris host baru dalam
+   sesi yang sama, bandingkan mount `/DATA`, seluruh direktori AppData yang
+   dilaporkan, dan ID/nama/status/mount/port container; catat selisih sebelum
+   memutuskan apakah item validasi dapat ditutup. Untuk JSON yang disediakan
+   terpisah, catat waktu pengambilan dan jangan mengklaim keserempakan tanpa
+   bukti timestamp yang sesuai.
+
+**Belum ada kebutuhan maintenance window yang terbukti dari respons 401.**
+Jangan restart/deploy layanan, mereset akun, mengubah konfigurasi, atau
+menjalankan migrasi untuk mencoba mengatasi autentikasi dalam sesi ini.
