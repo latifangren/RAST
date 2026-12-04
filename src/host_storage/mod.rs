@@ -29,6 +29,7 @@
 //! OWNER: teammate `backend-storage`.
 
 pub mod casaos;
+pub(crate) mod casaos_mapping;
 #[cfg(target_os = "linux")]
 mod casaos_source;
 pub mod client;

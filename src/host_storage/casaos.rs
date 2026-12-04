@@ -505,8 +505,12 @@ pub fn map_compose(normalized: &Value, app_dir: &Path) -> ComposeMapping {
 /// (`{target, published, protocol}`) or short string form (`"8080:80"`).
 fn parse_port(value: &Value) -> Option<HostPort> {
     if let Some(port) = value.as_object() {
-        let container = port.get("target").and_then(Value::as_u64)? as u16;
-        let host = port.get("published").and_then(Value::as_u64)? as u16;
+        let port_number = |value: &Value| match value {
+            Value::String(text) => text.parse::<u16>().ok(),
+            _ => u16::try_from(value.as_u64()?).ok(),
+        };
+        let container = port.get("target").and_then(port_number)?;
+        let host = port.get("published").and_then(port_number)?;
         let protocol = port
             .get("protocol")
             .and_then(Value::as_str)
@@ -523,24 +527,36 @@ fn parse_port(value: &Value) -> Option<HostPort> {
 }
 
 /// Short port syntax: `[host:]container[/protocol]`, with an optional
-/// bind IP (`127.0.0.1:8080:80`) that is ignored for conflict purposes.
+/// bind IP (`127.0.0.1:8080:80`, `[::]:8080:80`) that is ignored for conflict purposes.
 fn parse_port_string(text: &str) -> Option<HostPort> {
     let (mapping, protocol) = match text.split_once('/') {
         Some((mapping, protocol)) => (mapping, protocol.to_string()),
         None => (text, "tcp".to_string()),
     };
-    let parts: Vec<&str> = mapping.split(':').collect();
-    let (host, container) = match parts.as_slice() {
-        [container] => (None, container.parse::<u16>().ok()?),
-        [host, container] => (
-            Some(host.parse::<u16>().ok()?),
-            container.parse::<u16>().ok()?,
-        ),
-        [_, host, container] => (
-            Some(host.parse::<u16>().ok()?),
-            container.parse::<u16>().ok()?,
-        ),
-        _ => return None,
+    let (host, container) = if mapping.starts_with('[') {
+        let bracket_end = mapping.find(']')?;
+        let rest = mapping.get(bracket_end + 1..)?.strip_prefix(':')?;
+        match rest.split_once(':') {
+            Some((host_str, container_str)) => (
+                Some(host_str.parse::<u16>().ok()?),
+                container_str.parse::<u16>().ok()?,
+            ),
+            None => (None, rest.parse::<u16>().ok()?),
+        }
+    } else {
+        let parts: Vec<&str> = mapping.split(':').collect();
+        match parts.as_slice() {
+            [container] => (None, container.parse::<u16>().ok()?),
+            [host, container] => (
+                Some(host.parse::<u16>().ok()?),
+                container.parse::<u16>().ok()?,
+            ),
+            [_, host, container] => (
+                Some(host.parse::<u16>().ok()?),
+                container.parse::<u16>().ok()?,
+            ),
+            _ => return None,
+        }
     };
     // A container-only port publishes nothing on the host.
     let host = host?;
@@ -768,6 +784,37 @@ pub async fn build_report(
             mapping_skipped: false,
         };
         let Some(compose) = &app.compose else {
+            if report.native_adoption_source {
+                if mapped >= MAX_MAPPING_APPS {
+                    report.mapping_skipped = true;
+                } else {
+                    mapped += 1;
+                    match super::casaos_mapping::native_mapping(
+                        &super::client::StorageHelperClient::default(),
+                        &app.name,
+                    )
+                    .await
+                    {
+                        Ok(Some(mapping)) => {
+                            for service in &mapping.services {
+                                for port in &service.ports {
+                                    claims.push((
+                                        format!("{}/{}", app.name, service.name),
+                                        port.host,
+                                        port.protocol.clone(),
+                                    ));
+                                }
+                            }
+                            report.mapping = Some(mapping);
+                        }
+                        Ok(None) => {
+                            report.mapping_error =
+                                Some("native CasaOS source is unavailable".into());
+                        }
+                        Err(error) => report.mapping_error = Some(error.to_string()),
+                    }
+                }
+            }
             apps.push(report);
             continue;
         };
@@ -1304,6 +1351,108 @@ mod tests {
     }
 
     #[test]
+    fn mapping_normalized_ports_accept_numbers_and_strings() {
+        let normalized = json!({
+            "services": {
+                "web": {
+                    "image": "nginx:latest",
+                    "ports": [
+                        {"target": 80, "published": 8080},
+                        {"mode": "ingress", "target": 80, "published": "18730", "protocol": "tcp"},
+                        {"target": "53", "published": 1053, "protocol": "udp"},
+                        "127.0.0.1:8443:443"
+                    ]
+                }
+            }
+        });
+        let mapping = map_compose(&normalized, &app_dir());
+        assert_eq!(mapping.services.len(), 1);
+        let ports = &mapping.services[0].ports;
+        assert_eq!(
+            ports,
+            &vec![
+                HostPort {
+                    host: 8080,
+                    container: 80,
+                    protocol: "tcp".into(),
+                },
+                HostPort {
+                    host: 18730,
+                    container: 80,
+                    protocol: "tcp".into(),
+                },
+                HostPort {
+                    host: 1053,
+                    container: 53,
+                    protocol: "udp".into(),
+                },
+                HostPort {
+                    host: 8443,
+                    container: 443,
+                    protocol: "tcp".into(),
+                },
+            ]
+        );
+        let claims: Vec<_> = ports
+            .iter()
+            .map(|port| ("web".to_string(), port.host, port.protocol.clone()))
+            .collect();
+        let conflicts = find_port_conflicts(&claims, 18730);
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(conflicts[0].host_port, 18730);
+        assert_eq!(conflicts[0].protocol, "tcp");
+        assert_eq!(conflicts[0].users, vec!["RAST (bind)", "web"]);
+    }
+
+    #[test]
+    fn normalized_port_numbers_are_checked() {
+        // Preserve the existing u16 domain, including zero, without wrapping.
+        let boundaries = [
+            (json!(0), 0),
+            (json!("0"), 0),
+            (json!(65535), 65535),
+            (json!("65535"), 65535),
+        ];
+        for (target, expected_container) in &boundaries {
+            for (published, expected_host) in &boundaries {
+                let port = parse_port(&json!({"target": target, "published": published}))
+                    .expect("u16 boundary ports should parse");
+                assert_eq!(port.container, *expected_container);
+                assert_eq!(port.host, *expected_host);
+                assert_eq!(port.protocol, "tcp");
+            }
+        }
+        let invalid = [
+            json!(-1),
+            json!(65536),
+            json!(u64::MAX),
+            json!(80.5),
+            json!(null),
+            json!(true),
+            json!([]),
+            json!({}),
+            json!(""),
+            json!("-1"),
+            json!("65536"),
+            json!("18446744073709551615"),
+            json!("18730-18731"),
+            json!("not-a-port"),
+        ];
+        for value in invalid {
+            assert!(
+                parse_port(&json!({"target": value, "published": 18730})).is_none(),
+                "invalid target accepted: {value}"
+            );
+            assert!(
+                parse_port(&json!({"target": 80, "published": value})).is_none(),
+                "invalid published port accepted: {value}"
+            );
+        }
+        assert!(parse_port(&json!({"target": 80})).is_none());
+        assert!(parse_port(&json!({"published": "18730"})).is_none());
+    }
+
+    #[test]
     fn port_string_forms_parse() {
         assert_eq!(
             parse_port_string("8080:80"),
@@ -1321,9 +1470,94 @@ mod tests {
                 protocol: "udp".into()
             })
         );
+        assert_eq!(
+            parse_port_string("[::]:8080:80"),
+            Some(HostPort {
+                host: 8080,
+                container: 80,
+                protocol: "tcp".into()
+            })
+        );
+        assert_eq!(
+            parse_port_string("[::]:8080:80/udp"),
+            Some(HostPort {
+                host: 8080,
+                container: 80,
+                protocol: "udp".into()
+            })
+        );
+        assert_eq!(
+            parse_port_string("[::1]:9090:90"),
+            Some(HostPort {
+                host: 9090,
+                container: 90,
+                protocol: "tcp".into()
+            })
+        );
+        assert_eq!(
+            parse_port_string("[2001:db8::1]:7000:70"),
+            Some(HostPort {
+                host: 7000,
+                container: 70,
+                protocol: "tcp".into()
+            })
+        );
         // Container-only: nothing is published on the host.
         assert_eq!(parse_port_string("80"), None);
+        assert_eq!(parse_port_string("[::]:80"), None);
         assert_eq!(parse_port_string("not-a-port"), None);
+        assert_eq!(parse_port_string("[::]:not-a-port:80"), None);
+        assert_eq!(parse_port_string("[::]:8080:not-a-port"), None);
+        assert_eq!(parse_port_string("[::]:8080:80:extra"), None);
+    }
+
+    #[test]
+    fn mapping_ipv6_bracketed_ports_detect_conflicts() {
+        let compose = json!({
+            "services": {
+                "web": {
+                    "image": "nginx:alpine",
+                    "ports": [
+                        "[::]:18730:80",
+                        "[::1]:5353:53/udp"
+                    ]
+                }
+            }
+        });
+        let dir = Path::new("/var/lib/casaos/apps/native-app");
+        let mapping = map_compose(&compose, dir);
+        assert_eq!(mapping.services.len(), 1);
+        let ports = &mapping.services[0].ports;
+        assert_eq!(
+            ports,
+            &vec![
+                HostPort {
+                    host: 18730,
+                    container: 80,
+                    protocol: "tcp".into(),
+                },
+                HostPort {
+                    host: 5353,
+                    container: 53,
+                    protocol: "udp".into(),
+                },
+            ]
+        );
+        let claims: Vec<_> = ports
+            .iter()
+            .map(|port| {
+                (
+                    "native-app/web".to_string(),
+                    port.host,
+                    port.protocol.clone(),
+                )
+            })
+            .collect();
+        let conflicts = find_port_conflicts(&claims, 18730);
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(conflicts[0].host_port, 18730);
+        assert_eq!(conflicts[0].protocol, "tcp");
+        assert_eq!(conflicts[0].users, vec!["RAST (bind)", "native-app/web"]);
     }
 
     #[test]

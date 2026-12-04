@@ -1521,19 +1521,35 @@ fn valid_casa_app_name(name: &str) -> bool {
         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
 }
 
-/// Shared by the preview and the import: find the app in AppData and map
-/// its Compose file through the Docker worker. Read-only; nothing is
-/// started.
+/// Shared read-only mapping for preview/import/adopt, including root-private
+/// native CasaOS sources read through the storage helper. Nothing is started.
 async fn load_casa_mapping(state: &AppState, app: &str) -> AppResult<casaos::ComposeMapping> {
+    load_casa_mapping_at(
+        state,
+        std::path::Path::new(casaos::APPDATA_DIR),
+        &StorageHelperClient::default(),
+        app,
+    )
+    .await
+}
+
+async fn load_casa_mapping_at(
+    state: &AppState,
+    root: &std::path::Path,
+    helper: &StorageHelperClient,
+    app: &str,
+) -> AppResult<casaos::ComposeMapping> {
     if !valid_casa_app_name(app) {
         return Err(AppError::bad_request("invalid CasaOS application name"));
     }
-    let scan = casaos::scan_appdata();
+    let scan = casaos::scan_appdata_at(root);
     let Some(found) = scan.apps.iter().find(|entry| entry.name == app) else {
         return Err(AppError::NotFound("CasaOS application not found"));
     };
     let Some(compose) = &found.compose else {
-        return Err(AppError::NotFound("CasaOS application has no Compose file"));
+        return crate::host_storage::casaos_mapping::native_mapping(helper, app)
+            .await?
+            .ok_or(AppError::NotFound("CasaOS application has no Compose file"));
     };
     let compose_path = std::path::Path::new(&found.path).join(&compose.filename);
     let normalized = state
@@ -1967,6 +1983,16 @@ fn app_port_conflicts(report: &casaos::CasaOsReport, app: &str) -> Vec<casaos::P
         .collect()
 }
 
+/// Missing mappings must not turn an unreadable native peer into "no conflict".
+fn handover_mapping_complete(apps: &[casaos::CasaAppReport], app: &str) -> bool {
+    apps.iter()
+        .any(|entry| entry.app.name == app && entry.mapping.is_some())
+        && apps.iter().all(|entry| {
+            (entry.app.compose.is_none() && !entry.native_adoption_source)
+                || entry.mapping.is_some()
+        })
+}
+
 /// POST /api/admin/storage/casaos/imports/{id}/handover-autostart — record
 /// that the autostart decision for one imported app moved from CasaOS to
 /// RAST. Needs `confirm: true`, and refuses while the app's ports
@@ -1994,6 +2020,11 @@ async fn handover_autostart(
     }
     let managed = managed_mount_points(&state.db).await?;
     let report = casaos::build_report(&state.config, &state.docker, &managed).await;
+    if !handover_mapping_complete(&report.apps, &import.app) {
+        return Err(AppError::unavailable(
+            "cannot verify autostart port conflicts while CasaOS source mappings are unavailable",
+        ));
+    }
     let conflicts = app_port_conflicts(&report, &import.app);
     if !conflicts.is_empty() {
         let ports: Vec<String> = conflicts
@@ -2823,6 +2854,119 @@ mod tests {
     use super::*;
     use crate::auth::{AuthUser, Role};
     use crate::config::{Config, FileConfig};
+
+    #[tokio::test]
+    async fn casaos_native_metadata_mapping_without_worker_or_source_writes() {
+        use crate::host_storage::protocol::CasaosSource;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("appdata");
+        std::fs::create_dir_all(root.join("native-test/data")).unwrap();
+        let cfg = Config::from_parts(
+            None,
+            FileConfig {
+                data_dir: Some(dir.path().join("rast-data")),
+                storage_dir: Some(dir.path().join("rast-storage")),
+                docker_enabled: Some(false),
+                packages_check_interval_minutes: Some(0),
+                ..Default::default()
+            },
+            |_| None,
+        )
+        .unwrap();
+        let state = AppState::new(cfg).await.unwrap();
+        let source = CasaosSource {
+            compose: "name: native-test\nservices:\n  web:\n    image: busybox:1.37.0\n    ports: [\"18730:80\"]\n    volumes: [\"/DATA/AppData/native-test/data:/aux:ro\"]\n    environment:\n      PASSWORD: ${PASSWORD}\n".into(),
+            dotenv: "PASSWORD=synthetic-secret-never-export\n".into(),
+        };
+        let mapping =
+            crate::host_storage::casaos_mapping::map_native_source("native-test", &source).unwrap();
+        assert_eq!(mapping.app, "native-test");
+        assert_eq!(
+            mapping.compose_path,
+            "/var/lib/casaos/apps/native-test/docker-compose.yml"
+        );
+        assert_eq!(mapping.services[0].ports[0].host, 18730);
+        assert_eq!(mapping.services[0].environment, ["PASSWORD"]);
+        assert_eq!(
+            mapping.services[0].volumes[0].source,
+            "/DATA/AppData/native-test/data"
+        );
+        let mapped = serde_json::to_value(&mapping).unwrap();
+        assert!(!mapped.to_string().contains("synthetic-secret-never-export"));
+        let imported = casaos::import_casa_app(
+            &state.db,
+            "native-test",
+            "native-test",
+            &mapping.compose_path,
+            &mapped,
+            "admin",
+        )
+        .await
+        .unwrap();
+        assert_eq!(imported.autostart_state, "casaos");
+        assert!(!root.join("native-test/compose.yaml").exists());
+        assert!(!root.join("native-test/docker-compose.yml").exists());
+        let jobs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM jobs")
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+        let apps: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM apps")
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+        assert_eq!((jobs, apps), (0, 0));
+    }
+
+    #[test]
+    fn casaos_native_mapping_refuses_unsafe_or_unresolved_sources_without_leaking_them() {
+        use crate::host_storage::{casaos_mapping::map_native_source, protocol::CasaosSource};
+        let source = CasaosSource {
+            compose: "name: native-test\nservices:\n  web:\n    image: busybox:1.37.0\n    ports: [\"${PORT}:80\"]\n".into(),
+            dotenv: "PORT=18730\nPASSWORD=synthetic-secret-never-export\n".into(),
+        };
+        for app in ["native-test", "../outside"] {
+            let error = map_native_source(app, &source).unwrap_err();
+            assert!(matches!(error, AppError::BadRequest(_)));
+            assert!(!error.to_string().contains("synthetic-secret-never-export"));
+        }
+    }
+
+    #[test]
+    fn casaos_handover_requires_complete_native_and_peer_mappings() {
+        let entry = |name: &str, mapped: bool, native: bool| casaos::CasaAppReport {
+            app: casaos::CasaAppDir {
+                name: name.into(),
+                path: format!("/DATA/AppData/{name}"),
+                entries: 0,
+                compose: None,
+            },
+            native_adoption_source: native,
+            mapping: mapped.then(|| {
+                casaos::map_compose(
+                    &json!({"services": {"web": {"image": "busybox:1.37.0"}}}),
+                    std::path::Path::new("/DATA/AppData").join(name).as_path(),
+                )
+            }),
+            mapping_error: None,
+            mapping_skipped: false,
+        };
+        assert!(handover_mapping_complete(
+            &[entry("app", true, true), entry("data-only", false, false)],
+            "app"
+        ));
+        assert!(!handover_mapping_complete(
+            &[entry("app", false, true)],
+            "app"
+        ));
+        assert!(!handover_mapping_complete(
+            &[entry("app", true, true), entry("peer", false, true)],
+            "app"
+        ));
+        assert!(!handover_mapping_complete(
+            &[entry("app", true, true)],
+            "missing"
+        ));
+    }
 
     #[tokio::test]
     async fn casaos_smb_import_stages_least_privilege_share_without_touching_casa_conf() {

@@ -293,11 +293,29 @@ fn casa_descriptions(service: &Value, section: &str, key_field: &str) -> BTreeMa
 fn parse_port_entry(entry: &Value) -> Option<(String, String, String)> {
     match entry {
         Value::String(s) => {
-            // Formats: "8080:80/tcp", "8080:80", "127.0.0.1:8080:80/tcp", "80"
+            // Formats: "8080:80/tcp", "8080:80", "127.0.0.1:8080:80/tcp", "[::]:8080:80", "80"
             let (base, proto) = match s.rsplit_once('/') {
                 Some((b, p)) => (b, p.to_ascii_lowercase()),
                 None => (s.as_str(), "tcp".to_string()),
             };
+            if base.starts_with('[') {
+                let bracket_end = base.find(']')?;
+                let rest = base.get(bracket_end + 1..)?.strip_prefix(':')?;
+                let parts: Vec<&str> = rest.split(':').collect();
+                return match parts.len() {
+                    1 => Some((
+                        parts[0].trim().to_string(),
+                        parts[0].trim().to_string(),
+                        proto,
+                    )),
+                    2 => Some((
+                        parts[0].trim().to_string(),
+                        parts[1].trim().to_string(),
+                        proto,
+                    )),
+                    _ => None,
+                };
+            }
             let parts: Vec<&str> = base.split(':').collect();
             match parts.len() {
                 1 => Some((
@@ -559,6 +577,10 @@ pub fn extract_install_schema(compose_yaml: &str, raw_app_id: &str) -> AppResult
                         protocol,
                         description,
                     });
+                } else {
+                    unsupported_reasons.push(format!(
+                        "service '{svc_name}' has an unsupported port specification: {p}"
+                    ));
                 }
             }
         }
@@ -1580,5 +1602,44 @@ services:
         assert_eq!(conflicts[2].port, 53);
         assert_eq!(conflicts[2].owner, "adguard");
         assert_eq!(conflicts[2].protocol, "udp");
+    }
+
+    #[test]
+    fn parses_bracketed_ipv6_ports_and_rejects_malformed() {
+        assert_eq!(
+            parse_port_entry(&Value::String("[::]:8080:80".into())),
+            Some(("8080".into(), "80".into(), "tcp".into()))
+        );
+        assert_eq!(
+            parse_port_entry(&Value::String("[::]:8080:80/udp".into())),
+            Some(("8080".into(), "80".into(), "udp".into()))
+        );
+        assert_eq!(
+            parse_port_entry(&Value::String("[::1]:9090:90".into())),
+            Some(("9090".into(), "90".into(), "tcp".into()))
+        );
+        assert_eq!(
+            parse_port_entry(&Value::String("[2001:db8::1]:7000:70".into())),
+            Some(("7000".into(), "70".into(), "tcp".into()))
+        );
+
+        let yaml = r#"
+name: bad-port
+services:
+  web:
+    image: nginx:alpine
+    ports:
+      - "[::]:8080:80:too:many"
+"#;
+        let schema = extract_install_schema(yaml, "bad-port").unwrap();
+        assert_eq!(
+            schema.compatibility.status,
+            CompatibilityStatus::Unsupported
+        );
+        assert!(schema
+            .compatibility
+            .reasons
+            .iter()
+            .any(|r| r.contains("unsupported port specification")));
     }
 }

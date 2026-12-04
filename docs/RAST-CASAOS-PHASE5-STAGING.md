@@ -6,8 +6,12 @@ fixture boot khusus VM; remount otomatis oleh RAST dan adopsi mount dengan
 provenance CasaOS nyata belum terbukti.**
 Uji aplikasi memakai aplikasi dummy di VM CasaOS nyata. Hasil tersebut berlaku
 untuk alur API aplikasi, bukan untuk seluruh
-[Phase 5](RAST-CASAOS-REPLACEMENT-PLAN.md) dan bukan izin cutover. Uji ini tidak
-mencakup handover lifecycle, rollback setelah handover, atau penghapusan CasaOS.
+[Phase 5](RAST-CASAOS-REPLACEMENT-PLAN.md) dan bukan izin cutover.
+[Uji handover autostart dan rollback](#hasil-handover-autostart-dan-rollback--4-desember-2026)
+membuktikan transisi metadata yang reversibel pada fixture AppData, tetapi gate
+keseluruhan **gagal**: konflik port tidak ditolak dan impor metadata layout
+native CasaOS mengembalikan 404. Handover lifecycle nyata, autostart saat boot,
+dan penghapusan CasaOS tetap belum terbukti.
 
 ## Prasyarat
 
@@ -405,3 +409,253 @@ rollback lifecycle, dan cutover. Uji ini tidak menutup checklist Phase 5 live
 host atau memberi izin menghapus CasaOS. Untuk mengulang reboot yang sama,
 fixture mount guest harus tersedia sebelum RAST; tanpa prasyarat itu hasil
 reboot ini tidak berlaku.
+
+## Hasil handover autostart dan rollback — 4 Desember 2026
+
+**Gate keseluruhan gagal.** Konfirmasi eksplisit, transisi per app, persistensi
+setelah restart proses RAST, dan rollback metadata lulus pada fixture AppData.
+Namun konflik port dengan bind RAST maupun app lain mendapat HTTP 200, bukan
+409. App CasaOS dengan Compose native tidak dapat diimpor lewat endpoint
+metadata. Ini kegagalan kandidat yang direproduksi di VM, bukan keterbatasan
+jumlah turn atau blokir infrastruktur. Checklist autostart Phase 5 tetap terbuka.
+
+### Lingkungan dan cakupan
+
+- Target hanya VM KVM `rast-phase5`, 2 vCPU dan RAM 2 GiB. Konfigurasi expanded
+  LXD diperiksa sebelum boot: profil/NIC kosong, root disk dan volume block
+  sintetis lama `phase5-mount-20261204`, tanpa shared folder atau socket host.
+  Volume lama tidak diformat, dipasang, dilepas, atau diubah dalam sesi ini.
+- Kandidat tetap `/opt/phase5-test/rast-restart-detach-1e0ddad`, SHA-256
+  `6bf086ab19be057f0a36578e0f265dfc2e36a640bac299cd86aa19e3370c2750`.
+  Sumber produk adalah `1e0ddad58a314150244c93b6611239c67dea12bd`;
+  HEAD `4310b20` hanya berbeda dalam dokumentasi. Tidak ada build baru atau
+  Cargo/rustc yang dijalankan bersamaan dengan VM.
+- Server, worker, dan helper memakai biner yang sama, state baru
+  `/opt/phase5-test/handover-20261204/`, serta unit transient guest
+  `phase5-handover-web`, `phase5-handover-worker`, dan `phase5-handover-helper`.
+  Endpoint hanya mendengarkan `127.0.0.1:18730` di guest.
+- Kedua container CasaOS nyata, `phase5dummy-dummy-1` dan
+  `phase5browser-dummy-1`, tetap `exited`, dengan Docker restart policy `no`.
+  Compose native dan AppData keduanya disalin ke backup privat di state baru
+  sebelum uji. Tidak ada Docker `create`, `up`, `start`, `stop`, atau `rm`.
+- Uji transisi positif memakai **metadata sintetis**, bukan kedua app native
+  tersebut: `phase5-handover-primary` dan `phase5-handover-secondary`, dengan
+  Compose di `/DATA/AppData/<app>/compose.yaml`, `restart: "no"`, dan tanpa
+  container. Dalam label harness, alias `phase5dummy` menunjuk ke fixture
+  `phase5-handover-primary`, dan `phase5browser` ke fixture
+  `phase5-handover-secondary`. Bagian snapshot container tetap menunjuk ke
+  kedua container CasaOS asli; alias tidak berarti ownership app asli berubah.
+- Menurut kontrak `src/host_storage/casaos.rs:894` dan
+  `src/api/host_storage.rs:1970`, `handed_over` hanya mencatat pernyataan
+  operator bahwa keputusan autostart telah diserahkan dan autostart CasaOS
+  untuk app sudah off. RAST **belum memiliki mesin autostart**. Uji ini tidak
+  mematikan mekanisme autostart CasaOS nyata atau membuktikan scheduler boot.
+
+### Hasil API dan preservasi
+
+Harness final menyimpan **49 pemeriksaan: 43 lulus, 6 gagal**. Angka enam
+bukan enam akar masalah: tiga kegagalan berkaitan dengan layout native
+(dua app asli dan satu fixture native); dua kegagalan adalah penolakan konflik
+port; satu lainnya adalah konsekuensi ownership berubah setelah konflik lolos.
+Pemeriksaan endpoint `/adopt` native dilakukan terpisah setelah harness final.
+
+| Pemeriksaan | Hasil staging |
+| --- | --- |
+| Handover dengan `{}`, `confirm: false`, atau `confirm: null` | HTTP 400; kedua fixture tetap `casaos`. |
+| Handover ID tidak dikenal dengan `confirm: true` | HTTP 404. |
+| Handover primary dengan `confirm: true` | HTTP 200, `handed_over`; secondary tetap `casaos`. |
+| Handover diulang pada primary | HTTP 400 `autostart is already handed over`. |
+| Restart ketiga proses RAST saat handed over | Primary tetap `handed_over`; secondary tetap `casaos`. |
+| Revert tanpa konfirmasi benar | HTTP 400; primary tetap `handed_over`. |
+| Revert dengan `confirm: true` | HTTP 200, kembali `casaos`. Revert pada state `casaos`, termasuk retry, mendapat 400. |
+| Restart ketiga proses RAST setelah revert | Kedua fixture tetap `casaos`. |
+| Handover secondary saat ada konflik pada app lain | HTTP 200; revert secondary juga 200. |
+| Konflik fixture dengan bind RAST `18730/tcp` | **Gagal:** HTTP 200 dan `handed_over`; seharusnya 409. |
+| Konflik dua fixture pada `19891/tcp` | **Gagal:** HTTP 200 dan `handed_over`; seharusnya 409. |
+| Impor metadata kedua app native (`apps/{app}/import`) | **Gagal:** HTTP 404 `CasaOS application has no Compose file`. |
+| Adopsi metadata kedua app native (`apps/{app}/adopt`) | **Gagal:** HTTP 404 dengan pesan yang sama. Ini bukan endpoint adopsi CasaOS Store. |
+
+Enam snapshot setelah baseline, termasuk dua restart, rollback, kontrol negatif,
+dan cleanup, identik dengan baseline untuk:
+
+- ID, image, status, PID, `StartedAt`, `FinishedAt`, restart count/policy,
+  mount/volume, dan label Compose kedua container CasaOS asli;
+- SHA-256, mode, UID, dan GID 23 file: Compose/AppData asli, konfigurasi CasaOS
+  dan Samba guest, `/etc/fstab`, serta biner kandidat;
+- hasil `findmnt` (source, target, filesystem, dan opsi), serta status layanan
+  Docker, CasaOS, dan Samba guest;
+- tabel `jobs` dan managed `apps`, keduanya tetap kosong.
+
+`docker events` selama interval harness final menyimpan **nol event container**.
+Audit keberhasilan berisi masing-masing empat import, empat handover, empat
+revert, dan empat penghapusan import. Dua handover yang seharusnya ditolak
+konflik ikut dalam hitungan ini dan telah direvert saat cleanup. Tidak ada
+bukti start/stop container; kontinuitas app yang sedang berjalan tidak diuji
+karena kedua container baseline sudah berhenti.
+
+### Dua batas produk yang direproduksi
+
+1. **Port hasil normalisasi Compose terbuang.** Fixture bind berisi
+   `ports: ["18730:80"]`. Docker Compose di guest menormalisasikannya menjadi
+   `{"mode":"ingress","target":80,"published":"18730","protocol":"tcp"}`.
+   `parse_port` pada `src/host_storage/casaos.rs:506` membaca `published`
+   hanya dengan `as_u64()`; string tersebut tidak diterima. Mapping impor
+   berisi `ports: []`, report segar berisi `portConflicts: []`, dan handover
+   tidak mendapat konflik untuk ditolak. Kasus peer `19891/tcp` menunjukkan
+   perilaku yang sama. Karena itu guard konflik port **belum aman** pada
+   versi Compose staging ini.
+2. **Endpoint metadata tidak membaca sumber native.**
+   `load_casa_mapping` pada `src/api/host_storage.rs:1527` hanya memakai
+   Compose yang ditemukan scan AppData. Kedua app asli memiliki Compose di
+   `/var/lib/casaos/apps/<app>/docker-compose.yml`, bukan di AppData, sehingga
+   `/import` dan `/adopt` metadata sama-sama 404. Fixture native terpisah
+   dengan port `18730` juga 404; pengujian penolakan konflik untuk layout
+   native tidak bisa mencapai endpoint handover. Jangan menyimpulkan bahwa
+   jalur **CasaOS Store** yang sudah diuji di sesi sebelumnya ikut gagal.
+
+Tidak ada kode produk yang diperbaiki dalam sesi verifikasi ini. Menyalin
+Compose asli ke AppData untuk memaksa kelulusan akan menyembunyikan batas
+native, sehingga tidak dilakukan.
+
+### Rollback yang benar-benar dijalankan di staging
+
+Prasyarat: sesi admin API kandidat guest yang sudah terautentikasi, Origin
+loopback guest, dan token CSRF dari login. Pakai ID import dari API, bukan slug
+atau ID app Store. Endpoint berikut relatif terhadap
+`/api/admin/storage/casaos`.
+
+1. Ambil `GET /imports` dan temukan row app dengan `autostartState: handed_over`.
+   Cocokkan ID dan app sebelum mutasi. Dalam uji ini, primary dan secondary
+   serta dua fixture konflik pernah berada di state tersebut.
+2. Kirim `POST /imports/{id}/revert-autostart` dengan body
+   `{"confirm":true}`. Verifikasi HTTP 200 dan `autostartState: casaos`.
+   Body tanpa konfirmasi benar mendapat 400 dan tidak membatalkan handover.
+   Jika row sudah `casaos`, jangan menganggap retry 400 sebagai kehilangan data;
+   baca kembali state. Revert memang bukan endpoint idempoten.
+3. Baca `GET /imports` lagi. Untuk bukti persistensi, restart **hanya ketiga
+   proses kandidat guest** tersebut dan periksa state kembali. Ini sudah
+   dijalankan untuk primary setelah rollback; tidak ada restart Docker/CasaOS.
+4. Bandingkan snapshot container, checksum/mode/ownership data dan sumber,
+   mount, serta antrean job dengan baseline. Perbandingan ini lulus. Revert
+   hanya mengembalikan keputusan ownership, tidak me-restore data karena
+   handover tidak mengubah data tersebut.
+5. Jika registrasi metadata juga hendak dibatalkan, lakukan setelah revert:
+   `DELETE /imports/{id}`. Ini dijalankan untuk keempat import sintetis;
+   `GET /imports` akhirnya kosong. Jangan memakai **Uninstall** atau menghapus
+   `/DATA/AppData` aplikasi asli. Detach metadata bukan pengganti revert.
+
+Jika operator sebelumnya mematikan autostart CasaOS nyata secara manual,
+`revert-autostart` **tidak** menyalakannya kembali. Pemulihan setting eksternal
+itu dan verifikasi boot perlu prosedur/window tersendiri; cabang tersebut
+belum dijalankan dan bukan klaim rollback lifecycle yang sudah terbukti.
+
+### Bukti, cleanup, dan pekerjaan tersisa
+
+Semua path berikut berada di `/opt/phase5-test/` dalam VM:
+
+- `evidence-handover-final-20261204.json`, SHA-256
+  `68eb7ab9aee4c6201360285e6e7d83f40f1f1613c25357f401a2c9c60b3c331e`;
+- `assessment-handover-20261204.json`, SHA-256
+  `e7540145d8c24203f927a9c266b6493272417ecffa15d76a2979d6f3baab8d65`;
+- `evidence-handover-native-adopt-20261204.json`, SHA-256
+  `adc6db1f4d99c904cd84963084d2293bd66c5361ede9c92776556c49e3c7c833`;
+- launcher `prepare-handover-20261204.py`, harness
+  `verify-handover-final-20261204.py`, dan pemeriksaan tambahan
+  `verify-handover-native-adopt-20261204.py`.
+
+Salinan bukti di host hanya berada di direktori scratch baru
+`/tmp/rast-handover.J0D4huvw/` (`evidence.json`, `assessment.json`, dan
+`native-adopt.json`). Jangan mengarsipkan state RAST atau password/token.
+Dua percobaan harness awal gagal sebelum import berhasil: formatter event
+Docker salah memakai `.ID` alih-alih `.Actor.ID`, dan mode direktori fixture
+terkena umask privat. Harness/hasil awal dipertahankan; hanya hasil final di
+atas yang dipakai untuk penilaian. Tidak ada pengulangan yang menimpa bukti.
+
+Sesudah revert dan penghapusan empat import sintetis, semua fixture Compose
+baru dipindahkan ke `handover-20261204/final-fixtures/` dan direktori uji kosong
+saja yang dilepas. AppData, Compose, data sentinel, konfigurasi, container asli,
+serta hasil sesi terdahulu tidak dihapus. Backup privat dan state uji baru
+dipertahankan. VM dihentikan setelah pengambilan bukti.
+
+**Syarat uji ulang:** perbaiki pembacaan published port dari Compose dan sumber
+native pada jalur metadata, lalu ulangi kontrol konflik dan handover di staging.
+Perbaikan produk/build berada di luar sesi verifikasi ini dan memerlukan
+persetujuan perluasan pekerjaan. Tidak ada perubahan layanan aktif host,
+`/DATA` host, mount host, atau Samba host yang diperlukan. Reboot/autostart app,
+handover lifecycle nyata, SMB, restore data aplikasi, cutover, dan penghapusan
+CasaOS tetap di luar bukti ini; tidak ada checklist induk Phase 5 yang ditutup.
+
+## Verifikasi ulang handover autostart dan rollback (fixed candidate) — 4 Desember 2026
+
+**Semua 61 gate verifikasi staging lulus.** Perbaikan produk diterapkan pada kode
+sumber RAST, diuji secara lokal dengan 42 tes unit `casaos` (1 ignored) dan 5 tes
+e2e API, dikompilasi secara serial saat VM mati, dan diverifikasi penuh pada VM
+staging KVM `rast-phase5`. Celah port published string, pemetaan metadata native
+CasaOS, fail-closed mapping guard, celah parsing IPv6 (`[::]:port:port`), serta
+launcher guest telah tertutup dan terbukti bekerja.
+
+### Ringkasan perubahan produk yang diverifikasi
+
+1. **Parser port toleran string dan IPv6**: `parse_port` menerima port target dan
+   published baik berupa angka maupun string numerik, dengan validasi batas rentang
+   `u16` yang tidak membungkus overflow. `parse_port_string` dan `parse_port_entry`
+   mendukung format binding IPv6 dengan tanda kurung siku (seperti `[::]:8080:80`
+   dan `[::1]:9090:90`), serta menolak format tidak valid secara aman.
+2. **Pemetaan metadata native CasaOS**: `load_casa_mapping_at` dan `map_native_source`
+   membaca Compose native `/var/lib/casaos/apps/{app}/docker-compose.yml` melalui
+   kontrak storage helper tanpa melonggarkan izin file asli (`0600`/`0700`).
+3. **Fail-closed handover guard**: `handover_mapping_complete` menolak handover
+   dengan HTTP 503 jika ada aplikasi native atau peer yang memiliki file Compose
+   namun pemetaannya belum selesai atau gagal.
+4. **Koreksi argumen launcher guest**: Subcommand storage helper disesuaikan menjadi
+   `storage helper` (dua token CLI), worker menjadi `worker`, dan web menjadi `serve`.
+
+### Lingkungan pengujian dan biner kandidat
+
+- **Target VM**: KVM guest `rast-phase5` (2 vCPU, 2 GiB RAM, Ubuntu 24.04 LTS),
+  tanpa shared folder/socket host.
+- **Kandidat biner**: `/opt/phase5-test/rast-handover-candidate-ee94606`,
+  SHA-256 `ee9460612fa602ea15c7c899ae3af2add5e92847fb8a8c76c0606ca6b660aac1`.
+  Biner dibangun secara serial dengan `cargo build -j 1 --bin rast` saat VM dalam
+  kondisi `STOPPED` (tanpa proses QEMU aktif pada host).
+- **State direktori runtime**: `/opt/phase5-test/handover-verified-20261204/`,
+  endpoint mendengarkan loopback guest `127.0.0.1:18730`.
+- **Bukti runtime**: `/opt/phase5-test/evidence-handover-verified-20261204.json`
+  pada VM, disinkronkan ke host di `/tmp/rast-handover.J0D4huvw/evidence-handover-verified-20261204.json`.
+  SHA-256 kedua file: `e67b79d71527996469a5d22274eb7c97ec128a30f945c57a66b48100c0f0dd5d`.
+- **Harness verifikasi**: `/opt/phase5-test/run-verification.py`.
+
+### Matriks hasil pengujian (61/61 PASS)
+
+| Kategori Pengujian | Harapan | Hasil Pengujian |
+|---|---|---|
+| Penemuan sumber native | `phase5dummy` & `phase5browser` ditemukan | **PASS:** Terdeteksi dalam `rep['apps']` dengan flag `nativeAdoptionSource: true`. |
+| Impor metadata native | Impor metadata membaca Compose | **PASS:** HTTP 200, autostart awal `casaos`, mapping services terisi lengkap. |
+| Konfirmasi eksplisit handover | Body kosong, `false`, atau `null` ditolak | **PASS:** Ketiganya mendapat HTTP 400. Status autostart tetap `casaos`. |
+| Handover autostart berhasil | Body `{"confirm": true}` diterima | **PASS:** HTTP 200, status berubah menjadi `handed_over`. Handover berulang ditolak HTTP 400. |
+| Isolasi per app | Handover app A tidak mengubah app B | **PASS:** `phase5dummy` berstatus `handed_over`, `phase5browser` tetap `casaos`. |
+| Persistensi handover | Status bertahan setelah restart RAST | **PASS:** Restart kandidat (helper, worker, web) mempertahankan `handed_over`. |
+| Konfirmasi eksplisit revert | Body kosong, `false`, atau `null` ditolak | **PASS:** Ketiganya mendapat HTTP 400. Status autostart tetap `handed_over`. |
+| Rollback (revert) berhasil | Body `{"confirm": true}` diterima | **PASS:** HTTP 200, status kembali menjadi `casaos`. Revert berulang ditolak HTTP 400. |
+| Persistensi rollback | Status bertahan setelah restart RAST | **PASS:** Restart kandidat mempertahankan status `casaos`. |
+| Konflik bind RAST (native) | Port 18730 pada app native ditolak | **PASS:** Muncul di `portConflicts` live report; handover ditolak **HTTP 409**. |
+| Konflik bind RAST (IPv6 native) | Port `[::]:18730:80` pada native ditolak | **PASS:** Host port 18730 diekstrak; muncul di live report; ditolak **HTTP 409**. |
+| Konflik bind RAST (AppData string) | Port `"18730:80"` pada AppData ditolak | **PASS:** Host port 18730 diekstrak; handover ditolak **HTTP 409**. |
+| Konflik peer antar-app | AppData vs Native port 19891 ditolak | **PASS:** Handover kedua app ditolak **HTTP 409**. Status keduanya tetap `casaos`. |
+| App non-konflik tetap dapat di-handover | App `phase5browser` (port 8080/8081) | **PASS:** Handover berhasil (200), rollback berhasil (200) meski app lain berkonflik. |
+| Kontrol integritas container | Tidak ada start/stop container | **PASS:** Stream `docker events` merekam **0 event** selama pengujian. |
+| Integritas file, mount, dan service | Konfigurasi dan data tidak berubah | **PASS:** Snapshot status container (`exited`), restart policy (`no`), mounts, file hashes (23 file), findmnt, dan system services identik dengan baseline. |
+| Cleanup dan pelepasan metadata | Revert dan detach bersih | **PASS:** Semua metadata import dilepas (DELETE), fixture diarsipkan, snapshot akhir identik dengan baseline. |
+
+### Batas pengujian dan garansi keamanan
+
+- **Sifat handover RAST**: Operasi handover (`handover-autostart`) dan rollback (`revert-autostart`)
+  hanya merupakan **operator attestation** (pencatatan status kepemilikan autostart pada database RAST).
+  Operasi ini **tidak** menjalankan Docker compose up/down, tidak mengubah restart policy container,
+  dan tidak mematikan/menyalakan container secara otomatis.
+- **Rollback tanpa kehilangan data**: Rollback mengembalikan status autostart ke `casaos` melalui
+  API reversibel tanpa menyentuh file volume aplikasi, database aplikasi, atau konfigurasi Compose.
+- **Batas uji yang belum dicakup**: Kontinuitas container yang sedang berjalan saat runtime (karena kedua
+  container baseline berstatus `exited`), reboot live host, dan penghapusan fisik paket CasaOS
+  tetap di luar cakupan pengujian ini dan belum diuji. Layanan aktif host, mount host, dan `/DATA` host
+  sama sekali tidak disentuh.
