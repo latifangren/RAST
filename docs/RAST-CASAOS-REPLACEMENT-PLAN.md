@@ -234,6 +234,10 @@ Dokumen ini menjadi roadmap teknis untuk mengembangkan fork **`dev-rastplus`** a
 
 ### Checklist Implementasi
 - [x] **Inspeksi implementasi tahap 5 dan unit test (`src/host_storage/casaos.rs`, `e549635`):** mount adoption non-`/DATA`, import metadata app, autostart handover, dan `removal_gates` bersifat eksplisit dan non-destruktif; validasi terhadap layanan host live masih terbuka.
+- [ ] **Deployment fork ke `rast.service` (5 Desember 2026): BLOCKED sebelum build.** Startup kandidat memigrasikan database live dari schema 31 ke 41, sehingga rollback biner saja belum menjamin pemulihan; diperlukan persetujuan snapshot/restore database konsisten, migrasi 32–41, dan window verifikasi. [Bukti dan batas rollback](RAST-CASAOS-PHASE5-STAGING.md#preflight-deployment-fork-live-terblokir-rollback-database--5-desember-2026).
+  - [x] Checkout/pull `dev-rastplus` ke `4905e5555a39ae7ca854a8839597e4c222dab9ca`.
+  - [x] Backup biner asli ke `/usr/local/bin/rast.v0.11.0-orig`; hash identik dan cocok dengan executable layanan live.
+  - [ ] Persetujuan cakupan database, snapshot konsisten, build release serial, penggantian biner, serta verifikasi/rollback layanan.
 - [ ] **Persiapan sebelum validasi host:** inventaris snapshot (container aktif, Compose project, env, mount, share SMB) dan backup `/DATA/AppData` serta Compose files secara read-only.
 - [ ] **Validasi live read-only:** audit `GET /api/admin/storage/casaos` terhadap mount `/DATA` dan container berjalan, tanpa mengubah layanan.
 - [ ] **Uji adopsi aman yang disetujui:** validasi positif mount non-`/DATA`; uji impor metadata app tanpa lifecycle handover; catat bukti dan cara membatalkan setiap langkah.

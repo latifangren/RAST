@@ -659,3 +659,109 @@ launcher guest telah tertutup dan terbukti bekerja.
   container baseline berstatus `exited`), reboot live host, dan penghapusan fisik paket CasaOS
   tetap di luar cakupan pengujian ini dan belum diuji. Layanan aktif host, mount host, dan `/DATA` host
   sama sekali tidak disentuh.
+
+## Preflight deployment fork live: terblokir rollback database — 5 Desember 2026
+
+**BLOCKED sebelum build/deploy.** Checkout/pull kandidat dan backup biner asli
+sudah selesai. Biner live belum diganti dan `rast.service` belum dihentikan
+atau di-restart. Fork menjalankan sepuluh migrasi database saat startup;
+rollback yang hanya mengembalikan biner belum menjamin pemulihan layanan.
+Perubahan dan pemulihan database membutuhkan persetujuan di luar batas tugas
+"hanya ganti biner RAST + restart rast.service".
+
+### Tahap yang selesai dan identitas target
+
+Preflight dilakukan **5 Desember 2026 sekitar 00:59–01:03 WIB**.
+
+| Pemeriksaan | Hasil |
+|---|---|
+| Branch | Checkout `dev-rastplus`, lalu `git pull --ff-only origin dev-rastplus` berhasil |
+| Commit kandidat | `4905e5555a39ae7ca854a8839597e4c222dab9ca`, merge PR #2 |
+| Biner live | `/usr/local/bin/rast`; `--version` menghasilkan `rast 0.11.0` |
+| Metadata biner asli | Root-owned, mode `0755`, 19.749.528 byte, mtime 2 Desember 2026 07:35:28 WIB |
+| Backup rollback | **`/usr/local/bin/rast.v0.11.0-orig`**, dibuat dengan preservasi metadata |
+| Validasi backup | SHA-256 biner asli dan backup identik; inode biner asli cocok dengan executable PID layanan live |
+| Layanan sebelum deployment | `rast.service`, `active/running`, user/group `rast`, working directory `/var/lib/rast` |
+| Konfigurasi | `/etc/rast/rast.toml`: bind `192.168.100.40:8720`, data dir `/var/lib/rast`, storage dir `/srv/rast`, worker socket `/run/rast/worker.sock` |
+| Anggaran build | Sekitar 3,3 GiB RAM tersedia; tidak ada proses QEMU/Cargo/rustc aktif saat pemeriksaan. Build belum dimulai |
+
+SHA-256 biner asli dan backup:
+
+```text
+bf7a96762aeee9ab273469863b77cb04d7e0312a75f7de697694fda67c21d5c4
+```
+
+Versi paket pada `Cargo.toml` kandidat juga `0.11.0`. Jika deployment
+kemudian disetujui, string versi saja tidak cukup membedakan upstream dan
+fork: catat juga commit sumber dan SHA-256 biner release yang benar-benar
+dipasang. Belum ada SHA-256 kandidat karena build belum dijalankan.
+
+### Blocker yang dibuktikan
+
+Database `/var/lib/rast/rast.db` diperiksa melalui SQLite URI `mode=ro` dan
+`PRAGMA query_only=ON`, hanya membaca metadata migrasi dan jumlah row tabel
+operasional, bukan kredensial atau sesi pengguna.
+
+- Database live memiliki **31 migrasi sukses**, versi maksimum **31**.
+- Kandidat memuat **41 migrasi**, versi maksimum **41**.
+- Semua checksum migrasi yang sudah diterapkan cocok dengan sumber kandidat;
+  tidak ada versi live yang hilang dari kandidat.
+- Sepuluh migrasi berikut belum diterapkan di host:
+
+| Versi | File migrasi |
+|---|---|
+| 32 | `0032_login_lockouts.sql` |
+| 33 | `0033_window_sessions.sql` |
+| 34 | `0034_host_storage.sql` |
+| 35 | `0035_storage_confirm_attempts.sql` |
+| 36 | `0036_host_trash.sql` |
+| 37 | `0037_share_locations.sql` |
+| 38 | `0038_casaos_app_imports.sql` |
+| 39 | `0039_casaos_store.sql` |
+| 40 | `0040_casaos_installed_apps.sql` |
+| 41 | `0041_smb_shares.sql` |
+
+Jalur `serve` memanggil `AppState::new` (`src/main.rs`), lalu `db::init`
+(`src/state.rs`). `db::connect_with` menjalankan `migrator.run(&pool)`
+(`src/db.rs`), sehingga startup fork bukan sekadar penggantian executable.
+Database dapat berubah sebelum listener berhasil dibuka. Komentar jalur
+pembacaan schema di `src/db.rs` juga menjelaskan bahwa pembukaan biasa oleh
+biner yang tidak mengenal migrasi lebih baru dapat gagal. Oleh sebab itu,
+backup biner saja tidak cukup untuk menjanjikan rollback ke upstream.
+
+Tidak ada percobaan startup kandidat terhadap database live. Tidak ada
+migrasi yang dijalankan, perubahan konfigurasi, adopsi/import/handover,
+operasi mount, atau lifecycle container. CasaOS, Docker, Samba, `/DATA`,
+mount, dan container tidak diubah oleh operasi preflight. Hanya backup biner
+yang dibuat pada host, selain checkout repo dan pencatatan dokumentasi.
+
+### Persetujuan yang diperlukan dan rencana rollback
+
+**Jangan lanjut ke build/deploy sampai cakupan berikut disetujui:**
+
+1. Izinkan snapshot database RAST yang konsisten sebelum startup kandidat,
+   dengan metode yang mencakup transaksi WAL; menyalin `rast.db` saja saat
+   masih ada transaksi WAL bukan rencana backup yang cukup. Buktikan tidak
+   ada writer lain sebelum melakukan pemulihan database.
+2. Izinkan penerapan migrasi **32–41** secara otomatis pada startup fork.
+   Ini menyentuh state RAST di `/var/lib/rast`, bukan `/DATA`, tetapi tetap
+   di luar pembatasan perubahan biner saja.
+3. Izinkan rollback yang menghentikan `rast.service`, mengembalikan snapshot
+   database yang telah diverifikasi bersama biner asli dari
+   `/usr/local/bin/rast.v0.11.0-orig`, lalu menyalakan dan memverifikasi layanan.
+   Snapshot tersebut belum dibuat; prosedur pemulihan database belum diuji.
+4. Sepakati window verifikasi tanpa perubahan pengguna RAST, karena rollback
+   database akan membuang perubahan state RAST setelah snapshot. Jangan
+   mengubah CasaOS, Docker, Samba, mount, container, atau layanan worker untuk
+   memenuhi prasyarat ini tanpa persetujuan tambahan.
+
+Jika izin diberikan, lanjutkan build release secara serial (`-j 1`) saat VM
+mati, verifikasi biner sebelum stop, lalu lakukan penggantian dan healthcheck
+sesuai tugas. Bila build gagal sebelum penggantian, biner asli masih terpasang;
+jangan mengklaim rollback pernah diuji. Bila deploy/startup gagal, gunakan
+rencana rollback database+biner yang sudah disetujui, bukan biner saja.
+
+**Status akhir tahap ini:** build, penggantian biner, restart, healthcheck
+kandidat, dan audit admin UI belum dilakukan. Tidak ada kegagalan deploy yang
+memerlukan rollback saat ini, karena deployment belum dicoba. Catatan ini
+belum di-commit/push sambil menunggu keputusan cakupan database.
