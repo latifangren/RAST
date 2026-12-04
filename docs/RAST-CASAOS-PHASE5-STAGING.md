@@ -1105,11 +1105,12 @@ terbuka dan memerlukan langkah/otorisasi berikutnya.
 
 ## Analisis arsitektur dan rencana integrasi Docker (pre-aktivasi) — 5 Desember 2026
 
-> Rencana awal/historis. Eksekusi 03:55 WIB di bawah berhenti pada Langkah 7
-> dan telah di-rollback. Kriteria `dockerReason=null` ternyata tidak sesuai
-> implementasi jalur sukses; jangan mengulang aktivasi berdasarkan tabel ini
-> sebelum kriteria dan otorisasi percobaan berikutnya disepakati. Koreksi
-> perilaku startup sandbox juga dicatat pada laporan eksekusi di bawah.
+> Rencana awal/historis. Eksekusi 03:55 WIB berhenti pada Langkah 7 dan
+> telah di-rollback. Kriteria `dockerReason=null` tidak sesuai implementasi.
+> Pengguna kemudian menyetujui retry dengan reason sukses yang tepat pada
+> 04:18 WIB; retry 04:24 WIB justru berhenti sebelum aktivasi karena selisih
+> baseline container/image. Ikuti laporan retry terbaru di bawah, bukan gate
+> null pada tabel historis ini. Koreksi startup sandbox juga dicatat di bawah.
 
 Sesuai arahan analisis sebelum aktivasi, dilakukan audit kode sumber mendalam
 dan verifikasi konfigurasi host untuk memetakan bagaimana integrasi Docker pada
@@ -1529,4 +1530,121 @@ format/partition/mount, atau mencoba restore data otomatis. Jika ditemukan
 mutasi tak terduga, hentikan perluasan tindakan dan laporkan kebutuhan
 pemulihan secara terpisah. Cek mount dan fingerprint tetap sama setelah
 rollback; pemasangan helper tidak sama dengan jaminan kemampuan rollback data.
+
+## Retry integrasi Docker berhenti pada baseline — 5 Desember 2026
+
+**Status akhir: PREFLIGHT FAILED / tidak ada aktivasi.** Pengguna mengizinkan
+retry dengan acceptance gate Langkah 7 yang diperbaiki pada **04:18 WIB**:
+`dockerAvailable=true` **dan persis**
+`dockerReason="docker worker is reachable"`. Nilai false atau reason lain tetap
+merupakan kegagalan dan mengharuskan rollback. Tidak ada syarat lain yang
+dilonggarkan. Retry berhenti pada baseline baru **04:24:54 WIB**, sebelum
+worker/start, perubahan flag, restart server, atau login API. Semua waktu WIB.
+
+### Instalasi yang diperiksa dan pembandingan baseline
+
+Pemeriksaan read-only pada **04:21:35 WIB** mengonfirmasi instalasi lama masih
+ada: `rast-worker` UID **994**, primary group `rast` GID **986**, supplementary
+group `docker`; user web `rast` UID **996** tetap hanya grup `rast`, tanpa
+Docker. Unit dan drop-in UID peer 996 masih ada, dengan hash identik percobaan
+pertama. Tidak ada akun/unit/drop-in yang dibuat ulang, enable-at-boot,
+`daemon-reload`, atau perintah start yang dijalankan pada retry ini.
+
+Baseline baru diambil dan disimpan, lalu dibandingkan terhadap bukti
+03:55 dan state RAST pascarollback yang sudah direkam. Hasil perbandingan:
+
+| Pemeriksaan terhadap bukti sebelumnya | Hasil |
+|---|---|
+| Layanan selain RAST: PID/state/start time/restart count | Sama dengan 03:55. |
+| RAST: PID/state/start time/restart count | Sama dengan bukti pascarollback: PID **2334003**, active/running, NRestarts 0. Perubahan sah dari PID sebelum percobaan pertama tidak dianggap anomali baru. |
+| Seluruh metadata container | **Berbeda:** dua container lama hilang; tidak ada container baru. Total kini **10**, bukan 12. Seluruh field pada 10 container yang masih ada identik dengan baseline lama. |
+| Mountinfo host | Identik. |
+| Hash konfigurasi RAST/CasaOS/Samba/fstab | Identik. |
+| Nama top-level `/DATA/AppData` | Identik. Ini bukan checksum rekursif data aplikasi. |
+| Inventaris image | **Berbeda:** dua image lama hilang; tidak ada image baru. |
+
+Perbedaan tersebut memicu error harness **sebelum** tahap aktivasi:
+
+```text
+New baseline differs from approved 03:55/rollback evidence
+```
+
+Tidak ada penggantian baseline secara diam-diam. Snapshot baru tidak
+dianggap membatalkan kewajiban membandingkan dan menindaklanjuti selisih
+dengan baseline lama. RAM tersedia saat pengambilan baseline **3687 MiB**,
+load1 **0.257**, memory full PSI avg10 **0.0**; kegagalan ini bukan alarm
+ambang memori dari harness.
+
+### Selisih persis dan bukti event historis
+
+Pembacaan `docker events` dilakukan **read-only**, dibatasi waktu
+03:55:55–04:24:55 dan event destroy/delete/untag; hanya ID, tipe aksi dan
+waktu relevan yang disimpan, bukan seluruh label/event attributes.
+
+| Objek yang sudah tidak ada | Keadaan pada baseline 03:55 | Event yang ditemukan |
+|---|---|---|
+| Container `9router-go`, ID `4c56ef3ce482a7518695ac050b41bccf2dcba46b774e1acf07e308dc3844f3c9` | exited, Running=false, RestartCount=0 | `destroy` pada **04:19:01**. |
+| Container `obsidian`, ID `d22b7385e8cb7e2c65bc3bfc74add616f428365dfa093e4f389bf10241af02f7` | exited, Running=false, RestartCount=0 | `destroy` pada **04:19:17**. |
+| Image `9router-go:latest`, digest `sha256:95e83760edbc2ed0248e976c0ab50887728fd4035adef2838009b13021d86828` | Ada di inventaris lama. | `untag` dan `delete` pada **04:19:30**. |
+| Image `lscr.io/linuxserver/obsidian:latest`, digest `sha256:ed9e6042c95b1fff9f11d3dcf5ec3c8b98fd725124a1621b8d63bb725b5819ea` | Ada di inventaris lama. | `untag` dan `delete` pada **04:19:30**. |
+
+Event tersebut mendahului pemeriksaan host retry 04:21:35 serta eksekusi
+harness 04:24:54. Tidak ada perintah penghapusan container/image/prune dari
+retry ini. **Identitas pemanggil atau penyebab penghapusan tidak dapat
+ditetapkan dari event yang dikumpulkan; tidak diatribusikan kepada pengguna,
+CasaOS, atau proses tertentu.** Kedua container yang hilang memang sudah
+berhenti pada baseline lama; ini tidak dilaporkan sebagai matinya dua
+workload running saat retry.
+
+### Gate yang belum dijalankan dan state akhir
+
+- **Baseline baru:** gagal karena perbedaan container/image di atas.
+- **Start worker dan handshake:** tidak dijalankan setelah gate gagal.
+- **Set flag/restart RAST:** tidak dijalankan. Flag tetap **false**.
+- **Login dan GET Langkah 7:** tidak dijalankan; kredensial input hanya berada
+  di memori proses dan dibersihkan saat keluar. Tidak ada cookie yang dibuat,
+  disimpan, atau dicetak oleh retry ini.
+- **Body lengkap dan field runtime Langkah 7:** **belum tersedia**, karena
+  tidak ada request Langkah 7. Tidak dibuat file respons kosong/sintetis dan
+  tidak dipakai respons percobaan sebelumnya sebagai respons retry. Gate
+  baru sudah disepakati, tetapi belum diuji runtime pada percobaan ini.
+- **Observasi 70 detik:** tidak dijalankan karena baseline gagal lebih dahulu.
+- **State rollback yang diminta sudah berlaku:** `docker_enabled=false`,
+  RAST active/running PID **2334003**, `/healthz=ok`; worker inactive/MainPID
+  **0**, UnitFileState **disabled**, Docker tetap active PID **2385**. Tidak
+  dilakukan restart RAST tambahan yang tidak perlu karena aktivasi belum
+  pernah dimulai. Tidak ada usaha membuat ulang container/image yang hilang
+  atau mengembalikan perubahan pihak lain.
+
+Ketujuh container running (`alist`, `cloudflared`, `dockhand`, `earnapp`,
+`honeygain-1`, `honeygain-pot`, `webdav`) identik dengan baseline lama dalam
+ID/status/PID/StartedAt/RestartCount/policy/ports/mounts. Verifikasi akhir
+juga menunjukkan tidak ada perubahan layanan lain, container, mountinfo,
+image, konfigurasi, atau nama AppData **dibanding snapshot baru 04:24**. Hasil
+ini tidak menyembunyikan perbedaan dua objek/image terhadap baseline 03:55.
+
+Hanya harness/evidence dan dokumentasi yang ditulis. Tidak ada perubahan
+konfigurasi/akun/grup/unit, lifecycle workload, container exec, build image,
+prune, mount, `/DATA`, atau layanan lain. Storage helper tetap tidak diaktifkan;
+rencana setup sebelumnya tetap menunggu persetujuan tersendiri.
+
+### Bukti tersimpan dan prasyarat percobaan berikutnya
+
+Direktori bukti privat root-only:
+`/var/backups/rast-docker-retry-20261205T042454+0700/`. Berisi baseline baru,
+`comparison-with-0355.json`, `baseline-differences.json`, `result.json`,
+`after-rollback.json`, `post-rollback-checks.json`, dan
+`historical-docker-events.json`; tidak berisi kredensial, cookie, atau body login.
+SHA-256:
+
+- `baseline.json`: `b75807b9f8e6445965990c96947fe93197cce8c28506722068c8351728b948dd`.
+- `result.json`: `7d80ff1b350bb8569a30b5f7f836ef49d466c7955c290a7392c544c96cc673360`.
+- `historical-docker-events.json`: `9c79c56069e4487e7fae20d58e097f366abf093b34955035b74b2b7c8b366f47`.
+
+**Jangan retry lagi tanpa rekonsiliasi/persetujuan baseline** yang secara
+eksplisit mengakui penghapusan kedua container stopped/image tersebut dan
+keadaan 10 container/7 running saat ini. Setelah itu, baru dapat diotorisasi
+percobaan baru dengan gate reason sukses yang sama, capture body/field
+nonrahasia sebelum evaluasi gate, serta observasi 70 detik. Tidak ada perubahan
+produk atau pengenduran guardrail yang diajukan untuk meloloskan baseline ini.
 
