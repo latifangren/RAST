@@ -927,13 +927,6 @@ pub(crate) async fn adopt_casaos_mount(
     actor_id: i64,
 ) -> AppResult<AdoptedMount> {
     use crate::host_storage::casaos;
-    let managed: Vec<String> = sqlx::query("SELECT mount_point FROM managed_mounts")
-        .fetch_all(db)
-        .await
-        .map_err(|e| AppError::internal(format!("cannot list managed mounts: {e}")))?
-        .iter()
-        .map(|row| row.get::<String, _>("mount_point"))
-        .collect();
     let inventory = collect_inventory(config);
     let Some(mount) = inventory
         .mounts
@@ -952,7 +945,9 @@ pub(crate) async fn adopt_casaos_mount(
             "/DATA itself is never adopted: the core data dir stays put until backup and rollback are verified",
         ));
     }
-    let owner = casaos::mount_owner(mount_point, &config.data_dir, &config.storage_dir, &managed);
+    // Eligibility uses default ownership, not the post-adoption report label:
+    // retrying an adoption must still upsert the same managed mount safely.
+    let owner = casaos::mount_owner(mount_point, &config.data_dir, &config.storage_dir, &[]);
     if owner != "casaos" {
         return Err(AppError::bad_request(format!(
             "mount is not CasaOS-owned (owner: {owner})"

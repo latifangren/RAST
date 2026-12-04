@@ -637,8 +637,9 @@ fn bind_source_inside_app(source: &str, app_dir: &Path) -> bool {
 // ---------------------------------------------------------------------------
 
 /// Infer who owns a mount, for the coexistence report. CasaOS owns mounts
-/// under `/DATA`; RAST owns mounts under its own data/storage dirs or in
-/// `managed_mounts`; the system owns the boot mounts. Everything else is
+/// under `/DATA` unless explicitly adopted in `managed_mounts`; `/DATA`
+/// itself and the system boot mounts stay reserved. RAST also owns mounts
+/// under its own data/storage dirs outside `/DATA`. Everything else is
 /// unknown — the report never guesses.
 pub fn mount_owner(
     mount_point: &str,
@@ -651,14 +652,21 @@ pub fn mount_owner(
         _ => {}
     }
     let point = Path::new(mount_point);
-    if point == Path::new(DATA_DIR) || point.starts_with(Path::new(DATA_DIR)) {
+    if point == Path::new(DATA_DIR) {
+        return "casaos";
+    }
+    // Explicit adoption takes precedence over CasaOS's default ownership,
+    // but only for the exact managed mount, never its children or /DATA itself.
+    if managed_mount_points.iter().any(|m| m == mount_point) {
+        return "rast";
+    }
+    if point.starts_with(Path::new(DATA_DIR)) {
         return "casaos";
     }
     if point == data_dir
         || point.starts_with(data_dir)
         || point == storage_dir
         || point.starts_with(storage_dir)
-        || managed_mount_points.iter().any(|m| m == mount_point)
     {
         return "rast";
     }
@@ -1355,6 +1363,53 @@ mod tests {
         );
         assert_eq!(
             mount_owner("/mnt/hdd2_HDD-1", data, storage, &[]),
+            "unknown"
+        );
+    }
+
+    #[test]
+    fn mount_owner_transitions_only_explicitly_adopted_data_mount() {
+        let data = Path::new("/var/lib/rast");
+        let storage = Path::new("/srv/rast");
+        let mount = "/DATA/phase5-mount-proof";
+        assert_eq!(mount_owner(mount, data, storage, &[]), "casaos");
+
+        let managed = vec![mount.to_string()];
+        assert_eq!(mount_owner(mount, data, storage, &managed), "rast");
+        for other in [
+            "/DATA/phase5-mount-proof/child",
+            "/DATA/phase5-mount-proof-other",
+            "/DATA/other",
+        ] {
+            assert_eq!(mount_owner(other, data, storage, &managed), "casaos");
+        }
+        assert_eq!(mount_owner(mount, data, storage, &[]), "casaos");
+        assert_eq!(
+            mount_owner("/mnt/phase5-mount-proof", data, storage, &managed),
+            "unknown"
+        );
+    }
+
+    #[test]
+    fn mount_owner_keeps_system_and_data_root_reserved_even_if_managed() {
+        let data = Path::new("/DATA");
+        let storage = Path::new("/DATA/AppData");
+        let managed = vec![
+            "/".into(),
+            "/boot".into(),
+            "/boot/efi".into(),
+            "/DATA".into(),
+        ];
+        for mount in ["/", "/boot", "/boot/efi"] {
+            assert_eq!(mount_owner(mount, data, storage, &managed), "system");
+        }
+        assert_eq!(mount_owner("/DATA", data, storage, &managed), "casaos");
+        assert_eq!(
+            mount_owner("/DATA/AppData", data, storage, &managed),
+            "casaos"
+        );
+        assert_eq!(
+            mount_owner("/DATA-other", data, storage, &managed),
             "unknown"
         );
     }
