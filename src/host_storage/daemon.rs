@@ -195,14 +195,23 @@ async fn serve_connection(stream: UnixStream) {
         Request::CasaosAdoptionSource { app } => tokio::task::spawn_blocking(move || {
             match super::casaos_source::read(&app) {
                 Ok(source) => Response {
-                    casaos_source: Some(source),
+                    casaos_source: source,
                     ..Response::ok()
                 },
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Response::ok(),
-                Err(_) => Response::failed(
-                    "invalid",
-                    "cannot safely read native CasaOS configuration".into(),
-                ),
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::PermissionDenied
+                            | std::io::ErrorKind::InvalidInput
+                            | std::io::ErrorKind::InvalidData
+                    ) =>
+                {
+                    Response::failed(
+                        "unsafe_casaos_source",
+                        "cannot safely read native CasaOS configuration".into(),
+                    )
+                }
+                Err(_) => Response::failed("helper_error", "CasaOS source read failed".into()),
             }
         })
         .await

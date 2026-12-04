@@ -313,7 +313,8 @@ impl StorageHelperClient {
     }
 
     async fn roundtrip(&self, request: Request) -> Result<Response, HelperError> {
-        let max_line = if matches!(request, Request::CasaosAdoptionSource { .. }) {
+        let native_source = matches!(request, Request::CasaosAdoptionSource { .. });
+        let max_line = if native_source {
             protocol::MAX_CASAOS_SOURCE_RESPONSE
         } else {
             protocol::MAX_LINE
@@ -330,6 +331,17 @@ impl StorageHelperClient {
                 self.socket.display()
             ))
         })?;
+        #[cfg(target_os = "linux")]
+        if native_source {
+            let cred = stream.peer_cred().map_err(|_| {
+                HelperError::Protocol("cannot authenticate the storage helper".into())
+            })?;
+            if cred.uid() != 0 {
+                return Err(HelperError::Protocol(
+                    "the storage helper peer is not root".into(),
+                ));
+            }
+        }
         let line = serde_json::to_vec(&request)
             .map_err(|e| HelperError::Protocol(format!("cannot encode request: {e}")))?;
         stream.write_all(&line).await.map_err(|e| {

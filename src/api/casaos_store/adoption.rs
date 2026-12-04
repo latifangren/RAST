@@ -117,22 +117,31 @@ async fn load_adoption(
 )> {
     let (compose, dotenv, compose_path, native) = match read_adoption_source(root, app) {
         Ok((compose, dotenv, path)) => (compose, dotenv, path, false),
-        Err(AppError::NotFound(_))
-            if root == FsPath::new(protocol::CASAOS_APPDATA_ROOT)
-                && crate::host_storage::casaos::native_adoption_source(app) =>
+        Err(not_found @ AppError::NotFound(_))
+            if root == FsPath::new(protocol::CASAOS_APPDATA_ROOT) =>
         {
-            let source = StorageHelperClient::default()
+            let source = match StorageHelperClient::default()
                 .casaos_adoption_source(app)
                 .await
-                .map_err(|error| match error {
-                    HelperError::Failed { code, .. } if code == "invalid" => {
-                        AppError::bad_request("cannot safely read native CasaOS configuration")
-                    }
-                    _ => AppError::unavailable(
-                        "native CasaOS adoption requires the RAST storage helper",
-                    ),
-                })?
-                .ok_or(AppError::NotFound("CasaOS Compose file not found"))?;
+            {
+                Ok(Some(source)) => source,
+                Ok(None) => return Err(not_found),
+                Err(HelperError::Failed { code, .. }) if code == "unsafe_casaos_source" => {
+                    return Err(AppError::bad_request(
+                        "cannot safely read native CasaOS configuration",
+                    ));
+                }
+                Err(HelperError::Unavailable(_))
+                    if !crate::host_storage::casaos::native_adoption_source(app) =>
+                {
+                    return Err(not_found);
+                }
+                Err(_) => {
+                    return Err(AppError::unavailable(
+                        "cannot read native CasaOS configuration; check that the RAST storage helper is up to date and running",
+                    ));
+                }
+            };
             let path = FsPath::new(storage::CASAOS_INSTALL_ROOT)
                 .join(app)
                 .join(storage::CASAOS_NATIVE_COMPOSE_FILENAME);

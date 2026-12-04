@@ -15,31 +15,47 @@ use super::protocol::{
 };
 use crate::docker::compose::MAX_COMPOSE_BYTES;
 
-pub(super) fn read(app: &str) -> io::Result<CasaosSource> {
+pub(super) fn read(app: &str) -> io::Result<Option<CasaosSource>> {
     if !valid_casaos_app_name(app) {
         return Err(io::ErrorKind::InvalidInput.into());
     }
     let mut dir = File::open("/")?;
     for component in CASAOS_INSTALL_ROOT.trim_start_matches('/').split('/') {
-        dir = open_child(&dir, component, libc::O_DIRECTORY)?;
-        let meta = dir.metadata()?;
+        let Some(child) = lookup_child(&dir, component, libc::O_DIRECTORY)? else {
+            return Ok(None);
+        };
+        let meta = child.metadata()?;
         if meta.uid() != 0 || meta.mode() & 0o022 != 0 {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
+        dir = child;
     }
-    let dir = open_child(&dir, app, libc::O_DIRECTORY)?;
+    let Some(dir) = lookup_child(&dir, app, libc::O_DIRECTORY)? else {
+        return Ok(None);
+    };
     if dir.metadata()?.uid() != 0 {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
     // CasaOS may make the app directory writable by everyone. Trust the
     // checked file descriptors, not that directory's entries or permissions.
-    let compose = read_file(&dir, CASAOS_NATIVE_COMPOSE_FILENAME)?;
-    let dotenv = match read_file(&dir, ".env") {
-        Ok(text) => text,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
-        Err(error) => return Err(error),
+    let Some(compose) = read_file_owned_by(&dir, CASAOS_NATIVE_COMPOSE_FILENAME, 0)? else {
+        return Ok(None);
     };
-    Ok(CasaosSource { compose, dotenv })
+    let dotenv = read_file_owned_by(&dir, ".env", 0)?.unwrap_or_default();
+    Ok(Some(CasaosSource { compose, dotenv }))
+}
+
+// Absence only means a directory entry was missing. Errors after acquiring a
+// descriptor (including an unavailable procfs reopen) must not look like absence.
+fn lookup_child(dir: &File, name: &str, flags: libc::c_int) -> io::Result<Option<File>> {
+    match open_child(dir, name, flags) {
+        Ok(entry) => Ok(Some(entry)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) if matches!(err.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) => {
+            Err(io::ErrorKind::InvalidInput.into())
+        }
+        Err(err) => Err(err),
+    }
 }
 
 fn open_child(dir: &File, name: &str, flags: libc::c_int) -> io::Result<File> {
@@ -63,14 +79,12 @@ fn open_child(dir: &File, name: &str, flags: libc::c_int) -> io::Result<File> {
     Ok(unsafe { File::from_raw_fd(fd) })
 }
 
-fn read_file(dir: &File, name: &str) -> io::Result<String> {
-    read_file_owned_by(dir, name, 0)
-}
-
-fn read_file_owned_by(dir: &File, name: &str, uid: u32) -> io::Result<String> {
+fn read_file_owned_by(dir: &File, name: &str, uid: u32) -> io::Result<Option<String>> {
     // Inspect the inode without opening it for I/O. The procfs descriptor link
     // below reopens that same inode even if an app replaces its directory entry.
-    let handle = open_child(dir, name, libc::O_PATH)?;
+    let Some(handle) = lookup_child(dir, name, libc::O_PATH)? else {
+        return Ok(None);
+    };
     let meta = handle.metadata()?;
     if !meta.is_file()
         || meta.uid() != uid
@@ -88,7 +102,7 @@ fn read_file_owned_by(dir: &File, name: &str, uid: u32) -> io::Result<String> {
     if text.len() > MAX_COMPOSE_BYTES || file.metadata()?.nlink() != 1 {
         return Err(io::ErrorKind::InvalidData.into());
     }
-    Ok(text)
+    Ok(Some(text))
 }
 
 #[cfg(test)]
@@ -108,7 +122,8 @@ mod tests {
         fs::set_permissions(&source, fs::Permissions::from_mode(0o600)).unwrap();
         let uid = source.metadata().unwrap().uid();
         let read = || read_file_owned_by(&dir, "docker-compose.yml", uid);
-        assert_eq!(read().unwrap(), "name: demo\n");
+        assert_eq!(read().unwrap().as_deref(), Some("name: demo\n"));
+        assert!(read_file_owned_by(&dir, ".env", uid).unwrap().is_none());
         assert!(read_file_owned_by(&dir, "docker-compose.yml", uid ^ 1).is_err());
         symlink(&source, tmp.path().join(".env")).unwrap();
         assert!(read_file_owned_by(&dir, ".env", uid).is_err());

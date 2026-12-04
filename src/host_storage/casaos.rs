@@ -144,7 +144,7 @@ pub struct ComposeMapping {
     pub notes: Vec<String>,
 }
 
-/// A UI hint only. The worker performs the authoritative checks before reading.
+/// A UI hint only. A private directory may contain a source the helper can read.
 pub(crate) fn native_adoption_source(app: &str) -> bool {
     use super::protocol::{
         valid_casaos_app_name, CASAOS_INSTALL_ROOT, CASAOS_NATIVE_COMPOSE_FILENAME,
@@ -153,9 +153,16 @@ pub(crate) fn native_adoption_source(app: &str) -> bool {
         return false;
     }
     let dir = Path::new(CASAOS_INSTALL_ROOT).join(app);
-    std::fs::symlink_metadata(&dir).is_ok_and(|meta| meta.is_dir())
-        && std::fs::symlink_metadata(dir.join(CASAOS_NATIVE_COMPOSE_FILENAME))
-            .is_ok_and(|meta| meta.is_file())
+    match std::fs::symlink_metadata(&dir) {
+        Ok(meta) if meta.is_dir() => {
+            match std::fs::symlink_metadata(dir.join(CASAOS_NATIVE_COMPOSE_FILENAME)) {
+                Ok(meta) => meta.is_file(),
+                Err(err) => err.kind() == std::io::ErrorKind::PermissionDenied,
+            }
+        }
+        Err(err) => err.kind() == std::io::ErrorKind::PermissionDenied,
+        _ => false,
+    }
 }
 
 /// One CasaOS application in the report, with its mapping (when available).
