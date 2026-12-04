@@ -29,6 +29,10 @@ use crate::{
     state::AppState,
 };
 
+// Serialize ownership changes with the startup snapshot. Otherwise a detach
+// could delete a row after reconciliation read it but before it queues a remount.
+static MOUNT_OWNERSHIP_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// One row of `storage_operations`, as the API returns it.
 #[derive(Debug, Clone)]
 pub struct OperationRow {
@@ -905,6 +909,63 @@ pub struct AdoptedMount {
     pub read_only: bool,
 }
 
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DetachedMount {
+    pub mount_point: String,
+    pub detached: bool,
+}
+
+/// Forget CasaOS mount adoption only. Never unmount, remove files, call the
+/// helper/Docker, or alter CasaOS boot configuration. Only exact /DATA children
+/// are eligible: ordinary RAST-managed mounts must not use this escape hatch.
+/// A missing row is an idempotent success, including when the disk is offline.
+pub(crate) async fn detach_casaos_mount(
+    db: &SqlitePool,
+    mount_point: &str,
+) -> AppResult<DetachedMount> {
+    let eligible = mount_point.strip_prefix("/DATA/").is_some_and(|suffix| {
+        suffix
+            .split('/')
+            .all(|part| !part.is_empty() && part != "." && part != "..")
+    });
+    if !eligible {
+        return Err(AppError::bad_request(
+            "only adopted /DATA child mounts can be detached",
+        ));
+    }
+    let _ownership = MOUNT_OWNERSHIP_LOCK.lock().await;
+    // One atomic statement: no gap between checking the operation journal and
+    // deleting ownership. Refuse any in-flight storage operation conservatively.
+    let deleted: Option<String> = sqlx::query_scalar(
+        "DELETE FROM managed_mounts WHERE mount_point = ? \
+         AND NOT EXISTS (SELECT 1 FROM storage_operations \
+             WHERE state NOT IN ('succeeded', 'failed', 'cancelled')) \
+         RETURNING id",
+    )
+    .bind(mount_point)
+    .fetch_optional(db)
+    .await
+    .map_err(|e| AppError::internal(format!("cannot detach mount adoption: {e}")))?;
+    if deleted.is_none() {
+        let exists: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM managed_mounts WHERE mount_point = ?)")
+                .bind(mount_point)
+                .fetch_one(db)
+                .await
+                .map_err(|e| AppError::internal(format!("cannot check mount adoption: {e}")))?;
+        if exists {
+            return Err(AppError::Conflict(
+                "wait for active storage operations before detaching".into(),
+            ));
+        }
+    }
+    Ok(DetachedMount {
+        mount_point: mount_point.to_string(),
+        detached: deleted.is_some(),
+    })
+}
+
 /// Adopt an observed CasaOS-owned mount as a RAST managed mount (Tahap 5
 /// step 2, proposal §12 + §14.5). Performs no mount syscall: the mount is
 /// already there, and adoption only records desired state `mounted`
@@ -927,6 +988,7 @@ pub(crate) async fn adopt_casaos_mount(
     actor_id: i64,
 ) -> AppResult<AdoptedMount> {
     use crate::host_storage::casaos;
+    let _ownership = MOUNT_OWNERSHIP_LOCK.lock().await;
     let inventory = collect_inventory(config);
     let Some(mount) = inventory
         .mounts
@@ -2057,6 +2119,7 @@ pub async fn run_partition_delete_job(state: AppState, operation_id: String) {
 }
 
 pub async fn reconcile_on_startup(state: AppState) {
+    let _ownership = MOUNT_OWNERSHIP_LOCK.lock().await;
     let db = &state.db;
     let events = &state.events;
     let now = crate::db::now_ms();

@@ -97,6 +97,10 @@ pub fn routes() -> Router<AppState> {
             post(adopt_casaos_mount),
         )
         .route(
+            "/api/admin/storage/casaos/mounts/detach",
+            post(detach_casaos_mount),
+        )
+        .route(
             "/api/admin/storage/casaos/apps/{app}/import",
             post(import_casaos_app),
         )
@@ -1794,6 +1798,46 @@ async fn adopt_casaos_mount(
     )
     .await;
     Ok(Json(adopted))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DetachMountBody {
+    mount_point: String,
+    #[serde(default)]
+    confirm: bool,
+}
+
+/// POST /api/admin/storage/casaos/mounts/detach — cancel adoption metadata,
+/// not a disk unmount. CasaOS regains the report's default ownership; neither
+/// the live mount nor CasaOS/data/container configuration is touched.
+async fn detach_casaos_mount(
+    State(state): State<AppState>,
+    admin: AdminUser,
+    ip: ClientIp,
+    Json(body): Json<DetachMountBody>,
+) -> AppResult<Json<jobs::DetachedMount>> {
+    if !body.confirm {
+        return Err(AppError::bad_request(
+            "explicit mount detach confirmation required",
+        ));
+    }
+    let detached = jobs::detach_casaos_mount(&state.db, &body.mount_point).await?;
+    audit::record_with_events(
+        &state.db,
+        &state.events,
+        AuditLog::new("casaos.mount.detach")
+            .actor(&admin.0)
+            .object("mount", detached.mount_point.clone())
+            .success()
+            .detail(format!(
+                "CasaOS mount adoption detached (removed metadata: {}); no unmount or data changes",
+                detached.detached
+            ))
+            .ip(ip.as_string()),
+    )
+    .await;
+    Ok(Json(detached))
 }
 
 /// POST /api/admin/storage/casaos/apps/{app}/adopt — explicitly register an

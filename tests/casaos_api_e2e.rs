@@ -445,6 +445,194 @@ async fn adopted_app_is_registration_only_and_detach_preserves_source_and_data()
     );
 }
 
+/// Synthetic DB records only: this test never mounts or writes to host /DATA.
+async fn seed_adopted_mount(server: &TestServer, point: &str) {
+    let actor: i64 = sqlx::query_scalar("SELECT id FROM users WHERE username = 'mountadmin'")
+        .fetch_one(&server.state.db)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO managed_mounts (id, filesystem_uuid, last_device_path, mount_point, \
+         filesystem_type, mount_options, desired_state, created_by, created_at, updated_at) \
+         VALUES (?, 'phase5-test-missing-uuid', '/dev/not-a-real-device', ?, 'ext4', \
+         '{\"readOnly\":true,\"options\":[\"nosuid\",\"nodev\",\"noexec\"]}', 'mounted', ?, 1, 1)",
+    )
+    .bind(uuid::Uuid::new_v4().to_string())
+    .bind(point)
+    .bind(actor)
+    .execute(&server.state.db)
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn adopted_mount_survives_reopen_and_reconciliation_without_rebinding_missing_device() {
+    use rast::host_storage::{casaos, jobs};
+    let server = TestServer::start().await;
+    server
+        .create_user("mountadmin", "MountAdmin!234", Role::Admin)
+        .await;
+    let point = "/DATA/phase5-regression";
+    seed_adopted_mount(&server, point).await;
+    let config = server.state.config.as_ref().clone();
+    drop(server.app);
+    server.state.db.close().await;
+    drop(server.state);
+    let restarted = AppState::new(config).await.unwrap();
+    jobs::reconcile_on_startup(restarted.clone()).await;
+    let row: (String, String, String, String, String) = sqlx::query_as(
+        "SELECT mount_point, filesystem_uuid, desired_state, mount_options, last_error FROM managed_mounts",
+    ).fetch_one(&restarted.db).await.unwrap();
+    assert_eq!(row.0, point);
+    assert_eq!(row.1, "phase5-test-missing-uuid");
+    assert_eq!(row.2, "mounted");
+    assert_eq!(
+        serde_json::from_str::<Value>(&row.3).unwrap()["readOnly"],
+        true
+    );
+    assert_eq!(row.4, "device unavailable");
+    assert_eq!(
+        casaos::mount_owner(
+            point,
+            &restarted.config.data_dir,
+            &restarted.config.storage_dir,
+            &[row.0.clone()]
+        ),
+        "rast"
+    );
+    let operations: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM storage_operations")
+        .fetch_one(&restarted.db)
+        .await
+        .unwrap();
+    assert_eq!(
+        operations, 0,
+        "a missing device must not trigger a guessed remount"
+    );
+}
+
+#[tokio::test]
+async fn mount_detach_requires_admin_confirmation_and_only_forgets_casaos_metadata() {
+    use rast::host_storage::{casaos, jobs};
+    let server = TestServer::start().await;
+    server
+        .create_user("mountadmin", "MountAdmin!234", Role::Admin)
+        .await;
+    server
+        .create_user("mountuser", "MountUser!234", Role::User)
+        .await;
+    let admin = server.login("mountadmin", "MountAdmin!234").await;
+    let user = server.login("mountuser", "MountUser!234").await;
+    let point = "/DATA/phase5-regression";
+    seed_adopted_mount(&server, point).await;
+    seed_adopted_mount(&server, "/mnt/phase5-unrelated").await;
+    // A data sentinel lives only in the temporary test directory, not /DATA.
+    let sentinel = server._dir.path().join("sentinel");
+    std::fs::write(&sentinel, b"must remain intact").unwrap();
+    let endpoint = "/api/admin/storage/casaos/mounts/detach";
+    for (headers, body, expected) in [
+        (
+            HeaderMap::new(),
+            json!({"mountPoint":point,"confirm":true}),
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
+            user,
+            json!({"mountPoint":point,"confirm":true}),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            admin.clone(),
+            json!({"mountPoint":point}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            admin.clone(),
+            json!({"mountPoint":"/DATA","confirm":true}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            admin.clone(),
+            json!({"mountPoint":"/mnt/phase5-unrelated","confirm":true}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            admin.clone(),
+            json!({"mountPoint":"/DATA/../etc","confirm":true}),
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        let (status, _, body) = server.request("POST", endpoint, Some(body), headers).await;
+        assert_eq!(status, expected, "{body}");
+    }
+    let actor: i64 = sqlx::query_scalar("SELECT id FROM users WHERE username = 'mountadmin'")
+        .fetch_one(&server.state.db)
+        .await
+        .unwrap();
+    let (operation, _) = jobs::create_operation(
+        &server.state.db,
+        actor,
+        "unmount",
+        point,
+        &json!({"mountPoint":point}),
+    )
+    .await
+    .unwrap();
+    let (status, _, _) = server
+        .request(
+            "POST",
+            endpoint,
+            Some(json!({"mountPoint":point,"confirm":true})),
+            admin.clone(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    sqlx::query("UPDATE storage_operations SET state = 'cancelled' WHERE id = ?")
+        .bind(operation.id)
+        .execute(&server.state.db)
+        .await
+        .unwrap();
+    for expected_detached in [true, false] {
+        let (status, _, body) = server
+            .request(
+                "POST",
+                endpoint,
+                Some(json!({"mountPoint":point,"confirm":true})),
+                admin.clone(),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["mountPoint"], point);
+        assert_eq!(body["detached"], expected_detached);
+    }
+    jobs::reconcile_on_startup(server.state.clone()).await;
+    let points: Vec<String> = sqlx::query_scalar("SELECT mount_point FROM managed_mounts")
+        .fetch_all(&server.state.db)
+        .await
+        .unwrap();
+    assert_eq!(points, vec!["/mnt/phase5-unrelated"]);
+    assert_eq!(
+        casaos::mount_owner(
+            point,
+            &server.state.config.data_dir,
+            &server.state.config.storage_dir,
+            &points
+        ),
+        "casaos"
+    );
+    assert_eq!(std::fs::read(&sentinel).unwrap(), b"must remain intact");
+    let operations: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM storage_operations")
+        .fetch_one(&server.state.db)
+        .await
+        .unwrap();
+    assert_eq!(operations, 1, "detach must not enqueue a mount or unmount");
+    let audits: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM audit_logs WHERE action = 'casaos.mount.detach'")
+            .fetch_one(&server.state.db)
+            .await
+            .unwrap();
+    assert_eq!(audits, 2);
+}
+
 #[tokio::test]
 async fn smb_and_casaos_migration_gates_behave_safely() {
     let srv = TestServer::start().await;
