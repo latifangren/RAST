@@ -1102,3 +1102,200 @@ konflik runtime Docker belum tervalidasi melalui RAST. Tidak ada perbaikan
 konfigurasi atau pengaktifan helper/Docker yang dilakukan. Uji adopsi native,
 handover, autostart, impor/akses SMB, reboot host, dan penghapusan CasaOS tetap
 terbuka dan memerlukan langkah/otorisasi berikutnya.
+
+## Analisis arsitektur dan rencana integrasi Docker (pre-aktivasi) — 5 Desember 2026
+
+Sesuai arahan analisis sebelum aktivasi, dilakukan audit kode sumber mendalam
+dan verifikasi konfigurasi host untuk memetakan bagaimana integrasi Docker pada
+fork RAST dirancang, bagaimana kondisi aktual host, bagaimana interaksi dan
+risiko terhadap container CasaOS pada daemon yang dipakai bersama (*shared daemon*),
+serta menyusun rencana integrasi bertahap yang konkret.
+
+**PENTING: Seluruh langkah pada bagian ini adalah analisis dan perencanaan murni.
+Tidak ada perubahan konfigurasi, instalasi layanan, manipulasi user/grup,
+restart service, atau mutasi Docker yang dieksekusi pada host.**
+
+### 1. Rancangan arsitektur integrasi Docker pada fork RAST
+
+Pemeriksaan kode sumber (`deploy/rast-worker.service`, `src/config.rs`,
+`src/docker/mod.rs`, `src/docker/protocol.rs`, `src/worker/mod.rs`,
+`src/worker/sandbox.rs`, `src/api/docker.rs`, `src/api/casaos_store/adoption.rs`,
+dan `src/main.rs:doctor`) mengonfirmasi prinsip desain berikut:
+
+1. **Pemisahan hak akses (*privilege separation*):**
+   - Proses web utama (`rast.service`, user `rast:rast`, UID `996`) berjalan di
+     bawah pengamanan ketat systemd (`ProtectSystem=strict`, `ProtectHome=yes`,
+     `PrivateTmp=yes`) dan **tidak memiliki akses langsung** ke `/var/run/docker.sock`.
+     User `rast` bukan anggota grup `docker`.
+   - Seluruh operasi Docker didelegasikan ke proses pembantu istimewa (*privileged worker*),
+     yaitu `rast-worker.service`.
+   - Unit worker berjalan dengan `User=rast-worker`, `Group=rast`, dan
+     `SupplementaryGroups=docker`. Biner yang dieksekusi adalah `/usr/local/bin/rast worker`.
+2. **Komunikasi IPC dan kontrol akses socket:**
+   - Komunikasi antara `rast.service` dan `rast-worker.service` menggunakan Unix
+     domain stream socket di `/run/rast/worker.sock`.
+   - Direktori runtime `/run/rast` dikelola systemd dengan `RuntimeDirectoryMode=0750`
+     dan kepemilikan grup `rast`. Socket dibuat dengan izin `0660` milik `rast-worker:rast`.
+   - Autentikasi koneksi ditegakkan di kernel Linux menggunakan *peer credentials*
+     (`SO_PEERCRED`). Worker membaca variabel lingkungan `RAST_WORKER_ALLOWED_UID`
+     (diatur via drop-in systemd `20-peer-uid.conf`) dan langsung menolak koneksi
+     apabila UID pemanggil tidak cocok dengan UID user `rast` (`996`).
+3. **Konfigurasi dan environment:**
+   - Fitur Docker dikontrol oleh boolean `docker_enabled` di `/etc/rast/rast.toml`
+     (default `false`) dan dapat dioverride oleh variabel lingkungan `RAST_DOCKER_ENABLED`.
+   - Lokasi socket worker ditentukan oleh `worker_socket` di `rast.toml` (default
+     `/run/rast/worker.sock`) dan dapat dioverride oleh `RAST_WORKER_SOCKET`.
+4. **Verifikasi worker oleh server dan batas `rast doctor`:**
+   - Server memverifikasi ketersediaan worker melalui `DockerManager::refresh_status()`
+     dan `probe_status()` dengan mengirimkan pesan `WorkerOp::Version`.
+   - Respons memvalidasi versi biner worker (`rastVersion`) terhadap versi server
+     (`crate::VERSION`), mendeteksi status usang (`workerOutdated`), dan membaca
+     versi engine Docker.
+   - Perintah `rast doctor` memeriksa apakah `rast-worker.service` aktif dan
+     socket `/run/rast/worker.sock` merespons.
+   - **Perhatian operasional:** `rast doctor` **bukan perintah read-only**.
+     Implementasinya menulis probe uji `.doctor-probe` ke direktori data dan
+     menjalankan inisialisasi database `db::init` (yang memicu migrasi skema SQLite).
+     Selain itu, exit code `rast doctor` saja tidak cukup sebagai acceptance gate
+     karena versi numerik upstream dan fork sama-sama `0.11.0`; verifikasi worker
+     harus membaca payload status secara eksplisit dan memverifikasi checksum biner.
+5. **Diferensiasi tegas terhadap Storage Helper:**
+   - `rast-worker.service` (Docker worker, `/run/rast/worker.sock`) adalah komponen
+     yang sepenuhnya terpisah dari storage helper (`/run/rast-storage/helper.sock`).
+   - Mengaktifkan Docker worker **tidak menyelesaikan** sembilan kegagalan mapping
+     native CasaOS yang tercatat pada audit live sebelumnya; konfigurasi native
+     tersebut membutuhkan storage helper berhak akses root untuk membaca file
+     konfigurasi CasaOS di `/var/lib/casaos/apps/`.
+
+### 2. Kondisi aktual host (ground truth 5 Desember 2026)
+
+Observasi read-only pada host mengonfirmasi keadaan berikut:
+
+| Parameter | Kondisi Teramati | Keterangan |
+|---|---|---|
+| Konfigurasi `/etc/rast/rast.toml` | `docker_enabled = false` | Tidak ada override `RAST_DOCKER_ENABLED` pada proses RAST live (PID `2259205`). |
+| Status unit `rast-worker.service` | `LoadState=not-found` | Berkas unit belum dipasang di systemd host. |
+| Akun `rast-worker` | Tidak ada | Belum terdaftar di `/etc/passwd` atau `/etc/shadow`. |
+| Socket `/run/rast/worker.sock` | Tidak ada | Direktori `/run/rast` belum dibuat. |
+| User `rast` | UID `996`, GID `996` | Bukan anggota grup `docker`; tidak memiliki hak akses Docker host. |
+| Socket Docker host | `/var/run/docker.sock` | Mode `0660`, kepemilikan `root:docker`. |
+| Daemon Docker | Docker 29.10.1, PID `2385` | Aktif normal, Docker Compose `v5.8.1`. |
+| Container aktif | 12 terdaftar, 7 running | Container berjalan: `alist`, `cloudflared`, `dockhand`, `earnapp`, `honeygain-1`, `honeygain-pot`, `webdav`. |
+| Metadata aplikasi RAST | `apps = 0`, `app_deployments = 0` | Belum ada aplikasi atau deployment yang dikelola RAST. |
+| Direktori data `/var/lib/rast/apps` | Ada, kosong | Mode `0775`, kepemilikan `rast:rast`. |
+
+### 3. Analisis interaksi dan risiko coexistence pada shared Docker daemon
+
+Host ini menjalankan container CasaOS aktif pada daemon Docker yang sama. Docker daemon
+tidak memiliki mekanisme isolasi multi-tenant bawaan pada level socket: setiap entitas
+yang memiliki akses ke daemon memiliki kewenangan administratif setara root terhadap
+semua objek di daemon tersebut.
+
+Hasil audit mendalam terhadap kode sumber mengungkap temuan penting terkait batas
+keamanan dan proteksi:
+
+#### A. Proteksi terisolasi yang terkonfirmasi (aman)
+1. **Scoping direktori aplikasi dan Compose project:**
+   - RAST membatasi path aplikasi di bawah `<data_dir>/apps/<slug>` (canonical path).
+   - Project Compose default diberi prefix `rast-<slug>`.
+   - Validasi protokol (`src/docker/protocol.rs`) membatasi format slug (hanya karakter
+     lowercase alfanumerik dan tanda hubung) dan memastikan file Compose valid
+     tanpa symlink keluar dari root aplikasi.
+2. **Proteksi aplikasi adopsi CasaOS (*registration-only*):**
+   - Proses adopsi (`/api/casaos/store/adopt`) memvalidasi deployment identity secara
+     ketat (mencocokkan nama project Compose, direktori kerja, path konfigurasi,
+     layanan yang berjalan, dan menolak container one-off).
+   - Setelah tervalidasi, adopsi hanya mencatat metadata aplikasi di database RAST
+     dengan flag `adopted_from_casaos: true` dan `start: false`. **Tidak ada deployment
+     atau restart container yang dipicu saat adopsi.**
+   - Aplikasi yang diadopsi dari CasaOS **diblokir dari operasi lifecycle RAST**
+     melalui fungsi `ensure_lifecycle_allowed` (`src/api/apps.rs`), baik sebelum job
+     dimasukkan ke antrean maupun saat eksekusi worker.
+   - Penghapusan aplikasi adopsi di RAST Store hanya melepaskan registrasi (*detach*),
+     tanpa memanggil `docker compose down` atau menghapus data aplikasi.
+3. **Reconcile dan watcher pasif:**
+   - Background loop `reconcile` (`src/docker/reconcile.rs`) dan event watcher
+     (`src/docker/watch.rs`) bersifat pasif: hanya membaca inventaris container dan
+     menangkap event Docker untuk menyinkronkan status ke cache internal. Mereka
+     tidak memaksakan *desired state* dan tidak menghentikan container asing.
+   - Job antrean lama yang berstatus `pending` atau `running` ditandai gagal saat
+     startup server, bukan dijalankan ulang secara otomatis.
+
+#### B. Risiko dan non-guarantees terhadap container CasaOS (perlu mitigasi ketat)
+1. **Endpoint API Docker generik tidak dibatasi kepemilikan RAST:**
+   - Endpoint `/api/docker/containers/*` (`src/api/docker.rs`) menerima ID container
+     heksadesimal arbitrer. Worker menerima ID tersebut dan mengeksekusi perintah
+     Docker CLI (`start`, `stop`, `restart`, `rm --force`).
+   - Meskipun ada validasi konfirmasi nama di API, **worker tidak membatasi eksekusi
+     hanya pada container berlabel RAST**. Jika operator atau skrip memanggil operasi
+     lifecycle pada ID container CasaOS melalui API generik ini, container CasaOS
+     akan langsung terhenti atau terhapus.
+2. **Container Exec / Web Terminal:**
+   - Worker mengizinkan interaksi terminal (`docker exec -it`) ke container apa pun
+     yang berstatus running, asalkan lolos kebijakan bahaya (*dangerous container policy*
+     seperti privileged mode, host PID/IPC, atau bind mount sensitif).
+   - Kebijakan ini **tidak memeriksa kepemilikan RAST atau status adopsi CasaOS**.
+     Sesi exec ke container CasaOS dapat membuka akses shell ke dalam container dan
+     memungkinkan modifikasi data aplikasi CasaOS.
+3. **Manajemen Image dan Prune bersifat global (host-wide):**
+   - Operasi `docker image prune` yang dipicu via RAST mengeksekusi `docker image prune --force`
+     secara host-wide tanpa batasan label RAST.
+   - Hal ini dapat menghapus layer image dangling atau cache yang dibutuhkan CasaOS
+     untuk rollback atau restart aplikasi CasaOS.
+4. **Manajemen Volume:**
+   - Endpoint penghapusan volume menerima nama volume apa pun dan worker mengeksekusi
+     `docker volume rm -- <name>` tanpa verifikasi kepemilikan label RAST.
+5. **Subsistem Terminal Sandbox Worker memicu mutasi otomatis saat startup:**
+   - Begitu `rast-worker.service` dijalankan, subsistem sandbox terminal
+     (`src/worker/sandbox.rs`) otomatis aktif tanpa terpengaruh oleh flag `docker_enabled` server.
+   - Subsistem ini langsung memicu *prewarm* (membangun image `rast-shell:<spec>`
+     jika belum ada dan membersihkan tag usang pada repositori `rast-shell`) serta
+     menjalankan *reaper* setiap 60 detik yang melakukan force-remove (`rm -f`)
+     terhadap container dengan label `rast.shell=1` dan prefix nama `rast-shell-`.
+   - Meskipun aksi ini dibatasi oleh label dan prefix khusus RAST sehingga tidak
+     menghapus container CasaOS, aktivitas ini menghasilkan beban build, I/O disk,
+     dan pemanggilan API Docker otomatis pada daemon host begitu worker menyala.
+
+#### C. Guardrail coexistence yang wajib ditaati
+- Dilarang keras mengeksekusi aksi lifecycle (stop, restart, remove) pada container
+  selain yang memiliki label/prefix `rast-`.
+- Dilarang keras menjalankan perintah prune global (`docker image prune`, `docker volume prune`)
+  selama masa coexistence.
+- Semua aplikasi CasaOS wajib diperlakukan dengan mode *registration-only*; tidak ada
+  cutover lifecycle sebelum verifikasi menyeluruh.
+- Akses ke worker socket harus diisolasi ketat hanya untuk UID user `rast` (`996`).
+
+---
+
+### 4. Rencana integrasi konkret bertahap (perencanaan saja — belum dieksekusi)
+
+Berikut adalah rencana teknis bertahap untuk mengaktifkan integrasi Docker secara
+aman jika otorisasi aktivasi telah diberikan di masa mendatang:
+
+#### Komponen yang harus disiapkan:
+1. Akun sistem `rast-worker` (system user tanpa login shell, grup primer `rast`,
+   grup sekunder `docker`).
+2. Unit systemd `/etc/systemd/system/rast-worker.service` (disalin dari
+   `deploy/rast-worker.service` checkout repositori fork yang sudah terpasang).
+3. Drop-in systemd `/etc/systemd/system/rast-worker.service.d/20-peer-uid.conf`
+   yang mengonfigurasi `Environment=RAST_WORKER_ALLOWED_UID=996`.
+4. File konfigurasi `/etc/rast/rast.toml` dengan `docker_enabled = true`.
+
+#### Urutan langkah dan cara verifikasi:
+
+| Langkah | Aksi Teknis | Verifikasi & Kriteria Lolos |
+|---|---|---|
+| **Langkah 1: Pengambilan Baseline Pra-Aktivasi** | Jalankan audit read-only keadaan host: status layanan, daftar 12 container Docker (PID, start time, ports), mountinfo, dan hash konfigurasi. | Baseline tersimpan rapi; konfirmasi tidak ada anomali pada container CasaOS yang sedang berjalan. |
+| **Langkah 2: Pembuatan Akun & Grup Worker** | Buat user sistem: `sudo useradd -r -s /usr/sbin/nologin -g rast -G docker -d /var/lib/rast rast-worker`. | Periksa `id rast-worker` -> pastikan UID terbuat, grup primer `rast`, dan anggota grup `docker`. Pastikan user `rast` **tetap tidak** dimasukkan ke grup `docker`. |
+| **Langkah 3: Pemasangan Unit & Drop-in UID** | Pasang file unit `rast-worker.service` ke `/etc/systemd/system/` dan buat drop-in `20-peer-uid.conf` berisi `Environment=RAST_WORKER_ALLOWED_UID=996`. Muat ulang systemd: `sudo systemctl daemon-reload`. | `systemctl show rast-worker.service -p FragmentPath -p Environment` menampilkan konfigurasi unit dan UID `996` dengan benar. |
+| **Langkah 4: Startup Terisolasi Worker (Server Tetap Disabled)** | Nyalakan worker secara mandiri: `sudo systemctl start rast-worker.service`. Jangan ubah `docker_enabled` di server terlebih dahulu. | 1. `systemctl is-active rast-worker.service` -> `active`.<br>2. Socket `/run/rast/worker.sock` terbentuk dengan mode `0660` milik `rast-worker:rast`.<br>3. Checksum `/proc/<pid>/exe` cocok dengan `/usr/local/bin/rast` fork.<br>4. Docker daemon dan 7 container CasaOS tetap berjalan tanpa restart (PID dan uptime tidak berubah). |
+| **Langkah 5: Uji Koneksi & Handshake Socket** | Lakukan pengujian read-only lokal pada socket `/run/rast/worker.sock` (sebagai user `rast`) menggunakan frame `WorkerOp::Version`. | Worker mengembalikan payload JSON versi dengan `rastVersion` cocok, tanpa error penolakan UID. Uji negatif: koneksi dari UID lain (misal `nobody`) langsung ditutup oleh worker. |
+| **Langkah 6: Aktivasi Integrasi pada Server RAST** | Perbarui `/etc/rast/rast.toml` dengan `docker_enabled = true`. Restart **hanya** `rast.service`: `sudo systemctl restart rast.service`. | 1. `rast.service` aktif dan mendengarkan port 8720.<br>2. Endpoint `/healthz` mengembalikan `ok`.<br>3. Log journal `rast.service` mencatat inisialisasi Docker manager sukses tanpa error koneksi socket. |
+| **Langkah 7: Verifikasi Status API & Non-Interferensi** | Panggil `GET /api/admin/storage/casaos` menggunakan sesi terautentikasi. Lakukan inspeksi menyeluruh terhadap container host. | 1. Field `dockerAvailable` bernilai `true` dan `dockerReason` bernilai `null`.<br>2. Field `containerCount` atau daftar status melaporkan ketersediaan engine.<br>3. **Kritis:** Semua 7 container CasaOS running (`alist`, `cloudflared`, `dockhand`, `earnapp`, `honeygain-1`, `honeygain-pot`, `webdav`) memiliki uptime dan restart count yang tidak bertambah. |
+| **Langkah 8: Prosedur Rollback Instan (Jika Ada Anomali)** | Jika terjadi error koneksi, degradasi performa, atau gangguan pada container host: kembalikan `docker_enabled = false` di `rast.toml`, restart `rast.service`, lalu hentikan worker: `sudo systemctl stop rast-worker.service`. | Status Docker RAST kembali nonaktif; container CasaOS tetap aman dan tidak terpengaruh. |
+
+**Status Keputusan:** Seluruh rancangan arsitektur, inventarisasi host, analisis
+risiko *shared daemon*, dan rencana kerja bertahap telah tuntas didokumentasikan.
+Sesuai instruksi, **tidak ada eksekusi instalasi atau pengaktifan layanan yang
+dilakukan pada sesi ini**.
+
