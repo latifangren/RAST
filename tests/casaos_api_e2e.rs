@@ -496,7 +496,7 @@ async fn adopted_mount_survives_reopen_and_reconciliation_without_rebinding_miss
             point,
             &restarted.config.data_dir,
             &restarted.config.storage_dir,
-            &[row.0.clone()]
+            std::slice::from_ref(&row.0)
         ),
         "rast"
     );
