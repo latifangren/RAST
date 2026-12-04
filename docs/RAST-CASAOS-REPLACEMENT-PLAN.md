@@ -234,10 +234,11 @@ Dokumen ini menjadi roadmap teknis untuk mengembangkan fork **`dev-rastplus`** a
 
 ### Checklist Implementasi
 - [x] **Inspeksi implementasi tahap 5 dan unit test (`src/host_storage/casaos.rs`, `e549635`):** mount adoption non-`/DATA`, import metadata app, autostart handover, dan `removal_gates` bersifat eksplisit dan non-destruktif; validasi terhadap layanan host live masih terbuka.
-- [ ] **Deployment fork ke `rast.service` (5 Desember 2026): BLOCKED sebelum build.** Startup kandidat memigrasikan database live dari schema 31 ke 41, sehingga rollback biner saja belum menjamin pemulihan; diperlukan persetujuan snapshot/restore database konsisten, migrasi 32–41, dan window verifikasi. [Bukti dan batas rollback](RAST-CASAOS-PHASE5-STAGING.md#preflight-deployment-fork-live-terblokir-rollback-database--5-desember-2026).
-  - [x] Checkout/pull `dev-rastplus` ke `4905e5555a39ae7ca854a8839597e4c222dab9ca`.
-  - [x] Backup biner asli ke `/usr/local/bin/rast.v0.11.0-orig`; hash identik dan cocok dengan executable layanan live.
-  - [ ] Persetujuan cakupan database, snapshot konsisten, build release serial, penggantian biner, serta verifikasi/rollback layanan.
+- [x] **Deployment fork ke `rast.service` (5 Desember 2026):** Biner fork release (`78bdb5b`, SHA-256 `f6564494a86f72c8db42b77bef9349a276a9e0d7a85ccb9e3c46d6db369a689d`) berhasil dipasang di `/usr/local/bin/rast`. Service `active/running` (PID 2259205), listener `192.168.100.40:8720`, `/healthz` ok, migrasi DB 31 → 41 sukses, akun admin terpreservasi, biner asli ter-backup di `/usr/local/bin/rast.v0.11.0-orig`. Perbandingan pascadeploy mengonfirmasi layanan host lain, container, mountinfo, dan konfigurasi tidak berubah. Login admin dengan kredensial nyata BELUM diuji (butuh sesi user nyata); pemeriksaan lanjutan sempat terhenti sejenak oleh error tool `run_officejs is not available here` namun verifikasi inti tervalidasi. [Bukti deployment](RAST-CASAOS-PHASE5-STAGING.md#deployment-fork-live-ke-rastservice--5-desember-2026).
+  - [x] Checkout/pull `dev-rastplus` ke `4905e5555a39ae7ca854a8839597e4c222dab9ca` (HEAD commit docs `78bdb5b`).
+  - [x] Backup biner asli ke `/usr/local/bin/rast.v0.11.0-orig`; hash identik dan cocok dengan executable layanan live (`bf7a96762aeee9ab273469863b77cb04d7e0312a75f7de697694fda67c21d5c4`).
+  - [x] Konfirmasi user atas cakupan database (DB bisa ditimpa, hanya berisi akun login).
+  - [x] Build release serial (`-j 1`, VM mati), verifikasi checksum biner, atomic swap ke `/usr/local/bin/rast`, restart `rast.service`, migrasi DB 31 → 41, `/healthz` ok, aset UI terverifikasi, dan audit non-interferensi host pass.
 - [ ] **Persiapan sebelum validasi host:** inventaris snapshot (container aktif, Compose project, env, mount, share SMB) dan backup `/DATA/AppData` serta Compose files secara read-only.
 - [ ] **Validasi live read-only:** audit `GET /api/admin/storage/casaos` terhadap mount `/DATA` dan container berjalan, tanpa mengubah layanan.
 - [ ] **Uji adopsi aman yang disetujui:** validasi positif mount non-`/DATA`; uji impor metadata app tanpa lifecycle handover; catat bukti dan cara membatalkan setiap langkah.

@@ -761,7 +761,118 @@ sesuai tugas. Bila build gagal sebelum penggantian, biner asli masih terpasang;
 jangan mengklaim rollback pernah diuji. Bila deploy/startup gagal, gunakan
 rencana rollback database+biner yang sudah disetujui, bukan biner saja.
 
-**Status akhir tahap ini:** build, penggantian biner, restart, healthcheck
-kandidat, dan audit admin UI belum dilakukan. Tidak ada kegagalan deploy yang
-memerlukan rollback saat ini, karena deployment belum dicoba. Catatan ini
-belum di-commit/push sambil menunggu keputusan cakupan database.
+**Status akhir tahap preflight:** Preflight selesai dan dicatat pada commit
+`78bdb5b`. Eksekusi penggantian biner ditunda sampai persetujuan cakupan
+database live diberikan oleh operator.
+
+## Deployment fork live ke rast.service — 5 Desember 2026
+
+**BERHASIL DIPASANG (Verifikasi Inti & Non-Interferensi Lolos).** Mengikuti
+persetujuan pengguna pada 01:16 WIB yang mengonfirmasi bahwa database live
+`/var/lib/rast/rast.db` hanya berisi akun login dan dapat menerima migrasi forward
+31 → 41 tanpa seremoni snapshot/rollback database penuh, biner fork release RAST
+berhasil dibangun secara serial (`-j 1`) dan dipasang ke `/usr/local/bin/rast`.
+Layanan `rast.service` aktif (PID 2259205), listener `192.168.100.40:8720` hidup,
+healthcheck `/healthz` merespons `ok`, UI aset valid, migrasi schema 31 → 41
+sukses dengan 1 akun admin lama terpreservasi utuh, dan kondisi host lain
+(layanan, container Docker, mountinfo, file konfigurasi, `/DATA/AppData`) terbukti
+tidak terpengaruh sama sekali.
+
+### Otorisasi dan parameter eksekusi
+
+- **Persetujuan pengguna:** Pengguna menegaskan bahwa database live RAST tidak
+  memuat data berharga yang perlu dipertahankan selain akun login; tabel dan data
+  terkait CasaOS adalah kapabilitas baru fork yang dibuat oleh migrasi 32–41.
+  Pengguna menyetujui deployment biner langsung dengan fallback biner ke
+  `/usr/local/bin/rast.v0.11.0-orig` jika terjadi kegagalan fatal.
+- **Isolasi sumber daya host:** Staging VM `rast-phase5` dipastikan dalam kondisi
+  mati (tidak ada proses QEMU). Sekitar 3,3 GiB RAM tersedia.
+- **Kompilasi serial:** Build biner dilakukan di repo branch `dev-rastplus`
+  (commit `78bdb5b188c69e90f6ad9bed86bfa498e8e49af1`) dengan instruksi:
+  `cargo build --release --locked -j 1`. Kompilasi selesai dalam 8 menit 13 detik
+  tanpa lonjakan memori atau gangguan stabilitas host.
+
+### Identitas biner dan bukti penggantian
+
+| Atribut | Nilai |
+|---|---|
+| Branch / Commit Sumber | `dev-rastplus` @ `78bdb5b188c69e90f6ad9bed86bfa498e8e49af1` |
+| Biner Terpasang | `/usr/local/bin/rast` (root-owned, mode `0755`, 21.639.544 byte) |
+| SHA-256 Biner Terpasang | `f6564494a86f72c8db42b77bef9349a276a9e0d7a85ccb9e3c46d6db369a689d` |
+| Biner Backup (Rollback Target) | `/usr/local/bin/rast.v0.11.0-orig` (mode `0755`, 19.749.528 byte) |
+| SHA-256 Biner Backup | `bf7a96762aeee9ab273469863b77cb04d7e0312a75f7de697694fda67c21d5c4` |
+| Staged Copy Path | `/usr/local/bin/.rast-fork-78bdb5b.new` (disalin dengan `fsync` dan `chown root:root`) |
+| Metode Penggantian | Atomic swap via `os.replace` saat `rast.service` stopped |
+| Waktu Stop & Start Service | 5 Desember 2026 01:30:29 WIB (downtime peralihan ~0,1 detik) |
+
+### Verifikasi layanan, runtime, dan antarmuka web
+
+1. **Status Systemd:**
+   - `rast.service` berstatus `active (running)`, SubState `running`, `NRestarts=0`.
+   - Main PID baru: **`2259205`**.
+   - Checksum file executable running process (`/proc/2259205/exe`) identik dengan
+     SHA-256 kandidat biner (`f6564494...`).
+2. **Listener Jaringan:**
+   - Listener TCP `192.168.100.40:8720` aktif terikat ke PID `2259205`.
+3. **Endpoint HTTP & Bootstrap:**
+   - `GET /healthz` merespons string `ok` (HTTP 200).
+   - `GET /api/bootstrap` merespons `{"setupRequired": false}` (menegaskan sistem
+     telah memiliki konfigurasi akun dan tidak membutuhkan wizard setup baru).
+4. **Validasi Antarmuka Web (UI Assets):**
+   - `GET /` mengembalikan dokumen HTML yang mereferensikan aset frontend build:
+     `/assets/index-BWKERWkF.js` dan `/assets/index-C_PbOqcq.css`.
+   - Kedua aset diunduh dari server live dan hash SHA-256-nya diverifikasi cocok
+     100% dengan artefak frontend lokal (`frontend/dist/`):
+     - JS: `a18063437d0592d20fb5f8ebc31c74a97c645648725b9ecd936b6c8e9c877c93`
+     - CSS: `a881a97236b50cf69c3cc458ff26c6d7d3b4d5881f26868b15ada737a952f9ac`
+
+### Migrasi database dan preservasi akun
+
+Startup biner fork secara otomatis mengeksekusi migrator SQLx terhadap database
+`/var/lib/rast/rast.db`:
+
+- **Migrasi forward 32–41:** Sepuluh migrasi baru diterapkan secara berurutan
+  (`0032_login_lockouts.sql` hingga `0041_smb_shares.sql`).
+- **Verifikasi tabel `_sqlx_migrations`:** Terdapat tepat 41 migrasi sukses
+  (`success = 1`), versi tertinggi **41**. Seluruh checksum SHA-384 migrasi 1–41
+  cocok dengan file sumber di repo.
+- **Preservasi akun pengguna:** Tabel `users` diverifikasi sebelum dan sesudah
+  deployment via SQLite read-only mode. Terdapat 1 akun pengguna terdaftar.
+  Kolom autentikasi (`id`, `username`, `password_hash`, `role`) menghasilkan digest
+  SHA-256 yang identik sebelum dan sesudah migrasi; tidak ada akun yang terhapus,
+  ter-reset, atau berubah hash password-nya.
+
+### Hasil audit non-interferensi host live
+
+Perbandingan komprehensif antara baseline sebelum deploy (`before.json` pukul 01:20 WIB)
+dan sesudah deploy (`after.json` pukul 01:36 WIB) dijalankan menggunakan script
+`/tmp/rast-deploy-after-20261205.py`:
+
+| Parameter Host | Evaluasi | Bukti |
+|---|---|---|
+| Layanan host lain | **PASS:** `other_services_unchanged = true` | Unit `casaos`, `casaos-app-management`, `casaos-local-storage`, `casaos-gateway`, `casaos-message-bus`, `casaos-user-service`, `docker`, `smbd`, `nmbd`, dan `rast-terminal` mempertahankan PID, ActiveState, dan ExecMainStartTimestamp yang identik. |
+| Container Docker | **PASS:** `containers_unchanged = true` | Semua container (status, ports, mounts, restart policy) identik 100%. |
+| Mount host | **PASS:** `mountinfo_unchanged = true` | Isi `/proc/self/mountinfo` tidak mengalami perubahan sedikit pun; mount `/DATA` dan disk tetap utuh. |
+| File konfigurasi | **PASS:** `config_hashes_unchanged = true` | SHA-256 file `/etc/rast/rast.toml`, `/etc/casaos/casaos.conf`, `/etc/casaos/app-management.conf`, `/etc/samba/smb.conf`, `/etc/samba/smb.casa.conf` identik. |
+| Direktori data `/DATA/AppData` | **PASS:** `appdata_top_level_names_unchanged = true` | Daftar subdirektori aplikasi di `/DATA/AppData` identik. |
+| Biner cadangan rollback | **PASS:** `rollback_binary_unchanged = true` | `/usr/local/bin/rast.v0.11.0-orig` utuh dan hash-nya tidak berubah (`bf7a9676...`). |
+
+### Batas pengujian, catatan penting, dan status
+
+1. **Login admin nyata BELUM diuji:**
+   Pemeriksaan saat ini membuktikan bahwa tabel pengguna dan hash password
+   terpreservasi secara utuh di database, serta API bootstrap menandai sistem
+   siap (`setupRequired: false`). Namun, pengujian login administratif interaktif
+   dengan kredensial nyata **belum dilakukan** karena kredensial admin tidak
+   tersedia dalam sesi otomatis ini dan memerlukan sesi pengguna riil.
+2. **Interupsi tool lingkungan:**
+   Pemeriksaan lanjutan pascadeploy sempat terhenti sejenak oleh kesalahan
+   lingkungan tool (`run_officejs is not available here`). Hal ini bukan merupakan
+   kegagalan deployment ataupun gangguan pada layanan host; instalasi biner,
+   migrasi, restart service, dan verifikasi non-interferensi telah selesai
+   dieksekusi dan bukti tersimpan lengkap di host.
+3. **Arsip bukti deployment:**
+   Seluruh log, hash, dan snapshot bukti tersimpan di direktori privat berizin `0700`:
+   `/var/backups/rast-deploy-20261205T012000+0700/` yang memuat `before.json`,
+   `build.json`, `cargo-build.log`, `deployment.json`, `bootstrap-after.json`, dan
+   `after.json`.
