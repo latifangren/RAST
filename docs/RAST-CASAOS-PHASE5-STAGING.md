@@ -659,3 +659,163 @@ launcher guest telah tertutup dan terbukti bekerja.
   container baseline berstatus `exited`), reboot live host, dan penghapusan fisik paket CasaOS
   tetap di luar cakupan pengujian ini dan belum diuji. Layanan aktif host, mount host, dan `/DATA` host
   sama sekali tidak disentuh.
+
+## Persiapan validasi host live (read-only) — 4 Desember 2026
+
+**Inventaris dan backup file-level telah selesai diverifikasi.** Ini hanya
+menutup persiapan host, bukan validasi API live, uji adopsi/import/handover,
+restore aplikasi, atau izin cutover. Berbeda dari bagian pengujian VM di atas,
+target sesi ini adalah host aktif. [Baseline 3 Desember](RAST-CASAOS-PHASE5-LIVE-BASELINE.md)
+tetap menjadi catatan historis; keterbatasan izin baca dan ketiadaan backup
+pada baseline tersebut telah ditangani dalam sesi ini.
+
+### Waktu, kandidat, dan batas operasi
+
+- Inventaris: **4 Desember 2026, 23:00:02–23:00:04 WIB**.
+  Pembuatan arsip: **23:02:48–23:03:46 WIB**.
+  Verifikasi arsip/ekstraksi: **23:05:15–23:06:50 WIB**;
+  pemeriksaan metadata dan extended attributes selesai **23:09:07 WIB**.
+- Branch tetap `fix/casaos-native-adoption`, dengan HEAD awal
+  `d9e7ab3ec62699b53841e1e65d058977d2e1c91f`.
+  `git ls-remote` mengonfirmasi tip `origin/dev-rastplus`
+  `4905e5555a39ae7ca854a8839597e4c222dab9ca` dan tip remote branch kerja yang
+  sama dengan HEAD awal. Tidak ada checkout, merge, deploy, atau build baru.
+- `sudo -n` tersedia untuk pembacaan lengkap data milik root dan penulisan
+  backup terpisah. Tidak ada perubahan izin sumber, layanan, mount, restart
+  policy, atau lifecycle container; VM staging tidak dinyalakan.
+- Tidak ada panggilan API adopsi/import/handover maupun audit API live RAST
+  dalam sesi ini. Tidak ada stop/restart/reload CasaOS, Docker, RAST, atau Samba.
+
+### Snapshot host
+
+| Komponen | Hasil |
+|---|---|
+| CasaOS | `casaos -v`: `v0.4.15` |
+| Docker | Client dan server `29.10.1`; Compose `v5.8.1` |
+| Docker endpoint | Lokal: `unix:///var/run/docker.sock` |
+| `/DATA` | Direktori pada `/dev/sda2`, mount `/`, ext4 `rw,relatime`; bukan mount tersendiri |
+| Disk sekunder | `/dev/sdb1` pada `/mnt/hdd2_HDD-1`, ext4 `rw,noatime`; tidak diadopsi |
+| Isi langsung `/DATA` | `AppData`, `Documents`, `Downloads`, `Gallery`, `Media` |
+| AppData | 20 direktori langsung, 16.513 file reguler, 1.538.239.705 byte logis; tidak ada permission error |
+| Compose | 20 file Compose pada 19 direktori native CasaOS; 4 Compose tambahan di notebook AppData; seluruh referensi Compose pada label container ditemukan |
+| Container | 12 terdaftar: 7 `running`, 5 `exited`; tidak ada container yang dinyalakan/dihentikan |
+| Layanan | Enam unit CasaOS, Docker, RAST, `rast-terminal`, `smbd`, dan `nmbd` tetap `active/running` |
+
+Direktori AppData yang diinventarisasi dan diarsipkan secara rekursif:
+`9router-go`, `alist`, `anaconda3`, `bazarr`, `big-bear-dockhand`,
+`big-bear-seerr`, `blinko`, `casaos-cloudflared`, `config`, `crawl4ai`,
+`gopeed`, `jellyfin`, `multica`, `n8n`, `obsidian`, `prowlarr`, `pycharm`,
+`qbittorrent`, `radarr`, dan `sonarr`.
+
+| Container berjalan | Image | Compose project | Port host | Data/binding penting |
+|---|---|---|---|---|
+| `earnapp` | `ghcr.io/xterna/earnapp:latest` | Tidak ada label | Tidak ada | Docker volume → `/etc/earnapp` |
+| `alist` | `xhofe/alist:latest` | `alist` | `5244/tcp` | `/` → `/host` read/write; AppData `alist/data` → `/opt/alist/data` |
+| `webdav` | `ugeek/webdav:amd64` | `webdav` | `5005/tcp` | `/mnt/hdd2_HDD-1/WebDav` → `/media` |
+| `cloudflared` | `wisdomsky/cloudflared-web:latest` | `cloudflared` | Tidak ada | AppData `casaos-cloudflared/config` → `/config`; Docker volume → `/root/.cloudflared` |
+| `honeygain-pot` | `ghcr.io/xterna/honeygain-pot` | `honeygain` | Tidak ada | Tidak ada mount |
+| `honeygain-1` | `honeygain/honeygain` | `honeygain` | Tidak ada | Tidak ada mount |
+| `dockhand` | `fnsys/dockhand:latest` | `big-bear-dockhand` | `3003/tcp` | AppData `big-bear-dockhand/data` → `/app/data`; socket Docker |
+
+Container yang tetap `exited`: `earnapp1`, `omniroute_old-omniroute_old-1`,
+`9router-go`, `obsidian`, dan `hgi-manager`.
+Inventaris privat mencatat ID, image, status/start time/restart count,
+restart policy, port, mount, label project/path Compose, dan **nama variabel
+Env saja**. Nilai environment runtime tidak disalin ke inventaris atau Git.
+
+Metadata konfigurasi SMB menunjukkan enam share melalui
+`/etc/samba/smb.casa.conf`, dengan `guest ok = Yes`, `read only = No`, dan
+`force user = root`; path mencakup `/mnt` dan `/home/ubuntu`. Konfigurasi ini
+tidak diubah. Tujuan backup `/var/backups` tidak berada di bawah path share
+tersebut. Binding root read/write Alist dan socket Docker Dockhand tetap
+menjadi batas keamanan host yang sudah ada, bukan diperbaiki oleh sesi ini.
+
+### Isi dan lokasi backup privat
+
+Direktori backup, hanya dapat diakses root (`0700`):
+
+```text
+/var/backups/rast-phase5-live-20261204T230300+0700/
+```
+
+Waktu pengambilan yang otoritatif adalah timestamp inventaris/hasil di atas,
+bukan timestamp pada nama direktori. Arsip `appdata-compose.tar` berukuran
+**1.567.692.800 byte**, dengan SHA-256:
+
+```text
+abdbbcf3d9132266485cba2e267c31d6cbfe26ab4f7bff0147e07562ed058178
+```
+
+Cakupan arsip:
+
+- Seluruh pohon `/DATA/AppData`, termasuk file tersembunyi dan symlink tanpa
+  mengikuti targetnya. Empat socket Unix runtime dikecualikan secara eksplisit:
+  `obsidian/config/.XDG/.obsidian-cli.sock`,
+  `obsidian/config/.XDG/wayland-1`,
+  `pycharm/config/.XDG/wayland-0`, dan
+  `pycharm/config/.XDG/wayland-1` (semuanya relatif terhadap AppData).
+- Seluruh pohon `/var/lib/casaos/apps`: 34 file reguler, 460.829 byte logis,
+  termasuk 20 Compose, salinan Compose `.bak`, konfigurasi pendamping, dan
+  `.env` Honeygain. Empat Compose notebook di bawah AppData ikut terarsip,
+  tetapi bukan bukti empat aplikasi CasaOS tambahan yang berjalan.
+- Total **21.837 entri terarsip**: 16.547 file reguler, 5.286 direktori, dan
+  4 symlink. UID/GID numerik, mode, sparse files, ACL, dan extended attributes
+  diminta melalui GNU tar (`--format=pax --numeric-owner --sparse --acls
+  --xattrs --xattrs-include=*`). Daftar sumber eksplisit memakai
+  `--no-recursion --null --verbatim-files-from`; file/direktori dibaca dengan
+  `O_NOATIME`/`--atime-preserve=system`.
+
+Bukti pendamping di direktori yang sama: `inventory-before.json`,
+`inventory-after.json`, `sources.nul`, `archive-result.json`,
+`archive-manifest.json`, `verification.json`, `metadata-verification.json`,
+log stdout/stderr tar, serta tiga skrip audit `inventory.py`, `backup.py`,
+dan `verify.py`. `SHA256SUMS` memuat checksum arsip;
+`EVIDENCE-SHA256SUMS` memuat checksum 16 file bukti termasuk arsip.
+File bukti dan arsip ditutup dengan mode owner-read-only **`0400`** setelah
+verifikasi. Nilai rahasia mungkin ada di arsip Compose/AppData, sehingga
+arsip, inventaris mentah, hasil ekstraksi, dan skrip audit **tidak masuk Git**.
+
+### Hasil verifikasi dan batas jaminan
+
+- Pembuatan arsip dan ekstraksi terisolasi: **exit 0**, stderr kosong.
+  Hasil ekstraksi dipertahankan di `verify-restore/` di bawah direktori backup,
+  bukan pada `/DATA` atau `/var/lib/casaos/apps`.
+- Keanggotaan arsip cocok dengan seluruh daftar sumber selain empat socket.
+  **16.547/16.547 file** cocok SHA-256 antara arsip dan ekstraksi; file sumber
+  juga cocok saat dibaca ulang. Tidak ada file baru/hilang, drift konten,
+  atau error pembacaan pada pemeriksaan ulang.
+- Tipe, UID/GID, dan mode semua entri hasil ekstraksi cocok dengan arsip;
+  extended attributes sumber dan ekstraksi cocok pada **21.837/21.837 entri**.
+  Perbandingan metadata sumber sebelum/sesudah tidak menemukan perubahan tipe,
+  mode, UID/GID, ukuran, `mtime`, atau `ctime`.
+- **Efek baca yang tercatat:** `atime` empat symlink berubah akibat `readlink`:
+  `big-bear-seerr/config/logs/.machinelogs.json`,
+  `big-bear-seerr/config/logs/seerr.log`,
+  `obsidian/config/.XDG/selkies-cups/bin/daemon`, dan
+  `obsidian/config/.XDG/selkies-cups/bin/filter` (relatif terhadap AppData).
+  Timestamp akses tidak dipulihkan karena pemulihan akan menulis ke sumber.
+  Dengan demikian, klaim read-only di sini berarti tidak ada operasi penulisan
+  sumber, **bukan** jaminan bahwa seluruh metadata akses filesystem identik.
+- State, PID, dan start time sebelas layanan tidak berubah. ID, state,
+  start time, restart count, restart policy, port, dan mount container tetap
+  sama. `/proc/self/mountinfo` serta hash dua konfigurasi CasaOS dan dua
+  konfigurasi Samba yang ditemukan juga identik sebelum/sesudah.
+- Backup adalah salinan **file-level online**, bukan snapshot atomik atau
+  application-consistent. Lulus hash/ekstraksi tidak membuktikan recovery
+  database/aplikasi. Backup berada pada filesystem root yang sama dengan
+  `/DATA`, bukan salinan off-host atau perlindungan terhadap kerusakan disk.
+- Tidak dicakup: Docker volume di `/var/lib/docker/volumes`, bind data di luar
+  AppData seperti WebDav dan `/data/docker/volumes/omniroute-data/_data`,
+  image/container writable layer, sisa isi `/DATA`, database/config RAST,
+  serta target symlink absolut `/usr/lib/cups/daemon` dan `/usr/lib/cups/filter`.
+  Enam share SMB hanya diinventarisasi, bukan seluruh datanya di-backup.
+
+**Persetujuan yang diperlukan sebelum melangkah lebih jauh:** audit API live
+memerlukan endpoint/build RAST yang benar dan akses admin yang disetujui;
+jangan restart/deploy layanan untuk mendapatkannya dalam scope ini. Backup
+application-consistent memerlukan prosedur backup online spesifik aplikasi
+atau persetujuan window quiesce/stop yang menyebut container, durasi, dan
+langkah rollback; restore aplikasi harus diuji di target terisolasi.
+Adopsi/import/handover host, perubahan Samba/mount/restart policy, reboot,
+cutover, dan penghapusan CasaOS memerlukan persetujuan perubahan tersendiri.
+Tidak ada langkah tersebut yang dijalankan dalam sesi persiapan ini.
