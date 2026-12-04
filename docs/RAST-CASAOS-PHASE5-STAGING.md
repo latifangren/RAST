@@ -859,12 +859,12 @@ dan sesudah deploy (`after.json` pukul 01:36 WIB) dijalankan menggunakan script
 
 ### Batas pengujian, catatan penting, dan status
 
-1. **Login admin nyata BELUM diuji:**
-   Pemeriksaan saat ini membuktikan bahwa tabel pengguna dan hash password
-   terpreservasi secara utuh di database, serta API bootstrap menandai sistem
-   siap (`setupRequired: false`). Namun, pengujian login administratif interaktif
-   dengan kredensial nyata **belum dilakukan** karena kredensial admin tidak
-   tersedia dalam sesi otomatis ini dan memerlukan sesi pengguna riil.
+1. **Status login pada healthcheck awal (01:30 WIB): BELUM diuji.**
+   Saat itu, pemeriksaan hanya membuktikan preservasi akun dan hash password
+   serta `setupRequired: false`; login interaktif belum dilakukan. Batas ini
+   kemudian ditutup: pengguna mengonfirmasi dashboard terbuka dengan akun lama
+   pada 5 Desember 2026 02:42 WIB, dan tes login API yang diotorisasi pengguna
+   berhasil pada 02:53 WIB. Lihat hasil validasi live read-only di bawah.
 2. **Interupsi tool lingkungan:**
    Pemeriksaan lanjutan pascadeploy sempat terhenti sejenak oleh kesalahan
    lingkungan tool (`run_officejs is not available here`). Hal ini bukan merupakan
@@ -876,3 +876,229 @@ dan sesudah deploy (`after.json` pukul 01:36 WIB) dijalankan menggunakan script
    `/var/backups/rast-deploy-20261205T012000+0700/` yang memuat `before.json`,
    `build.json`, `cargo-build.log`, `deployment.json`, `bootstrap-after.json`, dan
    `after.json`.
+
+## Validasi live read-only — 5 Desember 2026
+
+**PASS TERBATAS: autentikasi, inventaris AppData, dan mount namespace RAST cocok;
+mapping native, runtime container melalui RAST, serta konflik port belum tervalidasi.**
+Tidak ditemukan mismatch pada field yang dapat dibandingkan. Tidak dilakukan
+adopsi, impor, handover, perubahan konfigurasi, restart layanan, mount/unmount,
+atau operasi lifecycle container. Kekurangan kapabilitas dicatat di bawah,
+bukan dianggap sebagai keberhasilan pengujian adopsi.
+
+### Sumber bukti, waktu, dan batas otorisasi
+
+- Pengguna mengonfirmasi login dengan akun lama dan dashboard terbuka pada
+  **5 Desember 2026 02:42 WIB**; ini menutup pemeriksaan login deployment.
+- Ringkasan respons browser yang diberikan pengguna memiliki
+  `generatedAtMs = 1796413397589`, tepat **02:43:17.589 WIB**. Pesan berisi
+  ringkasan field dan daftar aplikasi, bukan arsip JSON lengkap; karenanya
+  ringkasan itu tidak dijadikan bukti perbandingan byte-for-byte.
+- Ground truth dikumpulkan pada **02:46–02:53 WIB** melalui mountinfo shell
+  dan proses RAST, `df -PT`, metadata Docker/label Compose, pemindaian direktori
+  AppData, metadata/checksum Compose native, `testparm`, serta `smbstatus --json`.
+  Pemindaian direktori dan pembacaan checksum memakai `O_NOATIME`; isi Compose,
+  environment container, password, dan token tidak dicetak atau diarsipkan.
+- Setelah pengguna secara eksplisit mengizinkan tes autentikasi, satu
+  `POST /api/auth/login` menghasilkan **HTTP 200** dan cookie `rast_session`.
+  Dengan cookie tersebut, `GET /api/admin/storage/casaos` menghasilkan
+  **HTTP 200**, `generatedAtMs = 1796413983865` (**02:53:03.865 WIB**).
+  Respons langsung inilah yang dibandingkan secara terstruktur dengan host.
+- Password dan cookie hanya digunakan di memori selama tes, tidak ditulis ke
+  file, dokumen, commit, atau output tes. Cookie jar dibersihkan setelah tes.
+  Tidak dilakukan bypass autentikasi, pengambilan sesi pengguna lain, perubahan
+  akun, atau penggunaan kredensial untuk layanan lain. Efek autentikasi normal
+  pada state sesi RAST berada dalam izin tes login; tidak ada reset database.
+- Tidak dibuat file bukti baru atau penimpaan arsip deployment. Hasil tersanitasi
+  dicatat di dokumen ini; hanya dua dokumen Phase 5 yang diedit. Pemeriksaan
+  browser visual tambahan tidak dijalankan oleh agen; bukti dashboard berasal
+  dari konfirmasi pengguna, bukan klaim inspeksi UI oleh agen.
+
+### Mount dan kepemilikan: cocok dengan namespace yang dibaca endpoint
+
+Endpoint membaca mount table **namespace proses `rast.service`**, bukan salinan
+literal namespace shell host. Ground truth shell mempunyai **56 entri**,
+sedangkan `/proc/2259205/mountinfo` mempunyai **72 entri**. Namespace berbeda
+(`mnt:[4026531832]` vs `mnt:[4026532355]`): unit memakai `PrivateTmp=yes`,
+`ProtectHome=yes`, `ProtectSystem=strict`, serta
+`ReadWritePaths=/var/lib/rast /srv/rast`. Walaupun `PrivateMounts=no`, sandbox
+systemd tetap membentuk namespace terpisah. Entri sandbox ini bukan disk baru
+atau mount host yang diadopsi oleh RAST.
+
+Perbandingan multiset `(mountPoint, source, filesystem)` atas respons langsung
+memberi **72 lawan 72, missing = [], extra = []**. Mountinfo proses stabil
+sebelum dan sesudah GET. Semua label `owner` cocok dengan aturan
+`mount_owner` pada `src/host_storage/casaos.rs`: `/` dan `/boot/efi` adalah
+`system`, direktori data/storage RAST adalah `rast`, dan mount lain yang tidak
+dikenali tetap `unknown`. Label ini klasifikasi aplikasi, bukan UID pemilik
+filesystem atau bukti adopsi.
+
+| Klaim endpoint | Ground truth | Hasil |
+|---|---|---|
+| `/DATA`, `/DATA/AppData` ada dan berupa direktori | Keduanya direktori nyata, bukan symlink | Cocok; `detected=true`, kedua marker valid |
+| `dataIsMount=false` | Tidak ada mountpoint tepat `/DATA` dalam kedua namespace; `df -PT` menempatkan `/DATA` dan AppData pada `/dev/sda2`, ext4, mount `/` | Cocok; jangan menyebut `/DATA` sebagai mount tersendiri |
+| `/` → `/dev/sda2`, ext4; `/boot/efi` → `/dev/sda1`, vfat | Sama pada host dan namespace RAST | Cocok; owner `system` |
+| `/mnt/hdd2_HDD-1` → `/dev/sdb1`, ext4 | Sama pada kedua namespace dan `df` | Cocok |
+| Mount Google Drive di `/mnt/latifangren_google_drive_1784483483` | Sumber `latifangren_google_drive_1784483483:`, `fuse.rclone` | Cocok |
+| `/run`, `/run/lock`, `/run/qemu`, `/run/snapd/ns` | tmpfs; `/run/snapd/ns` mempunyai root `/snapd/ns` | Cocok |
+| 7 Docker network namespace dan 7 overlay Docker | Kedua namespace memiliki 7 `/run/docker/netns/*` dan 7 filesystem overlay | Cocok; keberadaan mount bukan pemeriksaan Docker API RAST |
+| 7 snap squashfs | loop0–loop5: core24/2124, core24/2307, go/11382, go/11411, snapd/28254, snapd/28332; loop6: lxd/41505 | Cocok |
+| `/run/openbot/doc`, `fuse.portal` | Ada pada namespace RAST; lokasi portal host tidak harus identik akibat sandbox | Cocok dalam namespace RAST |
+| `/sys`, `/proc`, submount dan perangkat virtual | Seluruh entri tercakup dalam perbandingan 72 tuple, termasuk `/dev/pts`, `/dev/shm`, `/dev/mqueue`, `/dev/hugepages` | Cocok |
+| `/home`, `/root`, `/run/credentials`, `/run/systemd/incoming`, `/run/user`, `/usr/lib/modules` | Mount sandbox/tmpfs pada namespace RAST, tidak seluruhnya mount literal namespace shell | Cocok dalam namespace RAST; batas visibilitas host dicatat |
+| `/srv/rast`, `/var/lib/rast` → `/dev/sda2`, ext4, owner `rast` | Bind writable sandbox untuk dua path konfigurasi RAST; pada shell keduanya berada di `/` | Cocok; bukan dua disk baru dan bukan adoption |
+| `/tmp`, `/var/tmp` → `/dev/sda2`, ext4 | Private tmp systemd untuk RAST | Cocok dalam namespace RAST |
+
+SHA-256 mountinfo saat observasi:
+
+- Host: `c0a3e9c54042e6667b8bb66529b0c006b633b0a605fb5fff93b5b8de0332a822`.
+- Proses RAST: `b78632335ce3e4e9a4d2bfb843164e390b663f3549f188ac70ce60c0679a838c`.
+
+### AppData: 20 dari 20 direktori cocok
+
+`appdataPath=/DATA/AppData`, `appdataReadable=true`, `appdataError=null` cocok
+dengan pembacaan direktori yang berhasil. Seluruh nama, jumlah anak langsung
+(`entries`), dan flag `nativeAdoptionSource` cocok. `entries` bukan jumlah file
+rekursif, dan direktori AppData bukan daftar container yang sedang berjalan.
+
+| Aplikasi | entries: endpoint = host | nativeAdoptionSource | mappingError |
+|---|---|---|---|
+| 9router-go | 1 | true | N |
+| alist | 1 | true | N |
+| anaconda3 | 1 | true | N |
+| bazarr | 1 | false | null |
+| big-bear-dockhand | 1 | true | N |
+| big-bear-seerr | 1 | false | null |
+| blinko | 2 | true | N |
+| casaos-cloudflared | 1 | false | null |
+| config | 10 | false | null |
+| crawl4ai | 3 | false | null |
+| gopeed | 1 | true | N |
+| jellyfin | 1 | false | null |
+| multica | 2 | true | N |
+| n8n | 5 | false | null |
+| obsidian | 1 | true | N |
+| prowlarr | 1 | true | N |
+| pycharm | 1 | false | null |
+| qbittorrent | 1 | false | null |
+| radarr | 1 | false | null |
+| sonarr | 1 | false | null |
+
+Semua 20 app mempunyai `compose=null`, `mapping=null`, `mappingSkipped=false`.
+Tidak ada file Compose kandidat (`docker-compose.yml`, `docker-compose.yaml`,
+`compose.yml`, `compose.yaml`) langsung di direktori AppData aplikasi.
+Compose native adalah sumber terpisah di `/var/lib/casaos/apps/<app>/docker-compose.yml`;
+`compose=null` di AppData tidak berarti Compose native tidak ada.
+
+**N** adalah error identik pada sembilan aplikasi native:
+
+```text
+unavailable: cannot read native CasaOS configuration; check that the RAST storage helper is up to date and running
+```
+
+Sembilan file native tersebut benar-benar ada dan bisa dibaca sebagai root.
+Metadata/checksum diperiksa tanpa mencetak YAML atau environment/secret:
+`9router-go` mode `0664`, `multica` mode `0644`, tujuh lainnya mode `0600`.
+Sebaliknya, socket storage helper yang sebenarnya
+**`/run/rast-storage/helper.sock` tidak ada**, baik pada host maupun root proses
+RAST; tidak ada listener di path itu, tidak ada override
+`RAST_STORAGE_HELPER_SOCKET`, dan proses `rast` yang hidup hanya `rast serve`.
+Daftar unit hanya memuat `rast.service` dan `rast-terminal.service`. Jadi
+kegagalan mapping konsisten dengan helper yang tidak berjalan/tersedia, bukan
+dengan hilangnya sembilan file konfigurasi native. Socket ini **berbeda** dari
+Docker worker `/run/rast/worker.sock`, yang juga tidak ada.
+
+`mappingSkipped=false` tidak berarti mapping berhasil: pada sembilan app
+terjadi percobaan yang gagal dan menghasilkan `mappingError`; sebelas app
+non-native tanpa Compose tidak mempunyai mapping dan error-nya null.
+Mengaktifkan/menyiapkan helper memerlukan otorisasi perubahan tersendiri; tidak
+dilakukan dalam audit ini. Uji adopsi native tetap belum boleh diklaim lolos.
+
+### Docker dan Compose: ground truth tersedia, integrasi RAST nonaktif
+
+Docker daemon host aktif. Ada **12 container: 7 running, 5 exited**. Tabel
+berikut berasal dari inspect metadata/label, bukan environment container.
+
+| Container | ID pendek | Status | Compose project / service |
+|---|---|---|---|
+| 9router-go | 4c56ef3ce482 | exited | 9router-go / 9router-go |
+| alist | 776c47b44de2 | running | alist / alist |
+| cloudflared | 4170a2b9bca2 | running | cloudflared / cloudflared |
+| dockhand | d69f3c74300b | running | big-bear-dockhand / app |
+| earnapp | db7403dd77fa | running | Tidak ada label Compose |
+| earnapp1 | 71fd739865c5 | exited | Tidak ada label Compose |
+| hgi-manager | dd98263395a1 | exited | hgi-manager / hgi-manager |
+| honeygain-1 | a86abf5418e7 | running | honeygain / honeygain |
+| honeygain-pot | 63a2801c0a79 | running | honeygain / honeygain-pot |
+| obsidian | d22b7385e8cb | exited | obsidian / obsidian |
+| omniroute_old-omniroute_old-1 | 3793e39958d2 | exited | omniroute_old / omniroute_old |
+| webdav | e30a523efbdd | running | webdav / webdav |
+
+Label Compose menunjuk `/var/lib/casaos/apps/<direktori>/docker-compose.yml`
+untuk `9router-go`, `alist`, `big-bear-dockhand`, `cloudflared`, `hgi-manager`,
+`honeygain`, `obsidian`, `omniroute`, dan `webdav`. Nama direktori konfigurasi
+`omniroute` berbeda dari project `omniroute_old`; label ini dicatat apa adanya.
+Tidak ada alasan menyamakan 20 direktori AppData dengan 12 container atau 7
+container berjalan, maupun menganggap beda nama `cloudflared` dan
+`casaos-cloudflared` otomatis sebagai kesalahan mapping.
+
+- `dockerAvailable=false` dan alasan persis
+  `Docker integration is disabled (RAST_DOCKER_ENABLED=false)` sesuai
+  `/etc/rast/rast.toml`: **`docker_enabled = false`**. Tidak ditemukan override
+  `RAST_DOCKER_ENABLED` pada environment proses; pesan itu menyebut nama env
+  sebagai opsi konfigurasi, bukan bukti adanya variabel env bernilai false.
+- Ini status **integrasi RAST**, bukan klaim bahwa daemon Docker mati. Daemon
+  aktif dan tujuh container benar-benar running. Endpoint tidak menyediakan
+  inventaris runtime/mapping yang dapat dicocokkan pada konfigurasi sekarang.
+- `portConflicts=[]` teramati, tetapi **bukan bukti tidak ada konflik port**:
+  mapping native gagal dan integrasi Docker nonaktif. Validasi runtime, ports,
+  dan mapping container melalui RAST masih terbuka.
+- `imports=[]` dan `adoptedMounts=[]` cocok dengan SQLite `mode=ro` /
+  `query_only=ON`: masing-masing **0 row** pada `casaos_app_imports` dan
+  `managed_mounts`. Tidak ada tabel autentikasi/kredensial yang dibaca untuk
+  perbandingan ini.
+
+### SMB: inventaris read-only, bukan tes akses klien
+
+`smbd` dan `nmbd` aktif/running dengan PID `1727973` dan `1728121`.
+`testparm --suppress-prompt --verbose` sukses (exit 0). Enam share efektif
+berikut semuanya melaporkan `read only = No` dan `guest ok = Yes`:
+
+| Share | Path konfigurasi |
+|---|---|
+| hdd2_HDD | `/mnt/hdd2_HDD` |
+| mnt | `/mnt` |
+| latifangren_google_drive_1784483483 | `/mnt/latifangren_google_drive_1784483483` |
+| hdd2_HDD-1 | `/mnt/hdd2_HDD-1` |
+| magpie | `/mnt/hdd2_HDD-1/magpie` |
+| ubuntu | `/home/ubuntu` |
+
+`smbstatus --json` sukses dan melaporkan **0 sesi, 0 koneksi share aktif** pada
+waktu pengamatan. Share terkonfigurasi tidak berarti sedang dipakai atau
+sudah diuji aksesnya. Tidak dilakukan login SMB, probe akses klien, edit,
+reload Samba, atau impor share. Respons `GET /api/admin/storage/casaos` tidak
+memuat daftar share SMB; pencocokan SMB melalui endpoint lain di luar tes ini.
+
+### Kontrol non-interferensi dan keputusan checklist
+
+Pemeriksaan read-only pada **02:53:48 WIB** membandingkan keadaan host dengan
+`/var/backups/rast-deploy-20261205T012000+0700/after.json` (baseline 01:36 WIB),
+tanpa menimpa file bukti tersebut. Semua hasil berikut true:
+
+- Layanan yang dipantau, termasuk RAST: PID, ActiveState, SubState, dan waktu
+  start identik; tidak ada restart. PID RAST tetap `2259205`.
+- Semua container: ID, status, waktu start, restart count/policy, bind mounts,
+  serta port mapping identik.
+- Mountinfo namespace host identik.
+- Hash konfigurasi RAST, CasaOS, dan Samba identik.
+- Nama top-level AppData identik. Ini bukan verifikasi byte-for-byte seluruh
+  isi AppData yang tetap dapat ditulis normal oleh aplikasi berjalan.
+
+Item **validasi live read-only dicentang dengan batas eksplisit**: login dan
+GET audit berhasil; 72 mount namespace RAST, 20 direktori AppData, serta
+metadata impor/adopsi cocok. Tidak ada mismatch data pada bagian tersebut.
+Sembilan kegagalan mapping native adalah keterbatasan helper; inventaris dan
+konflik runtime Docker belum tervalidasi melalui RAST. Tidak ada perbaikan
+konfigurasi atau pengaktifan helper/Docker yang dilakukan. Uji adopsi native,
+handover, autostart, impor/akses SMB, reboot host, dan penghapusan CasaOS tetap
+terbuka dan memerlukan langkah/otorisasi berikutnya.
