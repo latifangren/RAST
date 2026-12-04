@@ -1769,3 +1769,148 @@ diam-diam terhadap perubahan layanan, atau perubahan kode untuk meloloskan
 gate. Dibutuhkan keputusan atas restart tersebut dan baseline layanan yang
 disetujui (atau investigasi kestabilan CasaOS) sebelum percobaan baru.
 
+## Diagnosis restart CasaOS: ketidakstabilan heap berulang — 5 Desember 2026
+
+**Putusan operasional: Tahan retry aktivasi Docker.** Berdasarkan hasil
+investigasi mendalam berbasis bukti *read-only*, crash `casaos.service` pada
+**04:47:55 WIB** **bukan kejadian tunggal (one-off)** dan bukan dipicu oleh
+aktivitas RAST. Di host ini terbukti terdapat pola ketidakstabilan *runtime heap
+Go* yang kronis dan berulang pada biner CasaOS yang terpasang.
+
+Memberikan lampu hijau untuk *retry* aktivasi Docker atas asumsi bahwa CasaOS
+stabil tidak dapat dibenarkan secara teknis. Sekalipun jendela observasi pasca-gate
+70 detik nantinya dapat dilewati, hal tersebut tidak membuktikan bahwa CasaOS telah
+stabil, karena crash heap dapat terjadi sewaktu-waktu di luar jendela observasi
+singkat.
+
+Status host tetap dipertahankan pada kondisi aman, nonaktif, dan tanpa mutasi:
+- `docker_enabled = false` di `/etc/rast/rast.toml`;
+- `rast.service` aktif dan sehat (`/healthz` 200 OK, listener `192.168.100.40:8720`, PID **2334003**);
+- `rast-worker.service` dalam kondisi stopped/inactive (PID 0) dan disabled;
+- Tidak ada modifikasi host, tidak ada perubahan konfigurasi, tidak ada restart layanan, dan tidak ada instalasi/penghapusan paket baru.
+
+### 1. Kronologi dan bukti crash 04:47:55 WIB
+
+Pemeriksaan log native `/var/log/casaos/log.log` dan journal systemd pada rentang
+waktu kejadian mengonfirmasi urutan fakta berikut (5 Desember 2026, WIB):
+
+| Waktu (WIB) | Bukti kejadian |
+|---|---|
+| 04:43:05.068 | Baris terakhir log native `/var/log/casaos/log.log` sebelum crash: deteksi CPU thermal zone `x86_pkg_temp` (level `info`). |
+| 04:47:54.037 | Request HTTP terakhir yang tercatat selesai: `POST /v1/notify/system_status`, HTTP **200**, tanpa pesan error. |
+| 04:47:55.043 | Journal proses CasaOS mencatat fatal error runtime Go: **`fatal error: found pointer to free object`**. |
+| 04:47:55.059 | systemd PID 1 mencatat proses lama (PID **2303112**) keluar: **`status=2/INVALIDARGUMENT`**, result `'exit-code'`. |
+| 04:47:55.393 | systemd menjadwalkan restart otomatis; restart counter naik menjadi **22**. |
+| 04:47:55.917 | Proses baru (PID **2367609**) aktif kembali melayani request. |
+
+Stack trace fatal runtime Go pada journal proses CasaOS mencakup:
+```text
+runtime.throw
+runtime.(*mspan).reportZombies
+runtime.(*sweepLocked).sweep
+runtime.(*mcentral).uncacheSpan
+```
+
+**Temuan teknis penting:**
+1. Crash fatal terjadi di dalam fase pembersihan (*sweep*) Garbage Collector Go saat
+   GC mendeteksi adanya pointer yang mengarah ke objek heap yang sudah dibebaskan
+   (*found pointer to free object*).
+2. Status systemd `INVALIDARGUMENT` adalah pemetaan bawaan systemd untuk proses yang
+   keluar dengan exit code 2 (standar unhandled fatal throw/panic pada Go runtime),
+   **bukan** bukti bahwa argumen baris perintah CLI salah atau sintaks berkas
+   konfigurasi tidak valid.
+3. Baris stderr terakhir dari proses lama sebelum exit adalah frame
+   `os/exec/exec.go:732` (bagian dari dump goroutine traceback Go), bukan pesan
+   kegagalan eksekusi child process eksternal.
+
+### 2. Riwayat restart: 44 crash fatal berkode 2 lintas boot
+
+Pemeriksaan log journal persisten systemd yang mencakup 3 sesi boot sejak
+**30 November 2026** membuktikan bahwa crash ini merupakan kegagalan berulang:
+
+- Ditemukan total **44 kali exit berkode 2** pada `casaos.service`.
+- **43 dari 44 exit** secara eksplisit memuat pesan fatal corruption heap Go:
+  - **34 kali:** `fatal error: found pointer to free object`
+  - **9 kali:** `fatal error: found bad pointer in Go heap (incorrect use of unsafe or cgo?)`
+- Pada boot yang sedang berjalan saat ini (dimulai **2 Desember 2026 09:45:31 WIB**),
+  telah terjadi **22 kali crash**, konsisten dengan nilai counter `NRestarts=22`.
+- Interval antarkejadian crash dalam boot yang sama sangat bervariasi:
+  - Minimum: sekitar **3 menit 35 detik**;
+  - Median: **112,92 menit** (~1,88 jam);
+  - Maksimum: **7 jam 55 menit**.
+
+Daftar lengkap timestamp exit code 2 yang tercatat (WIB):
+- **30 November 2026 (8 kali):** 09:31:48, 10:37:28, 11:46:43, 13:09:33, 13:36:53, 13:59:18, 19:28:18, 22:35:23.
+- **1 Desember 2026 (10 kali):** 02:03:13, 02:06:48, 02:29:38, 04:00:53, 10:29:09, 13:31:14, 14:53:49, 15:01:54, 16:23:54, 22:02:49.
+- **2 Desember 2026 (8 kali):** 00:05:39, 02:01:24, 03:38:19, 05:56:49, 14:17:06, 16:58:00, 20:24:05, 20:56:55.
+- **3 Desember 2026 (12 kali):** 00:35:25, 01:30:20, 02:30:45, 02:52:35, 04:28:50, 04:37:35, 05:52:15, 09:26:15, 11:26:15, 12:18:50, 18:10:30, 23:34:35.
+- **4 Desember 2026 (4 kali):** 01:27:50, 09:22:50, 13:26:50, 19:46:30.
+- **5 Desember 2026 (2 kali):** 03:02:00, 04:47:55.
+
+Data ini adalah batas riwayat journal yang tersimpan di host, bukan klaim bahwa
+masalah pertama kali bermula pada 30 November. Namun, riwayat ini membuktikan
+secara konklusif bahwa restart 04:47:55 WIB adalah manifestasi kronis dari
+ketidakstabilan yang sudah ada sebelumnya.
+
+### 3. Analisis korelasi dengan penghapusan aplikasi pengguna
+
+Pengguna menghapus container `9router-go` dan `obsidian` beserta image-nya pada
+pukul **04:19 WIB** (28 menit sebelum crash 04:47:55 WIB). Dilakukan evaluasi
+korelasi:
+
+1. **Bukan akar penyebab:** Pola 44 crash dengan tanda fatal heap yang sama sudah
+   terjadi berulang kali sebelum 5 Desember 2026, jauh sebelum kedua aplikasi
+   tersebut dihapus pengguna dan sebelum fork RAST di-deploy.
+2. **Ketiadaan jejak operasi penghapusan pada log CasaOS:** Pencarian pada log native
+   `/var/log/casaos/log.log` pada jendela 04:15–04:50 WIB tidak menemukan entri nama
+   `9router-go`, `obsidian`, maupun kata kunci operasi `delete`, `remove`,
+   `uninstall`, atau `reconcile`. Log `casaos-app-management` pada jendela tersebut
+   didominasi oleh pesan berkala `extension x-casaos not found in docker-compose`.
+3. **Batas penilaian:** Tidak adanya entri log bukan bukti mutlak tidak adanya
+   operasi latar belakang. Pada memory corruption Go heap, korupsi pointer dapat
+   terjadi pada operasi baca/tulis sebelumnya dan baru memicu fatal panic saat GC
+   sweep berikutnya menyentuh span terkait. Meski demikian, tidak ada bukti bahwa
+   tindakan penghapusan container pada 04:19 menjadi pemicu unik crash 04:47:55.
+
+### 4. Analisis biner dan kandidat akar masalah upstream
+
+Identitas biner CasaOS yang terpasang di host:
+- Lokasi berkas: `/usr/bin/casaos` (ukuran **6.846.944 byte**).
+- Commit build: `ba285cb8bddb85fbd93060b3a8b944f35dd7a7ad`.
+- Tanggal build: **19 Desember 2024, 03:16:35 UTC**.
+- Toolchain runtime: **Go 1.23.4** (teridentifikasi pada jalur file runtime Go dalam stack trace).
+- Waktu modifikasi berkas biner, unit systemd, dan berkas konfigurasi bertanggal
+  **16 Juni 2026**; tidak ada pembaruan paket atau manipulasi biner mendadak
+  di sekitar waktu crash.
+
+**Korelasi bug upstream (`IceWhaleTech/CasaOS#2581` & PR `#2582`):**
+- Di repositori upstream CasaOS, tercatat issue resmi (#2581) dan PR perbaikan
+  (#2582) dengan gejala identik: crash fatal `found pointer to free object` dan
+  `found bad pointer in Go heap (incorrect use of unsafe or cgo?)` saat GC sweep.
+- Akar masalah pada PR upstream tersebut terlacak pada pemaksaan konversi pointer
+  tidak aman (`unsafe.Pointer`) saat mengonversi struktur statistik I/O jaringan
+  antara pustaka pihak ketiga `gopsutil` dan model internal CasaOS:
+  `item := *(*model.IOCountersStat)(unsafe.Pointer(&n))`. Ketidaksesuaian ukuran
+  atau tata letak field (*struct alignment/layout mismatch*) menyebabkan pembacaan
+  memori melampaui batas (*out-of-bounds heap reading*), mencemari metadata heap
+  Go, dan meledak saat GC sweep dijalankan.
+- **Status evaluasi:** Ini merupakan kandidat hipotesis teknis paling relevan dan
+  konsisten dengan stack trace serta biner Go 1.23.4 di host. Namun, ini dicatat
+  sebagai kandidat penyebab upstream, bukan klaim perbaikan lokal yang sudah
+  terverifikasi pada lingkungan host ini.
+
+### 5. Batas pengerjaan dan disiplin operasional
+
+- **Investigasi murni read-only:** Pemeriksaan dijalankan tanpa mengubah konfigurasi
+  host, tanpa me-restart layanan, dan tanpa menginstal/menghapus berkas apa pun.
+- **Penanganan kegagalan tool lingkungan:** Pemanggilan tool lingkungan eksternal
+  sempat menemui pesan `run_officejs is not available here` pada sesi sebelumnya.
+  Seluruh pemeriksaan lanjutan diselesaikan secara langsung dan aman menggunakan
+  pemeriksaan log dan journal secara terisolasi.
+- **Tidak ada modifikasi tidak terotorisasi:** Tidak dilakukan penambalan biner mandiri,
+  penggantian file executable, atau kompilasi ulang kode CasaOS.
+- **Rekomendasi operasional:** Retry aktivasi Docker RAST tetap ditahan. Diperlukan
+  keputusan atau langkah penanganan terpisah dari pengguna mengenai stabilitas
+  layanan CasaOS sebelum mempertimbangkan kembali pengaktifan Docker RAST.
+
+
