@@ -1298,7 +1298,7 @@ aman jika otorisasi aktivasi telah diberikan di masa mendatang:
 | **Langkah 4: Startup Terisolasi Worker (Server Tetap Disabled)** | Nyalakan worker secara mandiri: `sudo systemctl start rast-worker.service`. Jangan ubah `docker_enabled` di server terlebih dahulu. | 1. `systemctl is-active rast-worker.service` -> `active`.<br>2. Socket `/run/rast/worker.sock` terbentuk dengan mode `0660` milik `rast-worker:rast`.<br>3. Checksum `/proc/<pid>/exe` cocok dengan `/usr/local/bin/rast` fork.<br>4. Docker daemon dan 7 container CasaOS tetap berjalan tanpa restart (PID dan uptime tidak berubah). |
 | **Langkah 5: Uji Koneksi & Handshake Socket** | Lakukan pengujian read-only lokal pada socket `/run/rast/worker.sock` (sebagai user `rast`) menggunakan frame `WorkerOp::Version`. | Worker mengembalikan payload JSON versi dengan `rastVersion` cocok, tanpa error penolakan UID. Uji negatif: koneksi dari UID lain (misal `nobody`) langsung ditutup oleh worker. |
 | **Langkah 6: Aktivasi Integrasi pada Server RAST** | Perbarui `/etc/rast/rast.toml` dengan `docker_enabled = true`. Restart **hanya** `rast.service`: `sudo systemctl restart rast.service`. | 1. `rast.service` aktif dan mendengarkan port 8720.<br>2. Endpoint `/healthz` mengembalikan `ok`.<br>3. Log journal `rast.service` mencatat inisialisasi Docker manager sukses tanpa error koneksi socket. |
-| **Langkah 7: Verifikasi Status API & Non-Interferensi** | Panggil `GET /api/admin/storage/casaos` menggunakan sesi terautentikasi. Lakukan inspeksi menyeluruh terhadap container host. | 1. Field `dockerAvailable` bernilai `true` dan `dockerReason` bernilai `null`.<br>2. Field `containerCount` atau daftar status melaporkan ketersediaan engine.<br>3. **Kritis:** Semua 7 container CasaOS running (`alist`, `cloudflared`, `dockhand`, `earnapp`, `honeygain-1`, `honeygain-pot`, `webdav`) memiliki uptime dan restart count yang tidak bertambah. |
+| **Langkah 7: Verifikasi Status API & Non-Interferensi** | Login, lalu panggil `GET /api/admin/storage/casaos`. Simpan body lengkap serta nilai setiap field tanpa cookie/kredensial; observasi minimal 70 detik setelah gate. | 1. **Gate dikoreksi dan disetujui pengguna:** `dockerAvailable=true` DAN `dockerReason="docker worker is reachable"` (bukan `null`).<br>2. Jangan mensyaratkan `containerCount` yang bukan bagian schema laporan; bandingkan inventaris Docker langsung.<br>3. **Kritis:** Semua 7 container CasaOS running (`alist`, `cloudflared`, `dockhand`, `earnapp`, `honeygain-1`, `honeygain-pot`, `webdav`) mempertahankan PID, StartedAt, dan RestartCount identik; uptime meningkat normal tanpa reset. |
 | **Langkah 8: Prosedur Rollback Instan (Jika Ada Anomali)** | Jika terjadi error koneksi, degradasi performa, atau gangguan pada container host: kembalikan `docker_enabled = false` di `rast.toml`, restart `rast.service`, lalu hentikan worker: `sudo systemctl stop rast-worker.service`. | Status Docker RAST kembali nonaktif; container CasaOS tetap aman dan tidak terpengaruh. |
 
 **Status Keputusan:** Seluruh rancangan arsitektur, inventarisasi host, analisis
@@ -1909,8 +1909,146 @@ Identitas biner CasaOS yang terpasang di host:
   pemeriksaan log dan journal secara terisolasi.
 - **Tidak ada modifikasi tidak terotorisasi:** Tidak dilakukan penambalan biner mandiri,
   penggantian file executable, atau kompilasi ulang kode CasaOS.
-- **Rekomendasi operasional:** Retry aktivasi Docker RAST tetap ditahan. Diperlukan
-  keputusan atau langkah penanganan terpisah dari pengguna mengenai stabilitas
-  layanan CasaOS sebelum mempertimbangkan kembali pengaktifan Docker RAST.
+- **Rekomendasi operasional saat investigasi selesai:** Retry aktivasi Docker RAST
+  ditahan, menunggu keputusan terpisah pengguna. Keputusan berikutnya untuk retry
+  meski ada riwayat crash dan hasil pelaksanaannya dicatat di bawah; riwayat crash
+  dan hipotesis upstream di atas tidak dibatalkan oleh hasil retry yang singkat.
+
+## Retry Docker #3 atas izin pengguna — 5 Desember 2026
+
+**Hasil: Langkah 1–7 PASS; Docker RAST aktif, worker running tetapi tetap disabled
+untuk boot. Tidak ada rollback karena tidak terjadi kegagalan gate/gangguan.**
+Pengguna secara eksplisit mengizinkan retry memakai baseline **10 container / 7
+running**, meski CasaOS punya riwayat crash. Crash CasaOS sendiri harus dicatat
+terpisah dan bukan otomatis kegagalan Docker, kecuali mengganggu langkah retry.
+Izin ini tidak mencakup patch/restart CasaOS, storage helper, enable worker saat
+boot, atau operasi lifecycle/prune container. Seluruh waktu tabel dalam WIB.
+
+### Pelaksanaan Langkah 1–7
+
+Checkout sumber `d60df0d`; SHA-256 biner tetap
+`f6564494a86f72c8db42b77bef9349a276a9e0d7a85ccb9e3c46d6db369a689d`.
+Harness `/tmp/rast-docker-retry3-20261205.py` memakai pemeriksaan snapshot dari
+harness percobaan pertama, tanpa menjalankan ulang instalasi akun/unit.
+Kredensial diberikan lewat stdin, dipakai sekali pada login Langkah 7, lalu
+mapping kredensial serta cookie jar dibersihkan. Tidak ada kredensial/cookie yang
+ditulis ke file, bukti, atau git. Core dump proses dinonaktifkan.
+
+| Langkah | Waktu | Hasil terverifikasi |
+|---|---|---|
+| 1. Baseline | 06:10:10.710 | 10 container, tepat 7 running sesuai baseline yang disetujui. `casaos.service` PID **2367609**, `NRestarts=22`, mulai terakhir **04:47:55 WIB**; `rast.service` PID **2334003**, `NRestarts=0`. Worker inactive/disabled; `docker_enabled=false`. MemAvailable 2845 MiB. |
+| 2. Akun existing | 06:10:10.828 | `rast-worker` UID **994**, GID **986**, shell nologin, grup Docker GID 987. UID server `rast` **996** tidak mendapat grup Docker. Tidak membuat/mengubah akun. |
+| 3. Unit existing | 06:10:11.487 | Unit loaded, tidak perlu daemon-reload, hash sama dengan `deploy/rast-worker.service`; drop-in `20-peer-uid.conf` tepat `RAST_WORKER_ALLOWED_UID=996`. Tidak memasang/mengubah unit/drop-in. |
+| 4. Start terisolasi | 06:10:12.058 | Worker PID **2420789**, `NRestarts=0`, socket `/run/rast/worker.sock` mode **0660**, owner `rast-worker:rast`; server masih disabled. Tidak ada warning/error startup worker. |
+| 5. Handshake | 06:10:12.251 | Sebagai UID `rast`, `op=version` → `ok=true`, `protocolVersion=1`, `rastVersion="0.11.0"`, Docker `29.10.1`. Sebagai UID `nobody` **65534** dengan grup `rast` (agar bisa menembus izin filesystem socket), koneksi ditutup/reset tanpa respons sukses: penolakan peer UID terverifikasi. |
+| 6. Aktivasi server | 06:10:12.746 | Hanya boolean `/etc/rast/rast.toml` berubah `false` → `true`; restart **hanya `rast.service`**. PID baru **2420891**, `NRestarts=0`, `/healthz=ok`, hash executable tetap. Tidak ada warning/error restart server. |
+| 7. API + observasi | 06:10:12.817–06:11:23.494 | Login HTTP 200; laporan awal dan akhir HTTP 200. Keduanya **`dockerAvailable=true` DAN `dockerReason="docker worker is reachable"`**. Observasi **70.565 detik** setelah gate awal, dengan pemeriksaan invariants tiap 10 detik dan sampling CasaOS sekitar tiap 1 detik. Semua pemeriksaan PASS. |
+
+SHA-256 konfigurasi sebelum:
+`01b650dcbb52b2a9ddd47ee9f36c36d6058d21c1342ca54e37b19369d588f528`;
+sesudah:
+`3c90b61120eaa3687e1fdc7fc171453f6aab689617688bd6663b35313deef9d5`.
+Perbandingan byte memastikan tidak ada perubahan selain boolean Docker.
+Gate lama `dockerReason=null` dan ekspektasi field `containerCount` yang tidak ada
+di schema laporan sudah dikoreksi pada tabel prosedur; bukan dipakai sebagai gate.
+
+### Jawaban: apakah CasaOS masih crash selama/setelah retry ini?
+
+**Tidak ada crash/restart CasaOS yang teramati dalam jendela retry dan observasi
+70 detik ini. Ini BUKAN bukti bahwa bug heap CasaOS sudah diperbaiki.**
+
+- Sebelum retry **06:10:10**: MainPID **2367609**, `NRestarts=22`, active/running.
+- Sesudah observasi **06:11:23**: MainPID **2367609**, `NRestarts=22`, active/running;
+  `ExecMainCode=0`, `ExecMainStatus=0`. Ada **72 sampel CasaOS** selama pelaksanaan.
+- Journal `casaos.service` sejak awal harness sampai akhir tidak memuat baris baru
+  yang cocok dengan fatal heap (`found pointer to free object`, `bad pointer in
+  Go heap`, `fatal error:`), `Main process exited`, failed result, atau restart
+  terjadwal. Daftar `selectedJournalLines=[]` disimpan pada bukti. Tidak ada
+  timestamp/exit code crash baru untuk dilaporkan dan tidak ada langkah retry
+  yang terganggu oleh crash CasaOS.
+- Pemeriksaan status tambahan **06:12:12 WIB**, lalu **06:15:59 WIB**, juga
+  menunjukkan PID **2367609** dan `NRestarts=22` tetap. Pada pemeriksaan terakhir,
+  10 snapshot container masih identik; **152 entri journal** sejak awal retry
+  ditinjau dan **0** cocok dengan penanda crash/restart. Ini pemeriksaan titik
+  waktu dan journal, bukan klaim sampling kontinu setelah **06:11:23**.
+- Crash terakhir yang tercatat tetap **04:47:55 WIB** dari investigasi sebelumnya.
+  Tidak ada patch/update CasaOS atau verifikasi tambahan upstream #2581/#2582.
+
+### Non-interferensi dan batas hasil
+
+Perbandingan seluruh **10 container** sebelum/sesudah mencakup ID, nama, status,
+PID, StartedAt, RestartCount, restart policy, mounts, ports, dan label project/shell.
+Seluruhnya identik; tiga container stopped tetap stopped. Untuk tujuh yang running,
+**uptime tidak di-reset** (StartedAt identik; waktu berjalan bertambah normal):
+
+| Container | PID sebelum = sesudah | StartedAt sebelum = sesudah (UTC) | RestartCount sebelum = sesudah |
+|---|---:|---|---:|
+| alist | 3049 | `2026-12-02T02:45:46.421024991Z` | 0 |
+| cloudflared | 3054 | `2026-12-02T02:45:46.463044143Z` | 0 |
+| dockhand | 3048 | `2026-12-02T02:45:46.468810643Z` | 0 |
+| earnapp | 3077 | `2026-12-02T02:45:46.413618256Z` | 0 |
+| honeygain-1 | 6370 | `2026-12-02T02:47:43.782349931Z` | 10 |
+| honeygain-pot | 1757872 | `2026-12-04T00:59:59.893543744Z` | 2 |
+| webdav | 3055 | `2026-12-02T02:45:46.457114725Z` | 0 |
+
+- PID/start timestamp/restart count layanan lain yang dimonitor (terminal, Docker,
+  komponen CasaOS, SMB) tidak berubah. Tidak ada restart Docker/CasaOS.
+- Mountinfo, konfigurasi CasaOS/SMB/fstab, daftar top-level AppData, dan inventaris
+  image/tag/ID tetap identik; tidak ada global prune, lifecycle/exec container,
+  import/adoption, handover, atau modifikasi AppData oleh langkah retry.
+- **72 sampel resource**: MemAvailable minimum **2831 MiB**, memory full PSI
+  avg10 maksimum **0.0**, load1 maksimum sekitar **0.5903**. Tidak ada kegagalan
+  resource guard; server tidak mengeluarkan warning/error selama observasi.
+- Laporan tetap **20 AppData / 72 mounts**; sembilan native mapping masih terblokir
+  karena storage helper belum terpasang. Tidak berubah menjadi klaim mapping PASS.
+  `portConflicts=[]` tidak membuktikan bebas konflik ketika mapping belum lengkap.
+- Worker tetap **disabled** pada boot, tetapi **active/running** saat ini.
+  Ketahanan integrasi setelah reboot belum diuji atau diotorisasi dalam tugas ini.
+- Risiko shared daemon dan prewarm/reaper sandbox yang dibahas di atas tetap ada;
+  hasil ini bukan izin menggunakan operasi Docker generik pada container CasaOS.
+- Satu ekstraksi ringkasan bukti setelah harness selesai gagal `KeyError` karena
+  memakai alias `startedAt` alih-alih field snapshot `started`. Pembacaan ulang
+  dengan field asli berhasil; ini kesalahan pelaporan read-only, bukan kegagalan
+  langkah aktivasi/gate dan tidak mengubah hasil PASS atau memicu mutasi host.
+  Validasi mode bukti berikutnya menemukan `final-check.json` tambahan bermode
+  0644 di dalam direktori root-only 0700; mode diperketat menjadi 0600, lalu
+  pemeriksaan izin seluruh bukti dan pemeriksaan konsistensi diulang PASS.
+
+### Bukti lengkap Langkah 7 (tanpa cookie/kredensial)
+
+Direktori lokal **root-only** (mode 0700; berkas mode 0600):
+`/var/backups/rast-docker-retry3-20261205T061010+0700/`.
+Raw body disimpan **lengkap**, bukan hanya ringkasan. Untuk setiap respons, file
+`*-fields.json` memetakan **465 nilai leaf/empty field** dengan JSON path; setiap
+struktur/array lengkap tersedia dalam raw body. Bukti host tidak ditambahkan ke git.
+
+| Bukti | Isi / SHA-256 |
+|---|---|
+| `step7-initial-body.json` | 11924 byte; `72ca5e138c3b1de81a499e8d7841ea2eb1e314558edddc854e9e10b102355d5c` |
+| `step7-final-body.json` | 11924 byte; `b3c228bffbc16be656a7f4e7d7484c18c9b2f0511a63e076d9398b22215c0ae6` |
+| `step7-initial-fields.json`, `step7-final-fields.json` | Nilai setiap field bertingkat; tidak menyimpan header HTTP, cookie, atau payload login. |
+| `baseline.json`, `after.json` | Snapshot lengkap container/service/config hash/mountinfo/AppData/image. |
+| `casaos-observation.json` | Sebelum/sesudah CasaOS, 72 sampel, rentang waktu journal, dan daftar baris crash/restart baru (kosong). |
+| `resource-samples.json`, `result.json` | Resource, timestamp setiap langkah, invariants, serta hasil akhir `PASS_DOCKER_ENABLED_WORKER_RUNNING_NOT_BOOT_ENABLED`. |
+| `final-check.json` | Status titik waktu tambahan 06:12:12 WIB. |
+| `post-documentation-check.json` | Status CasaOS dan snapshot container tetap pada 06:15:59 WIB; 152 entri journal ditinjau, 0 penanda crash/restart baru. |
+
+Field top-level respons awal/akhir (nilainya sama kecuali waktu pembuatan):
+
+| Field | Nilai terverifikasi |
+|---|---|
+| `detected` | `true` |
+| `markers` | Array 2 marker; nilai lengkap di raw body dan field map. |
+| `appdataPath` / `appdataReadable` / `appdataError` | `"/DATA/AppData"` / `true` / `null` |
+| `apps` | 20 item; 9 `mappingError` native; nilai per item di bukti lengkap. |
+| `mounts` | 72 item; nilai per item di bukti lengkap. |
+| `dataIsMount` | `false` |
+| `dockerAvailable` / `dockerReason` | `true` / `"docker worker is reachable"` |
+| `portConflicts` / `imports` / `adoptedMounts` | `[]` / `[]` / `[]` |
+| `generatedAtMs` | Awal `1796425812815`; akhir `1796425883062`. |
+
+Body awal/akhir identik setelah hanya `generatedAtMs` dikecualikan. Sesi login
+hanya berada di RAM dan dibersihkan setelah pemeriksaan; tidak ada kredensial
+atau cookie di dokumentasi maupun bukti yang disimpan.
 
 
