@@ -1637,9 +1637,9 @@ Direktori bukti privat root-only:
 `historical-docker-events.json`; tidak berisi kredensial, cookie, atau body login.
 SHA-256:
 
-- `baseline.json`: `b75807b9f8e6445965990c96947fe93197cce8c28506722068c8351728b948dd`.
-- `result.json`: `7d80ff1b350bb8569a30b5f7f836ef49d466c7955c290a7392c544c96cc673360`.
-- `historical-docker-events.json`: `9c79c56069e4487e7fae20d58e097f366abf093b34955035b74b2b7c8b366f47`.
+- `baseline.json`: `b7581a5326dc29f7e2d738860f1526ad8fb9fdc335a2aec86daffafbd6d4d5fc`.
+- `result.json`: `7d502b5f1b9ad29c665d39ac06450a9a8f7640faac36958d9088192d0ee9c816`.
+- `historical-docker-events.json`: `9c79d360f9c24d41d3f43777f2969d66cf0883a8f682b44c1d25e5cbaa3f3167`.
 
 **Jangan retry lagi tanpa rekonsiliasi/persetujuan baseline** yang secara
 eksplisit mengakui penghapusan kedua container stopped/image tersebut dan
@@ -1647,4 +1647,125 @@ keadaan 10 container/7 running saat ini. Setelah itu, baru dapat diotorisasi
 percobaan baru dengan gate reason sukses yang sama, capture body/field
 nonrahasia sebelum evaluasi gate, serta observasi 70 detik. Tidak ada perubahan
 produk atau pengenduran guardrail yang diajukan untuk meloloskan baseline ini.
+
+## Retry baseline 10 container dihentikan karena restart CasaOS — 5 Desember 2026
+
+**Status akhir: PREFLIGHT FAILED; worker belum dinyalakan.** Pada **04:57 WIB**,
+pengguna mengonfirmasi bahwa penghapusan container `9router-go` dan `obsidian`
+beserta image pada 04:19 adalah tindakan pengguna sendiri, serta menyetujui
+baseline **10 container / 7 running**. Dengan konfirmasi ini, selisih objek
+tersebut **bukan lagi anomali atau blocker yang belum disetujui**. Atribusi ini
+berasal dari konfirmasi pengguna, bukan inferensi dari Docker events.
+
+Gate Langkah 7 tetap persis: `dockerAvailable=true` **dan**
+`dockerReason="docker worker is reachable"`. Nilai lain tetap gagal dan
+mengharuskan rollback. Kewajiban menyimpan body lengkap/field nonrahasia
+sebelum evaluasi serta observasi 70 detik tidak dilonggarkan.
+
+### Preflight instalasi dan baseline yang dipakai
+
+Pemeriksaan host **04:58:31 WIB** mengonfirmasi `rast-worker` UID **994**,
+primary group `rast` GID **986**, supplementary group `docker`, unit dan
+drop-in peer UID **996** masih ada dengan checksum yang sama. User web `rast`
+tetap UID 996/grup `rast`, tanpa grup Docker. Worker masih inactive dan server
+RAST masih PID **2334003**. Tidak ada komponen yang dibuat ulang.
+
+Harness retry yang sudah diperiksa digunakan kembali dengan substitusi
+terbatas: referensi snapshot 03:55 diganti snapshot pascapenghapusan
+**04:24:54**, checksum bukti aktual diverifikasi, dan jumlah container yang
+disyaratkan menjadi **10** sesuai persetujuan. Identitas/socket/hash biner,
+peer positif/negatif, flag/env, listener/health, journal, resource headroom,
+non-interferensi, gate API, serta observasi tetap sama.
+Wrapper tanpa kredensial: `/tmp/rast-docker-retry-approved10-20261205.py`.
+
+Eksekusi pada **05:02:22 WIB** berhenti pada pembandingan baseline sebelum
+memulai worker. Hasilnya:
+
+| Kriteria terhadap snapshot 04:24 yang disetujui | Hasil |
+|---|---|
+| Sepuluh container beserta ID/status/PID/StartedAt/RestartCount/policy/ports/mounts | **Cocok seluruhnya**, termasuk ketujuh container running. |
+| Inventaris image | **Cocok**, tanpa image tambahan atau hilang. |
+| Mountinfo, hash konfigurasi RAST/CasaOS/Samba/fstab, nama top-level AppData | **Cocok**. |
+| RAST terhadap state pascarollback yang direkam | **Cocok**, PID 2334003, active/running, NRestarts 0. |
+| Layanan selain RAST | **Tidak cocok hanya pada `casaos.service`**: ada restart yang belum tercakup persetujuan baseline. |
+
+Error persis:
+
+```text
+New baseline differs from user-approved 04:24 post-removal baseline
+```
+
+### Restart CasaOS yang ditemukan, bukan aksi aktivasi retry
+
+| Properti `casaos.service` | Snapshot 04:24 | Snapshot baru 05:02 |
+|---|---|---|
+| MainPID | 2303112 | **2367609** |
+| NRestarts | 21 | **22** |
+| ExecMainStartTimestamp | 03:02:00 WIB | **04:47:55 WIB** |
+| ActiveState / SubState | active / running | active / running |
+
+Pemeriksaan journal hanya-baca pada jendela 04:47:40–04:48:05, dengan
+persistensi terbatas pada pesan **systemd PID 1**, mengonfirmasi:
+
+- **04:47:55.059941:** `casaos.service: Main process exited, code=exited, status=2/INVALIDARGUMENT`
+- **04:47:55.060235:** `casaos.service: Failed with result 'exit-code'.`
+- **04:47:55.393603:** `casaos.service: Scheduled restart job, restart counter is at 22.`
+- **04:47:55.917604:** `Started casaos.service - CasaOS Main Service.`
+
+Ini membuktikan systemd sudah me-restart CasaOS **sebelum** instruksi retry
+04:57 dan eksekusi harness 05:02, bukan restart yang dijalankan sebagai bagian
+aktivasi ini. Label exit status `INVALIDARGUMENT` bukan diagnosis akar sebab
+aplikasi; penyebab proses keluar belum ditetapkan. Tidak ada upaya mengubah,
+memperbaiki, atau me-restart CasaOS. Persetujuan atas dua penghapusan container
+tidak dianggap sebagai persetujuan atas restart layanan lain yang berbeda.
+
+### State akhir, gate tertunda, dan non-interferensi
+
+- **Belum ada aktivasi:** start worker, handshake, perubahan flag, dan restart
+  RAST tidak dijalankan setelah baseline gagal. Akun/unit/drop-in digunakan
+  sebagai target verifikasi saja, tanpa penulisan ulang atau daemon-reload.
+- **Login/GET Langkah 7 belum dijalankan.** Input kredensial hanya berada di
+  memori dan dibersihkan saat proses keluar; tidak ada cookie yang dibuat
+  oleh retry ini. Karena tidak ada request Langkah 7, **tidak ada body atau
+  nilai field runtime untuk disimpan**. Tidak dibuat respons kosong/sintetis
+  dan tidak dipakai respons percobaan lama sebagai bukti baru.
+- **Observasi 70 detik belum dijalankan**, karena gate baseline lebih dahulu
+  gagal. Ini bukan klaim kelulusan atau soak test integrasi.
+- **State rollback sudah berlaku tanpa perubahan pemulihan:**
+  `docker_enabled=false`, RAST active/running PID **2334003**, `/healthz=ok`;
+  worker inactive/MainPID **0**, disabled. Tidak dilakukan restart tambahan
+  yang tidak perlu karena aktivasi belum dimulai. Docker tetap active PID
+  **2385**; CasaOS sudah active kembali dengan PID 2367609 sebelum retry.
+- Verifikasi akhir terhadap snapshot baru 05:02: seluruh layanan, sepuluh
+  container, mountinfo, image inventory, hash konfigurasi, dan nama AppData
+  **tidak berubah** selama pemeriksaan ini. Ketujuh workload `alist`,
+  `cloudflared`, `dockhand`, `earnapp`, `honeygain-1`, `honeygain-pot`, `webdav`
+  mempertahankan StartedAt/RestartCount dan metadata lain.
+- Tidak ada prune, container lifecycle/exec, build/remove image, mutasi `/DATA`,
+  mount, atau layanan lain. Storage helper tetap tidak dipasang/dijalankan.
+  Hanya harness/evidence dan dokumentasi yang ditulis.
+
+### Bukti dan tindak lanjut yang belum diotorisasi
+
+Direktori bukti root-only:
+`/var/backups/rast-docker-retry-20261205T050222+0700/`, berisi baseline,
+`comparison-with-approved-0424.json`, `baseline-differences.json`,
+`result.json`, `after-rollback.json`, `post-rollback-checks.json`,
+`casaos-systemd-restart-evidence.json`, dan `final-preservation-checks.json`.
+Tidak ada kredensial, cookie, body login, atau body API Langkah 7 di dalamnya.
+SHA-256:
+
+- `baseline.json`: `56cdd4d56dd44b8f9c3f7aab2d59a93db3e245c1fcc0aa3f103d6098052b2493`.
+- `result.json`: `749001403a7693a5eb677e7065cd0ab23b0e5085895d779f66d1dd35cfa7d5c3`.
+- `casaos-systemd-restart-evidence.json`: `04fbc35d0a54fe771e68215270ba7286cb0b8b2a176c10e657a8239303d210c6`.
+
+Tiga checksum bukti retry 04:24 pada bagian sebelumnya juga dikoreksi ke
+hasil pengukuran langsung; angka sebelumnya salah disalin ke dokumentasi.
+Berkas bukti lama tidak ditimpa.
+
+**Blocker berikutnya adalah rekonsiliasi restart CasaOS 04:47, bukan lagi
+persetujuan penghapusan dua container.** Tidak ada retry otomatis, penerimaan
+diam-diam terhadap perubahan layanan, atau perubahan kode untuk meloloskan
+gate. Dibutuhkan keputusan atas restart tersebut dan baseline layanan yang
+disetujui (atau investigasi kestabilan CasaOS) sebelum percobaan baru.
 
