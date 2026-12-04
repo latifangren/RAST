@@ -91,6 +91,10 @@ patch dukungan lokasi Compose bawaan CasaOS. SHA-256 biner:
   Dummy ini tidak memakai `.env`.
 - Salinan Compose yang valid tetapi tidak sesuai label Docker ditolak dengan
   HTTP `409` di preview dan registrasi. Snapshot tetap sama.
-
-Alur browser, tampilan mount di Host Files, dan aplikasi nyata pengguna belum
-tercakup. Tidak ada deploy atau restart RAST maupun Docker di PC aktif.
+- Alur browser headless (Chrome CDP) terverifikasi end-to-end pada aplikasi
+  `phase5browser` dengan variabel rahasia `.env`: pratinjau berhasil (HTTP 200),
+  nilai rahasia tidak pernah bocor ke DOM tampilan, dialog konfirmasi disetujui,
+  registrasi tersimpan di Store tanpa restart container, dan detach dari tab
+  Installed di CasaOS App Store berhasil mengembalikan status tanpa merusak
+  container maupun data.
+- Tidak ada deploy atau restart RAST maupun Docker di PC aktif.
