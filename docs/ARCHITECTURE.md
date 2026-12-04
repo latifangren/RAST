@@ -163,9 +163,13 @@ which tests use the same entry point.
    resulting registration and offers **Detach from RAST**.
 2. **Source and policy.** The Store routes in
    [`src/api/casaos_store.rs`](../src/api/casaos_store.rs) delegate to the
-   [adoption handlers](../src/api/casaos_store/adoption.rs), which read the
-   original Compose file and optional `.env` under `/DATA/AppData/{app}`.
-   [`prepare_adoption`](../src/casaos_store/template.rs) builds the staged plan.
+   [adoption handlers](../src/api/casaos_store/adoption.rs). They read the original
+   Compose file and optional `.env` directly from `/DATA/AppData/{app}` when
+   present. For the native CasaOS layout, the Linux storage helper reads these
+   files from `/var/lib/casaos/apps/{app}` without changing their permissions.
+   Relative mounts resolve against the Compose directory, not the separate
+   AppData directory. [`prepare_adoption`](../src/casaos_store/template.rs)
+   builds the staged plan.
    The handlers use `ComposeIdentity` to inspect Docker labels through the
    [worker client](../src/docker/mod.rs). The
    [Docker worker](../src/worker/mod.rs) returns the labels; the handler checks

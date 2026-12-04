@@ -1320,7 +1320,16 @@ if [ "$NO_START" -eq 1 ]; then
     if run systemctl is-active --quiet rast.service; then
         warn "rast.service is still running the previously installed binary; restart it to apply the update: systemctl restart rast.service"
     fi
+    if run systemctl is-active --quiet rast-storage-helper.service; then
+        warn "rast-storage-helper.service is still running the previously installed binary; restart it to apply the update: systemctl restart rast-storage-helper.service"
+    fi
 else
+    # Keep the opt-in helper's protocol in sync without starting it on hosts
+    # where the operator hasn't enabled it.
+    if run systemctl is-active --quiet rast-storage-helper.service; then
+        run systemctl restart rast-storage-helper.service
+        log "restarted rast-storage-helper.service"
+    fi
     run systemctl enable rast.service
     if run systemctl is-active --quiet rast.service; then
         run systemctl restart rast.service

@@ -18,6 +18,20 @@ pub const DEFAULT_SOCKET: &str = "/run/rast-storage/helper.sock";
 pub const DEFAULT_PEER_USER: &str = "rast";
 /// Largest request or response line.
 pub const MAX_LINE: usize = 64 * 1024;
+/// Native source can contain two bounded files with JSON escaping (up to 6x).
+pub(crate) const MAX_CASAOS_SOURCE_RESPONSE: usize =
+    12 * crate::docker::compose::MAX_COMPOSE_BYTES + 4096;
+pub(crate) const CASAOS_INSTALL_ROOT: &str = "/var/lib/casaos/apps";
+pub(crate) const CASAOS_NATIVE_COMPOSE_FILENAME: &str = "docker-compose.yml";
+
+pub(crate) fn valid_casaos_app_name(app: &str) -> bool {
+    !app.is_empty()
+        && app.len() <= 128
+        && !app.starts_with('.')
+        && app
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+}
 /// Longest a mount, unmount, format or partition change may take before
 /// the client gives up. `mkfs` on a large disk can take minutes; mount and
 /// unmount normally finish in milliseconds, so the bound only bites on
@@ -119,6 +133,8 @@ pub enum Request {
         #[serde(rename = "expected")]
         expected: DeviceIdentity,
     },
+    /// Read the native Compose source of one installed CasaOS app.
+    CasaosAdoptionSource { app: String },
     /// Create a streamed archive of `/DATA` under the configured RAST backup
     /// directory. The helper only accepts the exact configured directory.
     BackupData {
@@ -338,6 +354,18 @@ pub struct DataBackupInfo {
 /// `partition_failed`, `helper_error`) plus a safe human-readable message;
 /// never raw helper output or host internals beyond what an administrator
 /// already sees.
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct CasaosSource {
+    pub compose: String,
+    pub dotenv: String,
+}
+
+impl std::fmt::Debug for CasaosSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CasaosSource([redacted])")
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Response {
     pub ok: bool,
@@ -363,6 +391,8 @@ pub struct Response {
         skip_serializing_if = "Option::is_none"
     )]
     pub data_backup: Option<DataBackupInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) casaos_source: Option<CasaosSource>,
 }
 
 impl Response {
@@ -378,6 +408,7 @@ impl Response {
             smb_status: None,
             smart: None,
             data_backup: None,
+            casaos_source: None,
         }
     }
 
@@ -393,6 +424,7 @@ impl Response {
             smb_status: None,
             smart: None,
             data_backup: None,
+            casaos_source: None,
         }
     }
 }
