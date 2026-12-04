@@ -1105,6 +1105,12 @@ terbuka dan memerlukan langkah/otorisasi berikutnya.
 
 ## Analisis arsitektur dan rencana integrasi Docker (pre-aktivasi) — 5 Desember 2026
 
+> Rencana awal/historis. Eksekusi 03:55 WIB di bawah berhenti pada Langkah 7
+> dan telah di-rollback. Kriteria `dockerReason=null` ternyata tidak sesuai
+> implementasi jalur sukses; jangan mengulang aktivasi berdasarkan tabel ini
+> sebelum kriteria dan otorisasi percobaan berikutnya disepakati. Koreksi
+> perilaku startup sandbox juga dicatat pada laporan eksekusi di bawah.
+
 Sesuai arahan analisis sebelum aktivasi, dilakukan audit kode sumber mendalam
 dan verifikasi konfigurasi host untuk memetakan bagaimana integrasi Docker pada
 fork RAST dirancang, bagaimana kondisi aktual host, bagaimana interaksi dan
@@ -1298,4 +1304,229 @@ aman jika otorisasi aktivasi telah diberikan di masa mendatang:
 risiko *shared daemon*, dan rencana kerja bertahap telah tuntas didokumentasikan.
 Sesuai instruksi, **tidak ada eksekusi instalasi atau pengaktifan layanan yang
 dilakukan pada sesi ini**.
+
+## Percobaan integrasi Docker live dan rollback — 5 Desember 2026
+
+**Status akhir: aktivasi TIDAK diluluskan; rollback selesai.** Pengguna mengizinkan
+eksekusi Langkah 1–7 dengan rollback wajib jika gate gagal. Login API berhasil,
+Langkah 1–6 lolos, tetapi syarat gabungan pada Langkah 7 gagal. Tidak ada retry
+aktivasi, perubahan kode produk, penyesuaian diam-diam terhadap acceptance gate,
+atau eksekusi storage helper. Seluruh waktu berikut dalam WIB.
+
+### Pelaksanaan dan hasil tiap gate
+
+Sumber unit adalah checkout `dev-rastplus` pada `5311e34`; biner live tetap hasil
+build fork sebelumnya dengan SHA-256
+`f6564494a86f72c8db42b77bef9349a276a9e0d7a85ccb9e3c46d6db369a689d`.
+Harness operasional tanpa kredensial tersimpan:
+`/tmp/rast-docker-integration-20261205.py`. Kredensial diberikan lewat stdin,
+digunakan untuk login pada awal tes, lalu dilepas dari objek input. Cookie
+sesi tetap di memori proses untuk GET Langkah 7, tidak dicetak/disimpan, dan
+dibersihkan saat proses berakhir. Tidak ada bypass autentikasi.
+
+| Tahap / waktu | Hasil dan verifikasi sebelum tahap berikutnya |
+|---|---|
+| Login pra-tahap, 03:55:55 | HTTP 200 dan cookie sesi diterima di memori; GET audit pra-aktivasi berhasil dan melaporkan Docker belum tersedia. |
+| **1 — Baseline, 03:55:55** | **PASS.** 12 container terdaftar, tepat 7 running sesuai daftar yang disetujui. Baseline mencakup PID/waktu start/restart count layanan, ID/status/PID/waktu start/restart policy/ports/mounts container, mountinfo host, hash konfigurasi RAST/CasaOS/Samba/fstab, nama top-level AppData, dan inventaris image. Tidak ada collision nama/project `rast-*`, label sandbox yang diuji, atau repository image `rast-shell`. RAM tersedia 3559 MiB, load1 0.335, memory full PSI avg10 0.0. Tidak ada Cargo/rustc/QEMU teramati pada preflight. |
+| **2 — Akun, 03:55:56** | **PASS.** Dibuat `rast-worker`, UID **994**, primary group `rast` (**GID 986**), supplementary group `docker`, shell `/usr/sbin/nologin`, tanpa membuat home baru. User web `rast` tetap UID **996**, primary group `rast`/GID **986**, tanpa grup Docker. Pemeriksaan layanan lain, seluruh container, mountinfo, konfigurasi, dan nama AppData identik baseline. Angka GID 996 pada tabel analisis awal dikoreksi oleh pengukuran ini; UID peer yang dipin tetap 996. |
+| **3 — Unit, 03:55:56** | **PASS.** Dipasang `/etc/systemd/system/rast-worker.service`, byte-identik dengan `deploy/rast-worker.service`, serta drop-in `20-peer-uid.conf` berisi section `[Service]` dan `RAST_WORKER_ALLOWED_UID=996`. `systemd-analyze verify` lolos; `daemon-reload` dilakukan. Unit loaded, User/Group/SupplementaryGroups benar, `NeedDaemonReload=no`. Tidak dilakukan enable-at-boot. Semua invariant host tetap cocok. |
+| **4 — Startup worker, 03:55:57** | **PASS.** Worker active/running, PID **2333734**, NRestarts **0**. Socket `/run/rast/worker.sock` adalah socket native mode **0660**, owner **rast-worker:rast**. SHA executable proses cocok dengan biner fork live. Environment efektif mengunci peer UID 996 dan grup socket `rast`. Flag Docker server masih **false**. Tidak ada warning/error journal startup worker. Docker dan container CasaOS tidak direstart; semua invariant cocok. |
+| **5 — Handshake, 03:55:57** | **PASS.** Frame JSON-lines `op=version` dikirim sebagai UID `rast`; respons `ok=true`, `protocolVersion=1`, `rastVersion=0.11.0`, engine `29.10.1`. Uji negatif sebagai UID `nobody` (65534), dengan primary group `rast` hanya untuk proses uji agar dapat mencapai socket, mendapat penutupan/reset koneksi tanpa respons sukses. Ini menguji peer-UID, bukan sekadar kegagalan permission direktori. Membership akun permanen tidak diubah oleh uji ini. Semua invariant host tetap cocok. |
+| **6 — Aktivasi server, 03:55:58** | **PASS.** Hanya nilai boolean `docker_enabled` diubah ke true, lalu hanya `rast.service` direstart. RAST PID **2333923**, NRestarts **0**, active/running, executable/hash tetap cocok, listener `192.168.100.40:8720`, `/healthz=ok`, tanpa override env Docker dan tanpa warning/error journal restart. Worker tetap hidup. Semua layanan lain, container, mountinfo, AppData, dan hash konfigurasi selain flag RAST cocok baseline. |
+| **7 — GET terautentikasi, 03:55:58** | **FAIL pada acceptance gate tertulis.** Request berhasil HTTP 200 menggunakan cookie di memori, tetapi pasangan syarat `dockerAvailable=true` **dan** `dockerReason=null` tidak terpenuhi. Harness segera masuk rollback; tahap observasi 70 detik setelah gate ini **tidak dijalankan**. Tidak diklaim bahwa integrasi lulus atau bahwa masalahnya pasti koneksi Docker. |
+| **8 — Rollback, 03:55:58** | **PASS untuk pemulihan yang diminta.** Flag dikembalikan false, `rast.service` direstart, kemudian `rast-worker.service` dihentikan. RAST active/running PID **2334003**; worker inactive/MainPID 0. Seluruh hash konfigurasi, termasuk RAST, kembali identik baseline. |
+
+### Error persis dan ketidaksesuaian acceptance gate
+
+Error yang direkam harness:
+
+```text
+CasaOS audit does not report Docker available with null reason
+```
+
+Pemeriksaan sumber **sesudah rollback**, tanpa menjalankan ulang integrasi,
+menemukan bahwa rencana awal mengandung acceptance criterion yang keliru:
+
+- `src/docker/mod.rs:164–184`: jika probe versi berhasil dan worker tidak usang,
+  hasilnya `available=true`, tetapi `reason` berisi pesan sukses
+  **`docker worker is reachable`**, bukan null.
+- `src/host_storage/casaos.rs:758–767,903–904` meneruskan `available` dan string
+  `reason` tersebut ke `dockerAvailable` dan `dockerReason` pada laporan.
+- Oleh karena itu, jalur sukses normal kode saat ini pun tidak memenuhi
+  `dockerReason=null`. Ini adalah cacat kriteria rencana/verifikasi sebelumnya,
+  bukan bukti tersendiri bahwa worker atau daemon gagal.
+
+**Batas bukti:** harness hanya merekam hasil evaluasi pasangan syarat dan error
+di atas, bukan nilai per-field atau body respons Langkah 7. Jadi pesan sukses
+yang ditemukan di kode tidak disajikan sebagai kutipan respons live yang
+tersimpan. Tidak dilakukan login ulang, aktivasi ulang, atau perbaikan produk
+untuk merekonstruksi respons setelah aturan berhenti terpicu.
+
+Usulan untuk percobaan berikutnya, **belum disetujui/dijalankan**: sepakati gate
+yang mengikuti kontrak aktual (`dockerAvailable=true`, worker reachable, versi
+sesuai/tidak outdated, dan reason sukses yang diharapkan), atau otorisasi
+perubahan kontrak API bila reason harus null. Verifikasi raw field nonrahasia
+harus direkam terpisah sebelum mengevaluasi gate. Jangan mengendurkan syarat
+tersebut secara retrospektif untuk meluluskan percobaan ini.
+
+### Hasil read-only setelah rollback dan state yang tersisa
+
+Perbandingan akhir terhadap baseline memberi seluruh hasil **true**:
+
+- Layanan lain, termasuk Docker/CasaOS/Samba/rast-terminal: PID, state, waktu
+  start dan restart count tidak berubah. Docker tetap PID **2385**.
+- Seluruh 12 container: ID, status, PID, StartedAt, RestartCount/restart policy,
+  bind mounts, dan ports identik. Ketujuh container `alist`, `cloudflared`,
+  `dockhand`, `earnapp`, `honeygain-1`, `honeygain-pot`, dan `webdav` tetap running.
+  Uptime secara alami bertambah karena waktu berlalu; yang tidak berubah
+  adalah waktu start dan restart count, sehingga uptime tidak ter-reset.
+- Mountinfo host, inventaris image, semua hash konfigurasi, dan nama top-level
+  `/DATA/AppData` identik. Pemeriksaan nama AppData bukan checksum seluruh data
+  aplikasi yang tetap dapat ditulis normal oleh workload berjalan.
+- `/healthz` kembali `ok`; RAM tersedia pada pengambilan bukti pascarollback
+  **3661 MiB**. Tidak teramati pelanggaran ambang memori/pressure selama tes
+  singkat ini; ini bukan uji performa/soak jangka panjang.
+
+**State akhir:** `docker_enabled=false`; worker **stopped dan disabled**, socket
+worker sudah tidak ada. Akun `rast-worker` beserta grup yang diizinkan, unit,
+dan drop-in **tetap terpasang**; rollback yang disetujui tidak mencakup
+penghapusan akun/unit. User web tidak menjadi anggota Docker. Biner/database
+tidak di-reset atau dipulihkan, dan storage helper tidak dipasang/dijalankan.
+Tidak ada perintah Compose lifecycle, container exec, image build/prune/remove,
+volume prune/remove, perubahan `/DATA`, mount, Samba, atau restart Docker/CasaOS.
+
+Bukti privat root-only (direktori mode 0700):
+`/var/backups/rast-docker-integration-20261205T035555+0700/` berisi
+`baseline.json`, `result.json`, `after-rollback.json`, dan
+`post-rollback-checks.json`; tidak berisi kredensial, cookie, atau body login.
+SHA-256 `result.json`:
+`c3dd45a320ec37a510160d1a4406addfe9c20cdbf1a70a9132fc7cef8178fd1d`;
+SHA-256 `post-rollback-checks.json`:
+`dbf08630aff53eeb4467cc527ae3e46b74d6e59d95df183f9ee64c118473c216`.
+Rollback flag/service ini hanya menghentikan integrasi; bukan mekanisme undo
+untuk mutasi Docker atau pemulihan data yang sudah terhapus. Pada percobaan
+ini tidak ditemukan perubahan objek/data yang perlu dipulihkan.
+
+### Koreksi dokumentasi startup sandbox dari pemeriksaan ulang sumber
+
+Analisis awal terlalu luas saat menyatakan worker otomatis melakukan prewarm
+image saat startup. Pada checkout yang dieksekusi,
+`src/worker/sandbox.rs:683–690` hanya memulai task **reaper** saat `Shells::serve`;
+build dipicu oleh jalur permintaan shell/prewarm (`start_build`, pemanggilan
+pada sekitar baris 409 dan 501), bukan unconditional build dalam serve.
+Pembersihan tag `rast-shell` lama tetap mengikuti build yang berhasil
+(`120–145`), sedangkan reaper 60 detik memakai tracking idle sebelum remove
+(`629–649`). Tidak ada permintaan shell/prewarm yang dikirim pada percobaan ini,
+dan inventaris image terbukti tidak berubah.
+
+Pembatasan direktori/default prefix Compose tetap **bukan bukti ownership
+mutasi secara menyeluruh**: project override dimungkinkan dan jalur Docker
+generik tetap administratif pada shared daemon. Guardrail operator tidak
+menggantikan enforcement worker. Proteksi registration-only adopsi tidak
+melindungi container CasaOS dari seluruh endpoint Docker generik.
+
+## Rencana setup storage helper native CasaOS — belum dieksekusi
+
+**Hanya rencana, membutuhkan persetujuan terpisah.** Otorisasi Docker tidak
+meliputi storage helper. Tidak ada pemasangan/start/enable helper, perubahan
+konfigurasi storage/SMB, impor/adopsi/handover, mount/unmount, format, partisi,
+atau backup data yang dieksekusi. Target awal jendela mendatang hanya
+konektivitas helper dan pembacaan/mapping native yang terbatas. Kegagalan
+Docker di atas tidak boleh dipakai sebagai alasan memperluas tindakan.
+
+### Komponen, identitas, dan risiko hak akses
+
+- Biner Linux `/usr/local/bin/rast` yang sama memuat CLI `storage enable`,
+  `storage disable`, `storage status`, dan subcommand internal `storage helper`.
+  Tidak diperlukan executable helper terpisah atau Docker worker untuk jalur
+  baca sumber native. Referensi: `src/main.rs:156–170,608–646`.
+- Generator membuat `/etc/systemd/system/rast-storage-helper.service`, hanya
+  mau menimpa unit berpenanda `# Managed by RAST`, dan memilih
+  `/usr/local/bin/rast` bila tersedia. **Memanggil enable dari biner kandidat
+  lain tidak menjamin kandidat itu yang dijalankan unit.**
+- Unit menjalankan `rast storage helper` sebagai **root** (tanpa `User=`),
+  `Type=simple`, `After=local-fs.target`, `Restart=on-failure`, `RestartSec=2`,
+  `KillMode=control-group`, dan `TimeoutStopSec=10`. Environment menyuplai
+  `RAST_STORAGE_HELPER_PEER_USER` dan `RAST_BACKUP_DIR=<data_dir>/backups`.
+  Unit tidak meneruskan argumen `--config` atau socket kustom; konsistensi
+  path/default/override perlu diperiksa sebelum aktivasi.
+- Peer dihasilkan dari pemilik **non-root direktori data yang dikonfigurasi**,
+  dengan fallback akun `rast`, bukan langsung dari `User=` unit web. Konfirmasi
+  terhadap identitas aktual adalah gate wajib; jangan sekadar mengasumsikan
+  UID/GID. Pada pengukuran Docker, user web UID 996/grup `rast` GID 986.
+- Socket default `/run/rast-storage/helper.sock`; override
+  `RAST_STORAGE_HELPER_SOCKET` dapat berlaku berbeda pada client dan daemon.
+  Parent dipersiapkan/chown menjadi `root:<primary-gid-peer>` mode **0750**,
+  socket `root:<primary-gid-peer>` mode **0660**. Socket lama dapat diganti,
+  tetapi existing non-socket ditolak. `SO_PEERCRED` menerima UID peer yang
+  ditentukan **atau UID 0**, bukan seluruh anggota grup.
+- Sandbox unit mencakup `NoNewPrivileges`, `PrivateTmp`, `ProtectSystem=full`,
+  proteksi home/hostname/kernel/cgroup, address family AF_UNIX, `/DATA`
+  read-only, dan pengecualian writable Samba serta direktori backup.
+  **Tidak ada mode protokol read-only, capability bounding set, atau
+  PrivateDevices pada unit hasil generator ini.** Peer yang sah tetap dapat
+  meminta operasi disk, filesystem, mount/unmount, SMB, dan backup. Perlindungan
+  `/DATA` pada namespace helper bukan bukti bahwa seluruh operasi helper aman
+  atau mount namespace/propagation sudah tervalidasi.
+
+Rujukan komponen: `src/host_storage/unit.rs:21–96,124–178`,
+`src/host_storage/daemon.rs:245–266,2075–2125`,
+`src/host_storage/protocol.rs:13–18,39–57,52–169`, dan
+`src/host_storage/policy.rs:1–23`.
+
+### Tahapan yang diusulkan dan gate sebelum lanjut
+
+| Tahap | Aksi sesudah persetujuan baru | Verifikasi / kondisi berhenti |
+|---|---|---|
+| **H1 — Scope, quiescence, dan baseline** | Setujui jendela terpisah untuk helper saja; inventaris read-only unit/drop-in/socket/config/data-dir owner, akun web, hash executable, storage operation IDs/states, desired mount metadata, mountinfo, container, konfigurasi dan metadata permission. Operator mencegah permintaan storage baru selama jendela. | Tidak ada operasi mutasi in-flight atau producer aktif yang dapat mengirim permintaan istimewa. Jika tidak dapat dijamin, **jangan start helper**. Tidak membaca dump sumber native/environment, tidak mengubah row mount/jobs, dan tidak menjalankan installer/update atau restart web. |
+| **H2 — Prasyarat direktori/identitas** | Periksa identitas yang akan dipilih generator, akses akun web, absence/presence helper lama, dan kesesuaian socket default/override. Periksa `/etc/systemd/system`, `/etc/samba`, `/var/lib/samba`, `/DATA`, serta `<data_dir>/backups`. | Direktori yang dirujuk sandbox harus sudah tersedia dan permission-nya tepat; generator tidak otomatis menyediakan Samba/path statis tersebut. Jika paket/path kurang, berhenti dan minta scope terpisah, bukan langsung menginstal/chmod/membuatnya. Existing helper/unit non-RAST memerlukan rencana preservasi tersendiri. |
+| **H3 — Pemasangan dan start terbatas** | **Usulan perintah, bukan untuk dijalankan pada sesi ini:** `sudo /usr/local/bin/rast --config /etc/rast/rast.toml storage enable`, setelah path konfigurasi dan biner diverifikasi. | Perintah ini **bukan preview**: menulis unit, daemon-reload, **enable-at-boot**, dan start/restart bila diperlukan; persetujuan harus mencakup efek boot tersebut. Poll status dapat gagal setelah pemasangan/start sudah terjadi. Segera periksa unit, proses/root, hash executable, restart count, environment peer/backup yang relevan, metadata parent/socket dan journal tanpa mencetak rahasia. Jangan restart `rast.service`. |
+| **H4 — Handshake read-only** | Jalankan `rast --config <konfigurasi-terverifikasi> storage status` sebagai root **dan** akun layanan web yang diizinkan. Operasi protokol `status` hanya memeriksa OK/versi. | Kedua caller menerima status/versi yang sesuai; sukses sebagai root saja tidak membuktikan akses user web. Periksa mode 0750/0660, grup, dan UID peer; uji UID lain harus tidak mendapat respons sukses. Jangan mengubah membership atau melemahkan permission untuk meluluskan gate. |
+| **H5 — Mapping native read-only** | Dengan sesi terautentikasi baru yang diotorisasi untuk jendela tersebut, pilih satu app native yang scan AppData-nya **tidak memiliki Compose lokal**, lalu GET `/api/admin/storage/casaos/apps/{app}`. Tidak memakai ulang kredensial tes Docker ini. | Branch tersebut membaca sumber native melalui helper, bukan Compose-inspect Docker. Harus tidak ada mappingError dan metadata mapping cocok dengan path native/app yang dipilih. Tidak ada app/sesi yang cocok berarti gate blocked. Tidak ada POST import/adopt/install/handover/lifecycle. Setelah gate satu app lolos, perluas pembacaan ke sembilan app hanya dalam scope yang disetujui. |
+| **H6 — Preservasi dan keputusan** | Bandingkan ulang seluruh baseline, termasuk mount identity/flags, fstab/SMB/config hashes, service/container StartedAt/restart count, serta operasi storage. | Tidak ada mutasi tak diharapkan. Hasil hanya membuktikan handshake/mapping; bukan kelulusan adopsi, mount, SMB, autostart, atau cutover. Error/penurunan performa memicu stop/rollback yang disetujui, bukan retry otomatis. |
+
+`storage status` memakai Status dengan timeout koneksi client tiga detik.
+Mapping native memakai operasi read-only `casaos-adoption-source`, membaca
+`docker-compose.yml` dan `.env` opsional secara bounded/no-follow dengan
+pemeriksaan owner di `/var/lib/casaos/apps/<app>`. Mapper mengekspos nama
+variabel, bukan nilainya. Jangan mencetak/menyimpan respons sumber mentah,
+Compose, atau `.env`. Penolakan sumber tidak aman adalah gate gagal, **bukan**
+izin chmod, menyalin ulang, atau staging file asli. Rujukan:
+`src/host_storage/client.rs:99–108,303–325`,
+`src/api/host_storage.rs:1526–1574`,
+`src/host_storage/casaos_source.rs:18–45,61–111`, dan
+`src/host_storage/casaos_mapping.rs:16–66`.
+
+### Perbedaan penting startup helper dan startup web
+
+Review sumber menunjukkan startup daemon helper root hanya mempersiapkan
+identitas/socket/signal dan melayani request typed; ia **tidak** membaca antrean
+job, me-replay mutasi, menghasilkan/reconcile unit `.mount`, atau otomatis
+memasang desired mounts. Ini berbeda dari `storage enable`, yang menulis
+unit `.service` dan mengubah state systemd.
+
+Sebaliknya, startup **web server** memanggil `reconcile_on_startup`: unfinished
+operations ditandai failed/interrupted, lalu desired-mounted rows dengan
+device hadir tetapi belum mounted dapat menghasilkan **job mount baru**.
+Karena itu rencana helper tidak memasukkan restart web. Bahkan tanpa restart,
+producer/user aktif yang sah dapat mengirim operasi begitu socket tersedia;
+quiescence H1 wajib. Installer/update juga dapat me-restart helper yang aktif
+dan tetap di luar jendela ini. Rujukan: `src/main.rs:1026–1033`,
+`src/host_storage/jobs.rs:2121–2197`, dan `installer/install.sh:1323–1331`.
+
+### Rollback helper yang diusulkan — belum diotorisasi/dijalankan
+
+Jika helper benar-benar baru dipasang dalam jendela mendatang, usulan
+`sudo /usr/local/bin/rast --config <konfigurasi-terverifikasi> storage disable`
+akan stop/disable/menghapus unit **RAST-managed**. Jika helper sudah ada
+sebelumnya, pulihkan state unit/enabled/running yang dicatat, bukan menghapusnya
+secara indiscriminatif. Konfirmasi quiescence lagi sebelum stop agar tidak
+memutus operasi disk yang sedang berlangsung.
+
+Stopping helper sengaja **tidak meng-unmount filesystem**. Jangan menghapus
+backup/runtime/data trees/database, mengubah fstab/SMB, menjalankan inverse
+format/partition/mount, atau mencoba restore data otomatis. Jika ditemukan
+mutasi tak terduga, hentikan perluasan tindakan dan laporkan kebutuhan
+pemulihan secara terpisah. Cek mount dan fingerprint tetap sama setelah
+rollback; pemasangan helper tidak sama dengan jaminan kemampuan rollback data.
 
