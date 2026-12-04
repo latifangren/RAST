@@ -1,7 +1,9 @@
 # Uji adopsi CasaOS di staging
 
-**Gate adopsi dan detach aplikasi serta regresi ownership mount lulus di
-staging. Adopsi mount dengan provenance CasaOS nyata belum terbukti.**
+**Gate adopsi dan detach aplikasi, regresi ownership mount, serta restart dan
+detach metadata mount sintetis lulus di staging. Reboot mount diuji dengan
+fixture boot khusus VM; remount otomatis oleh RAST dan adopsi mount dengan
+provenance CasaOS nyata belum terbukti.**
 Uji aplikasi memakai aplikasi dummy di VM CasaOS nyata. Hasil tersebut berlaku
 untuk alur API aplikasi, bukan untuk seluruh
 [Phase 5](RAST-CASAOS-REPLACEMENT-PLAN.md) dan bukan izin cutover. Uji ini tidak
@@ -282,3 +284,124 @@ Mount manual tidak dipulihkan lewat fstab saat boot berikutnya. Kandidat dan
 state baru juga tidak diaktifkan otomatis saat boot; periksa dan siapkan
 fixture sebelum menjalankan server lagi. Seluruh perubahan repo dibiarkan
 lokal untuk direview, tanpa commit atau push.
+
+## Hasil restart dan detach mount — 4 Desember 2026
+
+**Lulus untuk mount sintetis yang tersedia saat startup dan pembatalan metadata
+adopsinya.** Owner tetap `rast` dan row `managed_mounts` tetap utuh setelah
+restart proses RAST serta reboot VM. Setelah detach, owner kembali ke `casaos`
+dan row tersebut tidak muncul lagi setelah restart maupun reboot berikutnya.
+Kelulusan reboot memakai fixture boot khusus VM, bukan remount otomatis RAST.
+
+### Lingkungan dan baseline
+
+- Target hanya VM KVM `rast-phase5`, 2 vCPU dan RAM 2 GiB. Profil dan NIC VM
+  kosong; hanya root disk serta volume block LXD `phase5-mount-20261204`
+  terpasang, tanpa direktori, mount, atau socket host yang dibagikan.
+- Sumber kandidat adalah commit `1e0ddad58a314150244c93b6611239c67dea12bd`
+  pada branch `fix/casaos-native-adoption`. `cargo build -j 1 --bin rast`
+  berhasil saat VM mati dan tidak ada proses QEMU. Build selesai sebelum VM
+  dinyalakan; tidak ada Cargo/rustc yang berjalan bersamaan dengan VM.
+- Server, worker, dan storage helper memakai biner baru yang sama:
+  `/opt/phase5-test/rast-restart-detach-1e0ddad`, SHA-256
+  `6bf086ab19be057f0a36578e0f265dfc2e36a640bac299cd86aa19e3370c2750`.
+  State baru berada di `/opt/phase5-test/restart-detach-20261204/`.
+  Database, kandidat, dan bukti sesi terdahulu tidak ditimpa. Endpoint hanya
+  mendengarkan loopback guest `127.0.0.1:18720`.
+- CasaOS melaporkan `v0.4.15`; Docker client/server `29.1.3`; Docker Compose
+  `2.40.3+ds1-0ubuntu1~24.04.1`. Kedua container dummy tetap berhenti sepanjang
+  uji ini. Tidak ada uji lifecycle atau kontinuitas container berjalan.
+- Volume ext4 lama digunakan kembali tanpa format atau penulisan sentinel.
+  Serial disk guest `lxd_mount--proof`, partisi `/dev/sdb1`, UUID
+  `1ae016ef-fa20-43be-a2d8-de8c80d67ad0`, target
+  `/DATA/phase5-mount-proof`, opsi `ro,nosuid,nodev,noexec,relatime`.
+- Untuk menguji reboot dengan mount yang sudah tersedia, launcher memasang
+  empat unit systemd baru **di guest saja**: `phase5-reconcile-fixture.service`
+  memasang UUID tersebut read-only sebelum `phase5-reconcile-web.service`;
+  worker dan helper memakai `phase5-reconcile-worker.service` serta
+  `phase5-reconcile-helper.service`. Tidak ada perubahan `/etc/fstab`, unit
+  CasaOS, Docker, atau Samba. Unit ini hanya fixture uji, bukan implementasi
+  takeover boot CasaOS atau remount oleh RAST.
+- Baseline menyimpan mountinfo termasuk mount ID, identitas/status/waktu
+  mulai-berhenti/restart count/mount dua container, dan 28 checksum file:
+  sentinel, Compose dan `.env` dummy, data app dummy, `/etc/fstab`, konfigurasi
+  CasaOS/Samba, serta beberapa database, biner, dan bukti staging terdahulu.
+  Permintaan API memakai sesi admin dan CSRF; nilai kredensial tidak disimpan
+  dalam bukti.
+
+### Urutan dan hasil runtime
+
+| Langkah | Owner laporan | Row managed | Mount ID fixture | Hasil |
+| --- | --- | --- | --- | --- |
+| Baseline sebelum adopsi | `casaos` | 0 | 56 | Lulus |
+| Adopsi melalui API | `rast` | 1 | 56 | Lulus |
+| Restart server, worker, helper | `rast` | 1, identik | 56 | Lulus |
+| Reboot VM saat diadopsi | `rast` | 1, identik | 57 | Lulus dengan fixture boot |
+| Detach melalui API | `casaos` | 0 | 57 | Lulus |
+| Retry detach | `casaos` | 0 | 57 | Lulus |
+| Restart server, worker, helper setelah detach | `casaos` | 0 | 57 | Lulus |
+| Reboot VM setelah detach | `casaos` | 0 | 58 | Lulus dengan fixture boot |
+
+- Adopsi memberi HTTP `200`, UUID sesuai, dan `readOnly=true`. Row menyimpan
+  `desired_state=mounted`, opsi `{"readOnly":true,"options":["relatime"]}`,
+  serta `last_error=NULL`. ID row dan seluruh metadata yang diperiksa tetap
+  sama sesudah restart proses maupun reboot saat masih diadopsi. Laporan
+  `adoptedMounts` tetap hanya memuat target tersebut.
+- PID server berubah `1672` menjadi `2522` pada restart pertama, dan `1263`
+  menjadi `1940` setelah detach. Tiga boot ID berbeda membuktikan dua reboot
+  VM sungguhan. Mount ID dibandingkan identik dalam satu boot; perubahan
+  `56 → 57 → 58` lintas reboot adalah mount baru oleh fixture boot. Sumber,
+  tipe filesystem, target, dan opsi mount tetap sama.
+- Sebelum detach positif, empat kontrol negatif memberi HTTP `400`: tanpa
+  `confirm`, target `/DATA`, target `/boot`, dan path `/DATA/../etc`. Row
+  adopsi, mount, checksum, serta metadata container tetap utuh.
+- Pembatalan dilakukan dengan sesi admin dan header CSRF melalui
+  `POST /api/admin/storage/casaos/mounts/detach`, body
+  `{"mountPoint":"/DATA/phase5-mount-proof","confirm":true}`.
+  Respons pertama HTTP `200` dengan `detached=true`; retry HTTP `200` dengan
+  `detached=false`. Keduanya mencatat audit `casaos.mount.detach` sukses.
+  Row adopsi dihapus, tetapi mount tidak di-unmount, data tidak dihapus,
+  container tidak dipanggil, dan konfigurasi CasaOS tidak diubah. Owner
+  `casaos` adalah klasifikasi default `/DATA`, bukan bukti CasaOS menerima
+  konfigurasi boot baru atau menjalankan lifecycle mount.
+- Seluruh 28 checksum dan metadata kedua container identik di semua snapshot.
+  Mountinfo identik pada adopsi, detach, retry, dan restart proses dalam satu
+  boot. `storage_operations` kosong sepanjang uji, termasuk setelah kedua
+  reboot; tidak ada mount/unmount job yang dibuat. Setelah detach, restart
+  maupun reboot tidak membuat ulang row adopsi atau mengembalikan owner RAST.
+
+### Bukti, cleanup, dan batas kelulusan
+
+Bukti runtime berada di
+`/opt/phase5-test/evidence-restart-detach-20261204.json` pada VM, dengan salinan
+host `/tmp/rast-restart-detach.ZXwlBTmF/evidence-restart-detach-20261204.json`.
+SHA-256 keduanya:
+`e203a9d941d9e2d2f46183bb774c2519913b9114e3440be8d217d9d3d2316451`.
+Launcher dan harness disimpan di direktori sementara host yang sama; salinan
+persisten guest adalah `/opt/phase5-test/prepare-restart-detach-20261204.py`
+dan `/opt/phase5-test/verify-restart-detach-20261204.py`. Launcher memakai state
+baru dan menolak menimpa state; fase awal harness menolak menimpa bukti.
+Jangan menjalankan ulang fase awal terhadap hasil yang sudah ada.
+
+Empat gate harness lulus: restart proses saat diadopsi, reboot saat diadopsi,
+detach beserta restart proses setelahnya, serta reboot setelah detach. Tes
+regresi `cargo test -j 1 --test casaos_api_e2e -- --test-threads=1` sebelumnya
+lulus 5/5 pada perubahan yang kini tercatat dalam commit kandidat, termasuk
+reopen database dengan device hilang dan guardrail detach. Tes ini terpisah
+dari pembuktian VM di atas; kehilangan device tidak diuji di runtime VM ini.
+
+Sesudah bukti disalin, keempat unit uji dinonaktifkan autostart-nya dan tiga
+proses RAST kandidat dihentikan. VM kemudian dihentikan; pemeriksaan akhir
+menunjukkan `STOPPED` tanpa proses QEMU, Cargo, atau rustc. State dan bukti
+baru dipertahankan. Unit fixture yang sudah disabled tidak akan memasang
+mount pada boot berikutnya kecuali dijalankan secara eksplisit; jangan mulai
+server kandidat dengan asumsi fixture otomatis tersedia. Tidak ada layanan
+aktif host, Samba host, Docker host, `/DATA` host, atau mount host yang diubah.
+
+**Belum terbukti:** remount otomatis RAST bila mount `/DATA` belum tersedia
+saat startup, disk hilang/berganti di VM, mount ber-provenance CasaOS nyata,
+kontinuitas container berjalan, boot takeover CasaOS, SMB, backup/restore,
+rollback lifecycle, dan cutover. Uji ini tidak menutup checklist Phase 5 live
+host atau memberi izin menghapus CasaOS. Untuk mengulang reboot yang sama,
+fixture mount guest harus tersedia sebelum RAST; tanpa prasyarat itu hasil
+reboot ini tidak berlaku.
