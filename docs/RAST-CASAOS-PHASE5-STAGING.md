@@ -1448,22 +1448,33 @@ memasang firewall, atau menunggu lalu mencoba aktivasi otomatis.
 Inventaris H1 diambil ulang dari host: metadata path/unit/drop-in/socket dan
 akun web, hash executable/konfigurasi/fstab/Samba, operasi storage dan desired
 mount metadata, mountinfo, serta metadata container. Fingerprint tambahan
-konfigurasi CasaOS dan drop-in disimpan tanpa isinya. Tidak ada hasil 07:23
-yang digunakan sebagai baseline perbandingan retry ini.
+konfigurasi CasaOS dan drop-in disimpan tanpa isinya. Perbandingan retry ini
+merujuk baseline 08:09; koreksi identitas CasaOS dijelaskan di bawah.
 
 - `storage_operations=[]`, `managed_mounts=[]`, sehingga **0 operasi in-flight**.
   Pembacaan SQLite memakai `mode=ro` dan `PRAGMA query_only=ON`.
 - Helper masih **not-found/inactive**, PID **0**, NRestarts **0**; tidak ada
   pemasangan, enable-at-boot, start, atau rollback helper yang dijalankan.
-- RAST tetap PID **2420891**, worker **2420789**, CasaOS **2367609**;
-  NRestarts masing-masing **0 / 0 / 22**. Web tidak direstart dan
-  `docker_enabled=true` tidak diubah.
+- RAST tetap PID **2420891**, worker **2420789**, CasaOS MainPID **2482265**;
+  NRestarts masing-masing **0 / 0 / 23**. CasaOS mulai **07:24:35 WIB**.
+  Web tidak direstart dan `docker_enabled=true` tidak diubah.
 - Container tetap **10 total / 7 running**. Pemeriksaan **08:10:02 WIB** terhadap
   baseline **08:09:35 WIB** mengonfirmasi metadata container termasuk
-  StartedAt/RestartCount, layanan, hash baseline, dan mountinfo shell identik;
-  kedua tabel storage tetap kosong.
+  StartedAt/RestartCount, layanan RAST/worker/helper, hash baseline, dan
+  mountinfo shell identik; kedua tabel storage tetap kosong.
 - Namespace shell **56 entri** dan namespace web **72 entri** dicatat terpisah.
   Pemeriksaan ini bukan H6 dan tidak memvalidasi akses user web ke helper.
+
+**Koreksi baseline CasaOS berdasarkan verifikasi journal independen oleh
+operator:** catatan retry sebelumnya keliru memakai PID pra-crash **2367609**,
+NRestarts **22**. PID tersebut jatuh karena crash `bad pointer` pada
+**07:24:35 WIB**, sebelum retry helper 08:09. Ini crash **ke-45 berkode 2** sejak
+**30 November 2026**, dan **ke-10 bad pointer**. Baseline CasaOS yang benar untuk
+retry ini adalah MainPID **2482265**, NRestarts **23**, start **07:24:35 WIB**.
+Angka lama dalam bukti lokal retry tidak boleh dipakai untuk menyimpulkan
+state CasaOS 08:09. Koreksi ini hanya mengubah dokumentasi, bukan file bukti
+atau state host; tidak ada pemeriksaan journal ulang atau retry helper.
+Catatan historis Docker dan H1 07:23 yang mendahului crash tetap berlaku.
 
 Tidak ada login, GET mapping native, POST mutasi, perubahan permission/group,
 atau pembacaan sumber native/Compose/`.env`/environment proses. H2-H6 harus
