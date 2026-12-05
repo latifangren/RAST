@@ -1,8 +1,9 @@
 // Desktop shell: wallpaper, application icon grid, window layer, taskbar, tray,
 // panels (start menu / account / status / clock), context menus and shortcuts.
 
-import { appsForPermissions, findApp, isAppAllowed, isAppInstalled, permissionsSignature, setPackageApps } from "../apps/registry";
+import { appsForPermissions, findApp, isAppAllowed, isAppInstalled, permissionsSignature, setPackageApps, setShortcutApps } from "../apps/registry";
 import { fetchPackageWindows, packageAppDefinition } from "../core/package-apps";
+import { fetchShortcuts, shortcutDefinition } from "../core/app-shortcuts";
 import { APP_DRAG_TYPE, type AppContext, type AppDefinition, type AppRequestHandler, type DesktopActions } from "../core/app";
 import { rectToStage, stageSize } from "../core/display";
 import { h } from "../core/dom";
@@ -72,6 +73,8 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
     sessionExpiresAt: me.sessionExpiresAt,
   });
   const serverOffset = (me.serverTime ?? Date.now()) - Date.now();
+  // Do not carry another signed-in account's bookmarks into this desktop.
+  setShortcutApps([]);
   const store = deps.store;
   const isAdmin = store.isAdmin();
 
@@ -272,6 +275,11 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
     if (!restore) {
       closePanel();
       pushRecentApp(app.id);
+    }
+    if (app.externalUrl) {
+      // No iframe, RAST window, saved session, or lifecycle job for a bookmark.
+      if (!restore) window.open(app.externalUrl, "_blank", "noopener,noreferrer");
+      return;
     }
     const openBefore = new Set(wm.list().map((win) => win.id));
     const handle = wm.open(
@@ -1702,13 +1710,39 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
     widgets.permissionsChanged();
   }
 
+  let shortcutAdmin = store.isAdmin();
+  let shortcutLoad = 0;
   disposers.push(
     store.subscribe(() => {
+      const adminNow = store.isAdmin();
+      if (adminNow !== shortcutAdmin) {
+        shortcutAdmin = adminNow;
+        ++shortcutLoad; // Drop responses begun with the previous role.
+        setShortcutApps([]);
+        if (adminNow) void refreshShortcuts();
+      }
       enforceEffectiveAccess();
       updateTray();
     }),
   );
   updateTray();
+
+  async function refreshShortcuts(): Promise<void> {
+    if (!store.isAdmin()) return;
+    const request = ++shortcutLoad;
+    try {
+      const shortcuts = await fetchShortcuts(deps.api);
+      if (disposed || !store.isAdmin() || request !== shortcutLoad) return;
+      setShortcutApps(shortcuts.map(shortcutDefinition));
+      enforceEffectiveAccess();
+      desktopIcons.refresh();
+      renderTaskbar();
+    } catch {
+      // A bookmark service outage must not prevent opening the desktop.
+    }
+  }
+  void refreshShortcuts();
+  disposers.push(realtime.on("app-shortcut.changed", () => void refreshShortcuts()));
 
   // Package Center apps installed, updated or removed: the launcher, the
   // taskbar and open windows follow (a removed app's windows close).

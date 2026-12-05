@@ -203,6 +203,14 @@ export function appAccentClass(appId: string): string {
 }
 
 /** Coloured application icon (falls back to the monochrome icon set). */
+const SHORTCUT_ICONS = new Map<string, string>();
+
+/** Registration-only icon URLs, not executable package resources. */
+export function setShortcutAppIcon(appId: string, url: string | null): void {
+  if (url) SHORTCUT_ICONS.set(appId, url);
+  else SHORTCUT_ICONS.delete(appId);
+}
+
 export function appIconSvg(appId: string, fallbackIcon: string, size = 28): SVGSVGElement {
   const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
   svg.setAttribute("viewBox", "0 0 24 24");
@@ -211,7 +219,7 @@ export function appIconSvg(appId: string, fallbackIcon: string, size = 28): SVGS
   svg.setAttribute("aria-hidden", "true");
   svg.setAttribute("focusable", "false");
   svg.classList.add("icon", "app-icon", appAccentClass(appId));
-  const own = APP_ICONS[appId] ? undefined : PACKAGE_ICONS.get(appId);
+  const own = APP_ICONS[appId] ? undefined : SHORTCUT_ICONS.get(appId) ?? PACKAGE_ICONS.get(appId);
   if (own) {
     // An image inside the same svg keeps every place that sizes app icons working.
     const image = document.createElementNS("http://www.w3.org/2000/svg", "image");

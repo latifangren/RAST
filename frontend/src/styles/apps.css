@@ -1,5 +1,12 @@
 /* App-specific styles. OWNER: teammate `frontend-apps` (append sections below). */
 
+/* Registration-only cards, separate from managed app/Compose controls. */
+.shortcut-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr)); gap: 12px; }
+.shortcut-card { flex-direction: column; align-items: stretch; text-align: center; }
+.shortcut-card .casa-avatar-letter { color: var(--text); }
+.shortcut-link { display: flex; flex-direction: column; align-items: center; gap: 10px; padding: 12px; color: inherit; text-decoration: none; overflow-wrap: anywhere; }
+.shortcut-link:hover, .shortcut-link:focus-visible { background: var(--surface); outline: 2px solid var(--border); border-radius: 8px; }
+
 /* ==========================================================================
    Shared widgets: pager, banners, not-available states, previews, pickers
    ========================================================================== */

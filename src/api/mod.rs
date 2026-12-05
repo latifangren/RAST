@@ -8,6 +8,7 @@ use axum::{http::StatusCode, middleware, response::IntoResponse, routing::get, R
 
 use crate::{auth::middleware::require_auth, error::AppError, server, state::AppState};
 
+pub mod app_shortcuts;
 pub mod appearance;
 pub mod apps;
 pub mod auth;
@@ -60,6 +61,7 @@ pub fn router_with(state: AppState, extra: Router<AppState>) -> Router {
         .merge(notifications::routes())
         .merge(desktop::routes())
         .merge(apps::routes())
+        .merge(app_shortcuts::routes())
         .merge(casaos_store::routes())
         .merge(docker::routes())
         .merge(terminal::routes())

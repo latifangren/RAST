@@ -112,6 +112,8 @@ export interface AppDefinition {
   icon: string;
   description: string;
   adminOnly?: boolean;
+  /** A bookmark opened directly in a new tab; never a managed window. */
+  externalUrl?: string;
   singleton?: boolean;
   defaultSize?: { w: number; h: number };
   minSize?: { w: number; h: number };

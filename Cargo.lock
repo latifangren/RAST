@@ -2657,6 +2657,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "ureq",
+ "url",
  "uuid",
  "walkdir",
  "webpki-roots",

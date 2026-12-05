@@ -3,6 +3,7 @@
 import type { AppDefinition } from "../core/app";
 import type { Permissions } from "../core/types";
 import { applicationsApp } from "./applications";
+import { appShortcutsApp } from "./app_shortcuts";
 import { backupApp } from "./backup";
 import { casaOsApp } from "./casaos";
 import { casaosStoreApp } from "./casaos_store";
@@ -28,6 +29,7 @@ export const APPS: AppDefinition[] = [
   storageApp,
   casaOsApp,
   casaosStoreApp,
+  appShortcutsApp,
   backupApp,
   packagesApp,
   controlPanelApp,
@@ -48,14 +50,21 @@ export function setPackageApps(apps: AppDefinition[]): boolean {
   return true;
 }
 
-/** Every app the desktop knows: built-in ones and Package Center ones. */
+let shortcutApps: AppDefinition[] = [];
+
+/** Bookmarks are separate from both Package Center and managed Compose apps. */
+export function setShortcutApps(apps: AppDefinition[]): void {
+  shortcutApps = apps.slice();
+}
+
+/** Every app the desktop knows, including external WebUI bookmarks. */
 export function allApps(): AppDefinition[] {
   const replaced = new Set(packageApps.map((app) => app.id));
-  return [...APPS.filter((app) => !replaced.has(app.id)), ...packageApps];
+  return [...APPS.filter((app) => !replaced.has(app.id)), ...packageApps, ...shortcutApps];
 }
 
 export function findApp(id: string): AppDefinition | undefined {
-  return packageApps.find((app) => app.id === id) ?? APPS.find((app) => app.id === id);
+  return shortcutApps.find((app) => app.id === id) ?? packageApps.find((app) => app.id === id) ?? APPS.find((app) => app.id === id);
 }
 
 /** Apps visible to the current role (fallback when permissions are absent). */

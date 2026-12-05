@@ -1542,6 +1542,70 @@ kelulusan baru.
   perubahan Samba/CasaOS/data, atau Phase 6/7. Uji H5 live memerlukan persetujuan
   owner terpisah setelah review; hasil offline ini bukan bukti H5 live.
 
+## Desain registration-only disederhanakan menjadi shortcut WebUI (5 Desember 2026)
+
+**Klarifikasi owner:** `alist` dan `big-bear-dockhand` sengaja memerlukan bind
+`/` dan Docker socket. Di CasaOS, kartu cukup membuka WebUI app pada portnya
+sendiri di tab baru; RAST harus mempunyai perilaku shortcut yang sama.
+Ini **bukan mini-adopsi** dan bukan cara meluluskan mount terlarang melalui
+renderer. Status di bagian ini adalah implementasi repo/offline, bukan deploy
+atau registrasi kedua app pada layanan host aktif.
+
+### Kontrak minimal dan pemisahan alur
+
+- Tabel baru `app_shortcuts` hanya berisi ID, nama, ikon opsional, URL WebUI
+  (termasuk port/path), referensi container opsional untuk status, dan waktu
+  pembuatan. Tidak ada project Compose, YAML, environment, daftar volume,
+  appdata path, ownership mount, atau foreign key ke `apps`/`casa_app_instances`.
+- Endpoint terpisah, admin-only dan mengikuti autentikasi/CSRF existing:
+  `GET/POST /api/admin/app-shortcuts` serta
+  `DELETE /api/admin/app-shortcuts/{id}`. POST bukan endpoint `adopt`.
+  Field impor Compose/mount yang tidak dikenal ditolak, bukan diabaikan.
+- Registrasi **tidak membaca Compose**, memanggil storage helper, mengakses
+  worker Docker, mencocokkan label identitas container, atau menguji apakah URL
+  dapat dijangkau. Referensi container boleh kosong atau belum ada. Docker
+  mati/unavailable tidak boleh menggagalkan registrasi maupun membuka link.
+- URL harus HTTP(S) absolut tanpa userinfo/kredensial; validasi hanya sintaks,
+  bukan live-container verification. LAN/localhost diperbolehkan karena URL
+  dibuka browser, bukan di-fetch/proxy oleh server. Ikon URL juga dibatasi
+  HTTP(S); browser mengunduhnya sebagai gambar. URL/token query tidak dimasukkan
+  ke audit. Audit mencatat actor/IP, aksi register/remove, dan ID shortcut.
+- Tidak ada compose up/down/restart, job deployment, `managed_mounts`, import
+  metadata CasaOS, atau lifecycle handover. Start/stop/logs tetap milik integrasi
+  Docker existing dan **tidak ditambahkan sebagai prasyarat maupun aksi baru**
+  pada shortcut. Tidak ada endpoint lifecycle khusus shortcut.
+- Aturan adopsi penuh tidak berubah: `/`, `/etc`, `/proc`, dan
+  `/var/run/docker.sock` tetap ditolak oleh renderer; tambahan resolver AppID
+  sebelumnya bukan izin mengadopsi app dengan bind tersebut.
+
+### Kartu dashboard dan penggunaan
+
+1. Buka **App Shortcuts → Add shortcut**, isi nama dan URL WebUI dengan port
+   yang diketahui owner. Ikon dan nama/full ID container bersifat opsional.
+   Tombol **Add shortcut** di daftar app CasaOS hanya membawa nama awal ke
+   formulir ini; tidak mengambil metadata dari Compose atau melakukan adopsi.
+2. Shortcut muncul sebagai kartu di App Shortcuts dan app eksternal pada
+   registry desktop/Applications; mekanisme drag-to-desktop/pin existing tetap
+   dapat dipakai. Kartu desktop mengikuti layout appearance akun existing.
+3. Klik kartu membuka URL di tab baru dengan `noopener,noreferrer`, bukan
+   iframe atau jendela RAST. Ikon fallback tersedia bila ikon tidak diisi.
+   Kartu tetap dapat diklik saat container tidak ditemukan atau Docker off.
+4. Status pada daftar kartu hanyalah hint dari pembacaan inventaris Docker
+   existing (`GET /api/docker/containers`), dicocokkan persis dengan nama/full
+   ID yang disimpan; bukan pembuktian kepemilikan/label/project. Hasil bisa
+   `unknown` atau `not found`. Pembacaan status tidak mengubah DB dan tidak
+   menghambat link.
+5. **Remove shortcut** hanya menghapus bookmark dan merekam audit. Tidak ada
+   proses detach adopsi, penghapusan container, data, atau Compose asli.
+
+### Batas pengujian
+
+Seluruh pengujian fitur ini memakai database/direktori sementara dan build
+repo. Tidak ada deployment biner, migrasi database host aktif, pembuatan
+shortcut live, restart layanan, perubahan Samba/CasaOS/AppData, atau Phase 6/7.
+Uji adopsi `prowlarr` yang berhenti HTTP 409 tetap merupakan hasil terpisah dan
+tidak dianggap lulus lewat penambahan shortcut.
+
 ## Uji adopsi aman prowlarr (metadata-only) — berhenti terkontrol pada Step 2 (5 Desember 2026, 21:59 WIB)
 
 **5 Desember 2026, 21:59 WIB.** Owner menyetujui uji adopsi aman metadata-only

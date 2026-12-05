@@ -131,6 +131,164 @@ impl TestServer {
     }
 }
 
+/// Shortcuts must work with Docker disabled, nonexistent container references,
+/// and no source Compose files. This must never become a second adoption flow.
+#[tokio::test]
+async fn webui_shortcuts_are_independent_bookmarks_with_audit_and_no_lifecycle() {
+    let srv = TestServer::start().await;
+    srv.create_user("admin", "AdminPass!1234", Role::Admin)
+        .await;
+    srv.create_user("alice", "AlicePass!1234", Role::User).await;
+    let admin = srv.login("admin", "AdminPass!1234").await;
+    let user = srv.login("alice", "AlicePass!1234").await;
+    let endpoint = "/api/admin/app-shortcuts";
+    let payload = json!({
+        "name": "Alist", "iconUrl": "https://example.com/alist.png",
+        "url": "http://192.0.2.1:5244/ui", "containerRef": "nonexistent-alist"
+    });
+    let before = std::fs::read_dir(srv.state.config.data_dir.join("apps"))
+        .ok()
+        .map(|entries| entries.count());
+    for (method, path, body) in [
+        ("GET", endpoint, None),
+        ("POST", endpoint, Some(payload.clone())),
+        ("DELETE", "/api/admin/app-shortcuts/missing", None),
+    ] {
+        assert_eq!(
+            srv.request(method, path, body.clone(), HeaderMap::new())
+                .await
+                .0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            srv.request(method, path, body, user.clone()).await.0,
+            StatusCode::FORBIDDEN
+        );
+    }
+    let mut no_csrf = admin.clone();
+    no_csrf.remove("x-csrf-token");
+    assert_eq!(
+        srv.request("POST", endpoint, Some(payload.clone()), no_csrf)
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    let (status, _, created) = srv
+        .request("POST", endpoint, Some(payload.clone()), admin.clone())
+        .await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    let id = created["id"].as_str().unwrap();
+    assert_eq!(
+        srv.request("POST", endpoint, Some(payload), admin.clone())
+            .await
+            .0,
+        StatusCode::CONFLICT
+    );
+    // Docker/socket/worker and even a container reference are optional.
+    let (status, _, second) = srv
+        .request(
+            "POST",
+            endpoint,
+            Some(json!({"name":"Dockhand", "url":"https://192.0.2.1:8443/"})),
+            admin.clone(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{second}");
+    let (status, _, listing) = srv.request("GET", endpoint, None, admin.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    let items = listing["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    let alist = items.iter().find(|x| x["id"] == id).unwrap();
+    assert_eq!(alist["url"], "http://192.0.2.1:5244/ui");
+    assert_eq!(alist["containerRef"], "nonexistent-alist");
+    assert_eq!(alist["iconUrl"], "https://example.com/alist.png");
+    assert!(alist.get("projectName").is_none());
+    assert!(alist.get("volumes").is_none());
+    for bad in [
+        json!({"name":"bad", "url":"javascript:alert(1)"}),
+        json!({"name":"bad", "url":"http://user:pass@host/"}),
+        json!({"name":"bad", "url":"http://host/", "iconUrl":"file:///etc/passwd"}),
+        json!({"name":"bad", "url":"http://host/", "composeYaml":"services: {}"}),
+        json!({"name":"bad", "url":"http://host/", "volumes":["/:/host"]}),
+        json!({"name":"bad", "url":"http://host/", "containerRef":"../socket"}),
+    ] {
+        assert!(srv
+            .request("POST", endpoint, Some(bad), admin.clone())
+            .await
+            .0
+            .is_client_error());
+    }
+    // No alternate lifecycle endpoints are introduced for bookmarks.
+    for suffix in ["start", "stop", "restart", "logs", "adopt", "deploy"] {
+        assert_eq!(
+            srv.request(
+                "POST",
+                &format!("{endpoint}/{id}/{suffix}"),
+                Some(json!({"confirm":true})),
+                admin.clone()
+            )
+            .await
+            .0,
+            StatusCode::NOT_FOUND
+        );
+    }
+    for item in items {
+        let path = format!("{endpoint}/{}", item["id"].as_str().unwrap());
+        assert_eq!(
+            srv.request("DELETE", &path, None, user.clone()).await.0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            srv.request("DELETE", &path, None, admin.clone()).await.0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            srv.request("DELETE", &path, None, admin.clone()).await.0,
+            StatusCode::NOT_FOUND
+        );
+    }
+    let counts: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT 'app_shortcuts', COUNT(*) FROM app_shortcuts
+         UNION ALL SELECT 'apps', COUNT(*) FROM apps
+         UNION ALL SELECT 'casa_app_instances', COUNT(*) FROM casa_app_instances
+         UNION ALL SELECT 'casaos_app_imports', COUNT(*) FROM casaos_app_imports
+         UNION ALL SELECT 'managed_mounts', COUNT(*) FROM managed_mounts
+         UNION ALL SELECT 'storage_operations', COUNT(*) FROM storage_operations
+         UNION ALL SELECT 'app_deployments', COUNT(*) FROM app_deployments
+         UNION ALL SELECT 'jobs', COUNT(*) FROM jobs",
+    )
+    .fetch_all(&srv.state.db)
+    .await
+    .unwrap();
+    for (table, count) in counts {
+        assert_eq!(count, 0, "unexpected side effect in {table}");
+    }
+    assert_eq!(
+        before,
+        std::fs::read_dir(srv.state.config.data_dir.join("apps"))
+            .ok()
+            .map(|entries| entries.count())
+    );
+    let actions: Vec<String> = sqlx::query_scalar(
+        "SELECT action FROM audit_logs WHERE object_type = 'app_shortcut' ORDER BY rowid",
+    )
+    .fetch_all(&srv.state.db)
+    .await
+    .unwrap();
+    assert_eq!(
+        actions,
+        [
+            "app_shortcut.register",
+            "app_shortcut.register",
+            "app_shortcut.remove",
+            "app_shortcut.remove"
+        ]
+    );
+    let leaked: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit_logs WHERE object_type = 'app_shortcut' AND (detail LIKE '%http%' OR object_path LIKE '%http%')")
+        .fetch_one(&srv.state.db).await.unwrap();
+    assert_eq!(leaked, 0);
+}
+
 #[tokio::test]
 async fn casa_store_endpoints_enforce_admin_policy_and_stay_separate_from_packages() {
     let srv = TestServer::start().await;

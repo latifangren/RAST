@@ -748,6 +748,12 @@ class CasaOsApp {
                 "Preview import",
               )
             : h("span", {}, ""),
+          h("button", {
+            class: "btn btn-sm",
+            type: "button",
+            title: "Only a WebUI link; no Compose import, mounts or container verification",
+            onClick: () => this.ctx.openApp("app-shortcuts", { name: app.name }),
+          }, "Add shortcut"),
           app.compose || app.nativeAdoptionSource
             ? h("button", {
                 class: "btn btn-sm",
