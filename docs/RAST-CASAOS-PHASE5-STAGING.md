@@ -13,6 +13,109 @@ keseluruhan **gagal**: konflik port tidak ditolak dan impor metadata layout
 native CasaOS mengembalikan 404. Handover lifecycle nyata, autostart saat boot,
 dan penghapusan CasaOS tetap belum terbukti.
 
+## Perbaikan harness deployment dan investigasi namespace web (6 Desember 2026)
+
+**Penyebab kegagalan `restart-worker-helper` terlacak ke balapan kesiapan
+`Type=simple` tanpa polling dan assertion yang menelan traceback, sedangkan
+perbedaan mountinfo web `74 -> 72` terbukti merupakan artefak boot-vs-restart
+systemd, bukan regresi mount host.** Harness deployment dipindahkan ke
+[`scripts/deploy-live-harness.py`](../scripts/deploy-live-harness.py) dengan
+suite unit test offline
+[`scripts/test-deploy-live-harness.py`](../scripts/test-deploy-live-harness.py).
+Seluruh bukti di bagian ini berasal dari inspeksi read-only dan uji offline;
+tidak ada layanan live yang disentuh pada tahap perbaikan ini.
+
+### Diagnosis `restart-worker-helper`
+
+Journal presisi milidetik (`00:57:38-00:57:40`) menunjukkan kandidat
+`rast-worker.service` (PID **248362**) dan `rast-storage-helper.service` (PID
+**248367**) sama-sama start normal dan mencapai log `listening` tanpa error atau
+penolakan sebelum rollback menghentikan keduanya. `rast-worker.service` start
+pada `00:57:39.246` dan log `docker worker listening` pada `00:57:39.337966`
+(**+91,8 ms**); `rast-storage-helper.service` start pada `00:57:39.283` dan log
+`storage helper listening` pada `00:57:39.336854` (**+53,8 ms**), lalu rollback
+mulai menghentikan keduanya pada `00:57:39.395` (**+58 ms** sesudahnya).
+
+Kedua unit memakai `Type=simple` (`/etc/systemd/system/rast-worker.service`,
+`/etc/systemd/system/rast-storage-helper.service`) dan baru memanggil
+`UnixListener::bind`, `set_permissions(0o660)`, dan `chown` sesudah runtime
+Tokio aktif (`src/worker/mod.rs:226-231`, `src/host_storage/daemon.rs:2106-2113`).
+Sub-perintah `rast storage enable` sendiri memakai loop polling 30x100 ms untuk
+menunggu socket siap (`src/host_storage/unit.rs:147-153`), sedangkan
+`rast storage status` keluar dengan kode **3** (`storage helper: off`) ketika
+socket belum tersambung (`src/main.rs:621-631`). Harness lama me-restart kedua
+unit berurutan tanpa polling kesiapan lalu langsung meng-assert `exit == 0` pada
+`rast storage status`, dan blok `except` hanya menyimpan nama kelas
+`AssertionError` tanpa `traceback` maupun status sub-check.
+
+### Investigasi perbedaan mountinfo web (`74 -> 72`)
+
+Perbandingan snapshot `before.json` (web PID **1373**) terhadap
+`final-rollback.json` (web PID **248405**) bersama log boot (`journalctl -b`)
+membuktikan tiga fakta:
+
+1. **Mount host tidak berubah.** `/proc/1/mountinfo` sebelum dan sesudah
+   restart identik byte-for-byte (**54** entri), termasuk tetap adanya
+   `/run/user/112` dan `/run/user/112/doc` di host.
+2. **Perbedaan disebabkan urutan boot vs restart sandbox systemd.** Saat boot,
+   `rast.service` (`After=network-online.target`) masuk ke mount namespace pada
+   **21:08:51**, sebelum sesi `lightdm` UID **112** dibuka pada **21:08:54**,
+   sebelum `docker.service` start pada **21:08:59**, dan sebelum mount tambahan
+   di `/mnt/` selesai terpasang. Karena `PrivateMounts=no`, mount host yang
+   muncul sesudah **21:08:51** terpropagasi ke PID **1373** dengan flag `rw`.
+   Ketika `rast.service` di-restart saat host sudah penuh, unit kembali
+   menerapkan `ProtectSystem=strict`, `ProtectHome=yes`, `PrivateTmp=yes`, dan
+   `PrivateDevices=yes` (`deploy/rast.service:50-54`) pada seluruh mount yang
+   sudah ada.
+3. **Seluruh 21 perbedaan terklasifikasi sebagai artefak sandbox systemd:**
+   - **2 mount sesi non-RAST hilang (`74 -> 72`):** `/run/user/112` (`tmpfs`)
+     dan `/run/user/112/doc` (`fuse.portal`) milik `lightdm` (UID **112**,
+     berbeda dari `rast` UID **996**), sementara `/run/user` pada web tetap
+     ter-mask ke `/systemd/inaccessible/dir` oleh `ProtectHome=yes` dan entri
+     aslinya tetap ada pada `/proc/1/mountinfo`.
+   - **16 mount non-writable mengalami tightening flag:** `/mnt/hdd2_HDD-1`,
+     satu mount cloud FUSE, 7 overlayfs container Docker, dan 7 namespace
+     jaringan Docker berubah dari `rw` menjadi `ro,nosuid` atau mendapat
+     `nosuid`, dengan `maj_min`, `root`, `fs_type`, `mount_source`,
+     `super_options`, dan mode propagasi tetap identik. Jalur writable
+     `ReadWritePaths=/var/lib/rast /srv/rast` tetap `rw,nosuid,relatime`.
+   - **3 instance sandbox privat dibuat ulang:** `/dev` mendapat instance
+     `tmpfs` baru (`PrivateDevices=yes`, `0:54 -> 0:61`), serta `/tmp` dan
+     `/var/tmp` mendapat direktori root baru (`PrivateTmp=yes`). Mount bertumpuk
+     `/proc/sys/fs/binfmt_misc` (2 entri) tetap terjaga.
+
+Normalisasi pada `scripts/deploy-live-harness.py` tetap mewajibkan
+`/proc/1/mountinfo` identik mentah, menjaga urutan mount bertumpuk, dan **gagal
+tertutup (fail closed)** untuk perubahan backing (`maj_min`, `root`, `fs_type`,
+`mount_source`, `super_options`), mode propagasi, tag opsional tak dikenal,
+pelonggaran flag (`ro -> rw` atau hilangnya `nosuid`/`nodev`/`noexec`), mount
+writable yang menjadi `ro`, penambahan mount baru, atau hilangnya mount di luar
+daftar pengecualian `/run/user/<uid>(/doc)` milik non-RAST saat `ProtectHome=yes`
+aktif.
+
+### Perbaikan harness dan bukti uji offline
+
+- **Pencatatan sub-check dan traceback lengkap:** `SubcheckRecorder` menulis
+  `subchecks.json` setiap langkah dan `verification-failure.json` dengan
+  `failed_subcheck`, `message`, dan `traceback` teredaksi (cookie/CSRF/password
+  diganti `<REDACTED>`).
+- **Polling kesiapan terikat batas waktu:** `wait_until` melakukan polling
+  terbatas untuk status aktif systemd, perubahan `MainPID`, hash executable
+  `/proc/<pid>/exe`, endpoint `/healthz`, socket worker (`op=version` sebagai
+  `rast`), dan `rast storage status` sebagai `root` dan `rast` sebelum memeriksa
+  penolakan `nobody`.
+- **Pemisahan stage restart:** `restart-worker` (`worker-restart.json`) dan
+  `restart-storage-helper` (`helper-restart.json`) dipisah menjadi dua tahap
+  independen agar titik kegagalan selalu terlokalisasi.
+- **Uji offline dan dry-run:** `python3 -I scripts/test-deploy-live-harness.py -v`
+  lulus **8/8** test (`wait_until` retry/timeout, pemisahan stage dan redaksi
+  traceback, normalisasi mountinfo positif, penolakan pelonggaran/writable `ro`,
+  penolakan perubahan source/tag asing, penolakan hilangnya mount UID `rast`,
+  dan CLI `dry-run`). Mode `dry-run` tanpa mutasi juga lulus terhadap fixture
+  sintetis maupun pasangan snapshot nyata
+  `/var/backups/rast-deploy-20261206T004500+0700/{before.json,final-rollback.json}`
+  (**21** artefak valid, **0** pelanggaran).
+
 ## Percobaan deployment live dan rollback pada 6 Desember 2026
 
 **Deployment tidak dipertahankan. Harness berhenti pada assertion gate restart
