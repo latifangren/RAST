@@ -1426,6 +1426,66 @@ generik tetap administratif pada shared daemon. Guardrail operator tidak
 menggantikan enforcement worker. Proteksi registration-only adopsi tidak
 melindungi container CasaOS dari seluruh endpoint Docker generik.
 
+## Retry helper 7: H1-H6 PASS dengan gate H5 prowlarr (5 Desember 2026, 21:38-21:40 WIB)
+
+**5 Desember 2026, 21:38-21:40 WIB.** Owner mengotorisasi retry #7
+(`H1-H6`) dengan baseline fresh pascareboot (`~21:09 WIB`), verifikasi handshake
+Docker worker yang sudah berjalan manual (`21:14 WIB`), dan target app H5
+utama `prowlarr` hasil rekomendasi scan `95c47cc`. Tidak ada restart
+`rast.service`, `casaos.service`, atau `rast-worker.service`; tidak ada
+perubahan `/etc/rast/rast.toml`, `/etc/casaos/casaos.conf`, `/DATA`, container
+Docker, atau biner CasaOS; tidak ada `POST` adopt/import/install/handover/lifecycle;
+dan tidak ada prune. **Hasil keseluruhan: H1-H6 PASS; tidak diperlukan rollback.**
+
+### Hasil per gate
+
+| Gate | Hasil dan bukti |
+|---|---|
+| **H1** | Baseline fresh **21:38:49 WIB**: **0 koneksi established** ke `:8720`; `storage_operations=0`, `managed_mounts=0`; 10 container/7 running (`earnapp`, `alist`, `webdav`, `cloudflared`, `honeygain-pot`, `honeygain-1`, `dockhand`, seluruhnya up sejak boot). `casaos.service` PID **1331**, `NRestarts=0`, start **21:08:51 WIB**; `rast.service` PID **1373**, `NRestarts=0`, start **21:08:51 WIB**; `rast-worker.service` PID **8206**, `NRestarts=0`, start **21:14:11 WIB**, `UnitFileState=disabled`. Handshake soket `/run/rast/worker.sock` (`op=version` sebagai `rast`) mengembalikan `ok=true`. `rast-storage-helper.service` awal **not-found/inactive**, PID **0**. Mountinfo web baseline **74 entri**, SHA-256 `7d99c0c935853cf37f39d75f1b881f0ab837d37309e9055378622a58635a741a`. Hash native `prowlarr`: `dbd998f792d0b1342be1b12ab9961c487ff126adde37504c541b39fc152a8b9b`. |
+| **H2** | Prasyarat direktori/identitas lolos tanpa perubahan membership atau permission: web `rast` UID **996**, `rast-worker` UID **994**, grup `rast` GID **986**; pemilik data cocok, `runuser -u rast -- test -x` seluruh path lolos, tanpa override socket/peer pada `rast.service`. |
+| **H3** | `sudo /usr/local/bin/rast --config /etc/rast/rast.toml storage enable` **exit 0** pada **21:39:15 WIB**. Unit managed ditulis, `active/running`, dan `enabled` saat boot; PID **32723**, `NRestarts=0`, start **21:39:15 WIB**. Proses UID **0** (`0 0 0 0`); `/proc/32723/exe` cocok hash `/usr/local/bin/rast` (`f6564494a86f72c8db42b77bef9349a276a9e0d7a85ccb9e3c46d6db369a689d`). Env allowlist: `RAST_STORAGE_HELPER_PEER_USER=rast`, `RAST_BACKUP_DIR=/var/lib/rast/backups`, tanpa override socket. Parent `/run/rast-storage` **0750 root:rast**, socket `/run/rast-storage/helper.sock` **0660 root:rast**. `rast.service`, `casaos.service`, dan `rast-worker.service` tidak direstart. |
+| **H4** | `storage status` sebagai `root` **exit 0** dan sebagai `rast` **exit 0**, keduanya `storage helper: on (rast-storage-helper.service, version 0.11.0)`. Caller `nobody` ditolak (**exit 1**). Seluruh pemeriksaan baseline pasca-H4 tetap cocok. |
+| **H5** | Login fresh khusus retry #7 **HTTP 200** pada **21:39:53.448257 WIB** (cookie hanya di memori). Cek report coexistence (`GET /api/admin/storage/casaos`, **HTTP 200** pada **21:39:53.519133 WIB**) mengonfirmasi `dockerAvailable=true`, `dockerReason="docker worker is reachable"`, `detected=true`, `appdataReadable=true`, `app_count=20`, `port_conflict_count=0`, `import_count=0`, `adopted_mount_count=0`. **Gate satu app utama (`GET /api/admin/storage/casaos/apps/prowlarr`):** **HTTP 200** pada **21:39:53.545424 WIB**, tanpa Compose lokal, path native cocok (`/var/lib/casaos/apps/prowlarr/docker-compose.yml`), tanpa `mappingError`, 1 service / 1 volume / 1 port, hanya nama variabel environment (`PGID`, `PUID`, `TZ`). Ekspansi baca read-only ke **9 app native** (bukti numerik tiap app disimpan sebelum evaluasi): **3/9 HTTP 200** (`prowlarr`, `gopeed`, `multica`) dan **6/9 HTTP 400** (`9router-go`, `alist`, `anaconda3`, `big-bear-dockhand`, `blinko`, `obsidian`), cocok 100% dengan scan offline `95c47cc` maupun `has_mapping_error` pada report coexistence, tanpa error `500`/`503`/transport. |
+| **H6** | Verifikasi preservasi penuh pada **21:39:55 WIB: 28/28 checks PASS**. Seluruh hash (termasuk exe CasaOS, biner RAST, config, fstab, Samba, unit), metadata container (10 total / 7 running, uptime tidak berubah), tabel storage (`storage_operations=0`, `managed_mounts=0`), `0` koneksi established ke `:8720`, mountinfo host & web (`74` entri), identitas/grup, metadata direktori, serta stabilitas helper (`MainPID=32723`, `NRestarts=0`, exe hash, `0750/0660`) tetap identik. `casaos.service` tetap PID **1331**, `NRestarts=0`, dengan **29 entri journal** dan **0 marker fatal/crash/restart baru**. |
+
+### Ringkasan ekspansi baca 9 app native (H5)
+
+Seluruh bukti per-app hanya menyimpan timestamp, method, URL, status HTTP
+numerik, dan diagnostik tersanitasi (tanpa body mentah, Compose, `.env`,
+cookie, atau token).
+
+| App native | Status HTTP live | Hasil dan konsistensi dengan scan `95c47cc` |
+|---|---|---|
+| `prowlarr` (gate utama) | **200** | **PASS mapping** (1 service, 1 volume, 1 port; cocok) |
+| `gopeed` | **200** | **PASS mapping** (1 service, 2 volume, 1 port; cocok) |
+| `multica` | **200** | **PASS mapping** (3 service, 2 volume, 2 port; cocok) |
+| `9router-go` | **400** | Penolakan source/ownership yang sudah diprediksi (UID 1000 / `0664`; bukan error helper) |
+| `alist` | **400** | Penolakan `$AppID` literal-path yang sudah diprediksi (bukan error helper) |
+| `anaconda3` | **400** | Penolakan `$AppID` literal-path yang sudah diprediksi (bukan error helper) |
+| `big-bear-dockhand` | **400** | Penolakan `$AppID` literal-path yang sudah diprediksi (bukan error helper) |
+| `blinko` | **400** | Penolakan `$AppID` environment interpolation yang sudah diprediksi (bukan error helper) |
+| `obsidian` | **400** | Penolakan `$AppID` environment interpolation yang sudah diprediksi (bukan error helper) |
+
+### Status akhir host & bukti
+
+- **Helper tetap terpasang, aktif, dan boot-enabled:** `rast-storage-helper.service`
+  `active/running` (PID **32723**, `NRestarts=0`, `UnitFileState=enabled`).
+- **Layanan lain tidak direstart dan tetap utuh:** `rast.service` PID **1373**
+  (`NRestarts=0`, `enabled`), `casaos.service` PID **1331** (`NRestarts=0`,
+  `enabled`, 0 fatal error pada jendela), `rast-worker.service` PID **8206**
+  (`NRestarts=0`, tetap `disabled` saat boot).
+- **Batas yang tetap berlaku:** berfungsinya `prowlarr`/`gopeed`/`multica`
+  membuktikan jalur helper-ke-API native berjalan bersih; **6 app native lain**
+  tetap mengembalikan HTTP 400 pada `prepare_adoption`/reader safety sebelum
+  perubahan parser/ownership terpisah, dan **0 operasi mutasi** (adopt,
+  import, handover, mount, SMB) yang dieksekusi pada tahap ini.
+- Bukti root-only: `/var/backups/rast-storage-retry7-g5fdkcsh/` (**0700**, seluruh
+  20 file **0600**): `baseline.json`, `pre-h3-checks.json`, `h3-enable.json`,
+  `h3-verification.json`, `h4-handshakes.json`, `h5-login-response.json`,
+  `h5-casaos-report-response.json`, `h5-casaos-report-summary.json`,
+  `h5-response-prowlarr.json`, `h5-prowlarr-gate.json`, `h5-response-*.json`
+  (8 app lain), `h5-mapping-summaries.json`, dan `h6-verification.json`.
+
 ## Scan read-only 20 app CasaOS untuk kandidat gate H5
 
 **5 Desember 2026, 18:48-19:06 WIB.** Scan offline dan read-only dilakukan
@@ -2066,9 +2126,10 @@ jalankan gate H2 sebelum aktivasi H3. Tidak ada retry helper otomatis.
 
 > Status dan larangan eksekusi di bawah adalah catatan historis saat rencana
 > disusun, bukan status live terbaru. H1-H6 termasuk enable-at-boot kemudian
-> diotorisasi pada 5 Desember 2026. Retry #6 dengan harness diperbaiki mencapai
-> H3-H4, gagal di H5 (HTTP 400) dan berhasil rollback; helper kembali tidak
-> terpasang. Lihat [hasil retry #6](#retry-helper-6-harness-diperbaiki-h5-http-400-dan-rollback).
+> diotorisasi pada 5 Desember 2026 dan **PASS pada retry #7** (21:38-21:40 WIB)
+> menggunakan kandidat utama `prowlarr` dari scan `95c47cc`; helper tetap aktif
+> dan enabled saat boot. Lihat
+> [hasil retry #7](#retry-helper-7-h1-h6-pass-dengan-gate-h5-prowlarr-5-desember-2026-2138-2140-wib).
 
 **Hanya rencana, membutuhkan persetujuan terpisah.** Otorisasi Docker tidak
 meliputi storage helper. Tidak ada pemasangan/start/enable helper, perubahan
