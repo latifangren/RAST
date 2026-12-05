@@ -13,6 +13,29 @@ keseluruhan **gagal**: konflik port tidak ditolak dan impor metadata layout
 native CasaOS mengembalikan 404. Handover lifecycle nyata, autostart saat boot,
 dan penghapusan CasaOS tetap belum terbukti.
 
+## Phase 7.0: penilaian cutover live pada 6 Desember 2026
+
+**Penilaian selesai; Tahap 7.A tertahan sebelum perubahan host.** Pemeriksaan live mulai pukul 05:26 WIB pada RAST `b9cba85` menghasilkan HTTP `200` untuk `GET /api/admin/storage/casaos/removal-readiness`, dengan verdict `ready=false`. Phase 6 sudah membuktikan backup dan rollback, tetapi belum membuktikan bahwa RAST dapat mengambil alih aplikasi dan Samba live.
+
+| Gate `removal-readiness` | Hasil | Bukti live |
+|---|---|---|
+| `backup-verified` | Lulus | Helper memverifikasi kembali arsip `/DATA`, manifest, dan bukti restore staging Phase 6. |
+| `rollback-available` | Lulus | Arsip rollback CasaOS, manifest, biner asli, dan rehearsal staging terverifikasi kembali. |
+| `mounts-adopted` | Lulus | Tidak ada mount non-`/DATA` yang diklasifikasikan milik CasaOS. Daftar `adoptedMounts` kosong; ini bukan bukti bahwa mount pernah diadopsi. |
+| `apps-handed-over` | **Gagal; memblokir 7.A** | Coexistence report mencatat `20` entri AppData dan `0` impor. Belum ada autostart yang diserahterimakan melalui alur impor/handover. Shortcut Alist dan Dockhand hanya tautan UI, bukan handover. |
+| `data-preserved` | Lulus | `/DATA` hadir. Gate ini mengecek keberadaan path, bukan meng-hash ulang isinya. |
+| `explicit-confirmation` | `false` sesuai desain | GET readiness tidak memberi otorisasi penghapusan; konfirmasi terpisah hanya berlaku untuk Tahap 7.B. Tidak ada permintaan penghapusan. |
+
+Pemeriksaan tambahan dari [PLAN.md Phase 7](RAST-CASAOS-REPLACEMENT-PLAN.md#phase-7--staged-cutover-decommissioning-casaos--kesiapan-rilis-fork):
+
+- **Konflik port:** report coexistence HTTP `200`, `dockerAvailable=true`, dan `portConflicts=[]`. Pemindaian tidak melaporkan konflik saat penilaian; ini bukan uji bahwa semua aplikasi bisa start setelah handover.
+- **Samba live:** status helper, preview CasaOS, dan daftar share RAST masing-masing HTTP `200`. `smbd` aktif dan `testparmOk=true`, tetapi `includeMode=casaos`, preview membaca `6` share CasaOS, RAST mengelola `0` share, dan `smb.rast.conf` belum ada. Ini pemeriksaan status dan validasi konfigurasi saat ini, bukan smoke test akses share dari klien atau bukti takeover oleh RAST.
+- **Baseline dan preservasi:** login baru dan `/healthz` HTTP `200`; perbandingan sebelum/sesudah menunjukkan state/start time/restart count container dan status/PID layanan yang dipantau identik (`7` dari `10` container berjalan). Hash mountinfo host, biner RAST/CasaOS, `fstab`, dan konfigurasi Samba yang ada tidak berubah.
+
+**Keputusan 7.A:** tidak dimulai karena gate aplikasi merah. Langkah freeze literal pada PLAN.md juga meminta stop/disable CasaOS dan perubahan include Samba, keduanya di luar izin penilaian ini. Tidak dilakukan impor/handover, perubahan konfigurasi, reboot, maupun perubahan `/DATA`; tidak ada langkah cutover yang perlu di-rollback. Sebelum menjadwalkan ulang 7.A, perlu rencana dan persetujuan terpisah untuk impor/handover aplikasi dan verifikasi takeover SMB, dengan baseline, verifikasi, dan rollback masing-masing.
+
+**7.B tidak dimulai.** Tidak ada POST removal, stop/disable/uninstall layanan CasaOS, atau penghapusan data.
+
 ## Phase 6 Tahap 2: deployment live pada 6 Desember 2026
 
 **PASS.** RAST `b9cba85` berjalan di live sejak 05:04 WIB. Endpoint `removal-readiness` mengembalikan HTTP `200` dengan `backup-verified=true` dan `rollback-available=true` berdasarkan bukti Phase 6 di disk. Verdict keseluruhan tetap `ready=false`; Phase 7 tidak dimulai.
