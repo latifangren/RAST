@@ -36,6 +36,19 @@ Pemeriksaan tambahan dari [PLAN.md Phase 7](RAST-CASAOS-REPLACEMENT-PLAN.md#phas
 
 **7.B tidak dimulai.** Tidak ada POST removal, stop/disable/uninstall layanan CasaOS, atau penghapusan data.
 
+## Phase 7, Jalur A: pilot Prowlarr tertahan di staging (6 Desember 2026)
+
+**TERTAHAN pada baseline A1 dan prasyarat identitas A2.** Pemeriksaan sekitar 05:44 WIB mengikuti rencana `20e6209` dan hanya dijalankan di VM `rast-phase5`. VM tidak memiliki NIC, folder host, atau socket Docker host yang dibagikan; hanya disk root guest dan volume blok staging khusus VM. Hostname guest dikonfirmasi sebelum inventaris Docker dibaca dari socket lokal guest.
+
+| Langkah | Hasil dan bukti |
+|---|---|
+| A1. Baseline | Inventaris seluruh container staging, termasuk yang berhenti, hanya berisi `phase5browser-dummy-1` (`5cf6b5b1bee4`) dan `phase5dummy-dummy-1` (`606fac20903c`). Keduanya `exited`, memakai `busybox:1.37.0`, berlabel service `dummy`, `oneoff=False`, dan memiliki project serta path Compose masing-masing yang bukan Prowlarr. `/var/lib/casaos/apps/prowlarr`, `/var/lib/casaos/apps/prowlarr/docker-compose.yml`, dan `/DATA/AppData/prowlarr` tidak ada di guest. Tidak ada state/health, digest, port, jaringan, mount, atau dependensi Prowlarr yang bisa dicatat. |
+| A1. Backup dan uji restore | **Tidak dijalankan:** Compose, konfigurasi/DB, dan data Prowlarr tidak tersedia di staging. Tidak ada arsip, checksum, atau hasil restore per app. |
+| A2. Identitas, impor dan adopsi | **Tertahan:** tidak ada container Prowlarr yang bisa dicocokkan dengan project, working directory, config file, dan service non-one-off yang disyaratkan. Tidak ada impor metadata Host Storage maupun registrasi instance terkelola Casa Store; tidak ada ID untuk keduanya. Tidak dibuat container pengganti. |
+| A3. Lifecycle dari RAST | **Tidak dijalankan:** WebUI, log Prowlarr, dan stop/start tidak diuji karena prasyarat A2 tidak terpenuhi. |
+
+VM dikembalikan ke `Stopped` dan statusnya diverifikasi. Tidak ada perubahan pada container staging, dan Docker, CasaOS, Samba, serta `/DATA` live tidak diakses. Pilot ini bukan bukti adopsi, lifecycle, atau kesiapan cutover. Uji hanya dapat dilanjutkan di staging terisolasi yang sudah memiliki instance Prowlarr dengan identitas Compose yang dapat diverifikasi.
+
 ## Phase 7: rencana impor aplikasi dan migrasi Samba
 
 **Status: rencana saja, belum dieksekusi.** Baseline rujukan adalah penilaian `b8fbfd0`: 20 entri AppData, 0 impor, 6 share CasaOS, 0 share RAST, dan `includeMode=casaos`. Sebelum eksekusi, ambil baseline segar dan minta persetujuan owner untuk daftar objek, dampak, jendela pemeliharaan, batas waktu verifikasi, dan rollback. Latih app dan Samba di staging terisolasi dulu; jangan gabungkan perubahan app dan switch Samba dalam satu jendela live. Tidak ada bagian rencana ini yang mengizinkan 7.B atau penghentian/penonaktifan CasaOS.
