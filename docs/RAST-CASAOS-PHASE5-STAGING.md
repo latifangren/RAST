@@ -49,6 +49,21 @@ Pemeriksaan tambahan dari [PLAN.md Phase 7](RAST-CASAOS-REPLACEMENT-PLAN.md#phas
 
 VM dikembalikan ke `Stopped` dan statusnya diverifikasi. Tidak ada perubahan pada container staging, dan Docker, CasaOS, Samba, serta `/DATA` live tidak diakses. Pilot ini bukan bukti adopsi, lifecycle, atau kesiapan cutover. Uji hanya dapat dilanjutkan di staging terisolasi yang sudah memiliki instance Prowlarr dengan identitas Compose yang dapat diverifikasi.
 
+## Phase 7, Jalur A: penyiapan Prowlarr asli di staging (6 Desember 2026)
+
+**TERTAHAN sebelum arsip dan transfer.** Compose native dibaca dari live tanpa perubahan. Pemeriksaan menemukan `ApiKey` terisi dalam AppData, sehingga tidak dibuat salinan atau arsip baru yang akan menyimpan kredensial. Hanya keberadaan field yang dicatat, bukan nilainya. Selain itu, image yang dibutuhkan tidak tersedia di VM terisolasi.
+
+| Pemeriksaan | Hasil |
+|---|---|
+| Sumber Compose | `/var/lib/casaos/apps/prowlarr/docker-compose.yml`, `15.444` byte. SHA-256 awal dan akhir sama: `dbd998f792d0b1342be1b12ab9961c487ff126adde37504c541b39fc152a8b9b`. Project, service, dan nama container: `prowlarr`; image `linuxserver/prowlarr:latest`; port `9696/tcp`; bind `/DATA/AppData/prowlarr/config` ke `/config`; network mode `bridge`. |
+| Sumber AppData | `/DATA/AppData/prowlarr`: `630` berkas reguler, `9` subdirektori, `83.506.926` byte ukuran logis, sama pada kedua pemeriksaan. Tidak dihitung checksum arsip karena arsip tidak dibuat. |
+| VM dan image | Hostname guest `rast-phase5` terverifikasi; VM tetap tanpa NIC, folder host, atau socket Docker host. Docker guest aktif (`29.1.3`, Compose `2.40.3`); cache hanya berisi `busybox:1.37.0`. Tag native Prowlarr tidak ada di Docker guest, dan tidak ditemukan image Prowlarr bertag di live. Tidak ada pull dan tidak ada perubahan jaringan. VM dikembalikan ke `Stopped`. |
+| Transfer dan runtime | Tidak ada transfer, hash tujuan, `compose up`, container staging Prowlarr, atau bukti WebUI/health. A2/A3 tidak dijalankan. |
+
+Pemeriksaan live hanya baca. Total container tetap `10`, tidak ada container Prowlarr live, dan pemeriksaan penutup menunjukkan `7` container berjalan serta `13` layanan yang dipantau aktif. Hash Compose dan inventaris AppData di atas cocok sebelum/sesudah; pemeriksaan ini tidak mencakup perbandingan PID/start time setiap layanan atau hash seluruh `/DATA`. Tidak ada perintah mutasi untuk layanan, container, Samba, CasaOS, atau `/DATA` live.
+
+Untuk melanjutkan tanpa menyalin kredensial live, diperlukan persetujuan atas salinan AppData yang disanitasi dan penyediaan image melalui transfer offline, tanpa membuka jaringan guest. Compose asli tidak perlu diganti.
+
 ## Phase 7: rencana impor aplikasi dan migrasi Samba
 
 **Status: rencana saja, belum dieksekusi.** Baseline rujukan adalah penilaian `b8fbfd0`: 20 entri AppData, 0 impor, 6 share CasaOS, 0 share RAST, dan `includeMode=casaos`. Sebelum eksekusi, ambil baseline segar dan minta persetujuan owner untuk daftar objek, dampak, jendela pemeliharaan, batas waktu verifikasi, dan rollback. Latih app dan Samba di staging terisolasi dulu; jangan gabungkan perubahan app dan switch Samba dalam satu jendela live. Tidak ada bagian rencana ini yang mengizinkan 7.B atau penghentian/penonaktifan CasaOS.
