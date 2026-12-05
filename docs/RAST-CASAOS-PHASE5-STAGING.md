@@ -13,6 +13,114 @@ keseluruhan **gagal**: konflik port tidak ditolak dan impor metadata layout
 native CasaOS mengembalikan 404. Handover lifecycle nyata, autostart saat boot,
 dan penghapusan CasaOS tetap belum terbukti.
 
+## Percobaan deployment live dan rollback pada 6 Desember 2026
+
+**Deployment tidak dipertahankan. Harness berhenti pada assertion gate restart
+worker/helper, lalu memulihkan biner dan database lama.** Login dan report
+koeksistensi kandidat sempat lolos, tetapi verifikasi H5 live serta pembuatan
+shortcut tidak dijalankan. Tidak ada retry deployment setelah rollback.
+
+### Baseline, build, dan backup
+
+Seluruh waktu berikut memakai WIB. Bukti lokal berada di
+`/var/backups/rast-deploy-20261206T004500+0700/`, milik `root:root`, mode `0700`.
+JSON bukti memuat metadata pemeriksaan, bukan cookie, token CSRF, password,
+body login, Compose mentah, atau nilai environment app. Snapshot DB dan salinan
+konfigurasi yang diotorisasi tetap bersifat sensitif, mode `0600`; jangan
+masukkan keduanya ke repo.
+
+| Pemeriksaan | Hasil dan sumber bukti lokal |
+|---|---|
+| Sumber build | `dev-rastplus` pada `453db971255df7af4efad7742647990f484af6d9`; working tree bersih kecuali `.codegraph/`. Metadata tooling sementara dipindahkan ke `/tmp` sebelum build. Sumber: `build.json` dan pemeriksaan `git rev-parse HEAD`/`git status --porcelain=v1`. |
+| Baseline fresh | `before.json`, **00:46:35**: CasaOS PID **1331**, web **1373**, worker **8206**, helper **32723**; semuanya `active/running`, `NRestarts=0`. Worker tetap disabled saat boot; helper enabled. **10 container total, 7 running**. |
+| Quiescence | `ss -Htn state established '( sport = :8720 )'` kosong pada baseline, pemeriksaan sebelum swap, dan pemeriksaan akhir. Gate diulang tepat sebelum stop web. |
+| Database awal | Skema **v41**. `casaos_app_imports`, `casa_app_instances`, `managed_mounts`, `storage_operations`, `shares`, `smb_shares`, dan `web_storage` kosong; `storage_usage=1`. Snapshot backup juga memuat katalog: **3** sources, **430** apps, **10** categories. Sumber: `before.json`, `rast.db`, `rollback-database-comparison.json`. |
+| Build | VM staging mati, tidak ada proses QEMU. `npm --prefix frontend run build` lolos, termasuk typecheck; peringatan ukuran chunk Vite tetap ada. `cargo build --release --locked -j 1` lolos dalam **5m 04s**. Log frontend dan Cargo diarsipkan di direktori bukti. |
+| Kandidat | Ukuran **21.711.704 byte**, SHA-256 `05f2f2742fa666f0f5363d5b9d25b9e604791aec85f9a3ad6f779da9836f45c2`. Sumber: `build.json`. |
+| Replay offline | Probe ditautkan ke `target/release/librast.rlib` hasil build yang sama, dengan `-C panic=abort`. `prepare_adoption` terhadap sumber native asli meluluskan **anaconda3, prowlarr, gopeed, multica**; **alist** dan **big-bear-dockhand** tetap ditolak, termasuk dengan `approve_overrides=true`. Tidak memanggil helper/worker/API atau memutasi sumber native. Sumber: `rast-deploy-20261206-replay.rs` dan `.log`. |
+| Pemeriksaan sebelum swap | `pre-swap.json`, **00:54:51**: layanan, container, migrasi/tabel yang disnapshot, hash, mountinfo, metadata direktori, dan identitas cocok dengan baseline. CasaOS tidak memiliki marker fatal. Sumber: `pre-swap-checks.json`. |
+| Backup biner | `/usr/local/bin/rast.4905e55-backup-20261206`, SHA-256 `f6564494a86f72c8db42b77bef9349a276a9e0d7a85ccb9e3c46d6db369a689d`, cocok dengan biner live awal. `/usr/local/bin/rast.v0.11.0-orig` tidak ditimpa. |
+| Backup DB/config | `rast.db` menggunakan SQLite backup API, mencakup state WAL. Snapshot diperbarui lagi setelah web berhenti, sebelum startup kandidat. `rast.toml` disalin dari `/etc/rast/rast.toml`. Hash serta UID/GID/mode DB asli dicatat dalam `backup.json`. |
+
+Pemanggilan probe pertama gagal ditautkan karena panic strategy default
+`unwind` tidak cocok dengan library release `abort`. Setelah parameter linker
+probe disamakan, seluruh assertion replay lolos. Ini kesalahan kompilasi probe,
+bukan kegagalan gate perilaku atau perubahan kode kandidat.
+
+### Gate kandidat dan batas diagnosis
+
+**Startup kandidat dan migrasi lolos; gate restart worker/helper tidak lolos.**
+`deployment.json` mencatat stop/start web pada **00:55:31-00:55:32**, PID baru
+**246627**, `/healthz` **HTTP 200**, dan SHA executable cocok dengan kandidat.
+Migrasi **41 ke 42** berjalan; tabel `app_shortcuts` ada dan SQLite
+`quick_check=ok`.
+
+`http-summary.json` mencatat login fresh **HTTP 200** dan
+`GET /api/admin/storage/casaos` **HTTP 200** sebelum restart worker/helper.
+`coexistence-initial.json` mengonfirmasi `dockerAvailable=true`, worker reachable,
+CasaOS terdeteksi, dan AppData readable. Kredensial, cookie, dan token CSRF hanya
+dipakai di memori; body/header autentikasi tidak ditulis ke bukti.
+
+Harness me-restart worker dan helper, lalu menangkap `AssertionError` pada
+stage `restart-worker-helper`. `verification-failure.json` tidak merekam
+sub-check maupun traceback assertion tersebut. `handshakes.json` belum tercipta,
+sehingga hasil handshake kandidat **tidak dapat dinyatakan lolos**, dan penyebab
+persis assertion **belum diketahui**.
+
+Ringkasan journal menunjukkan worker kandidat PID **248362** dan helper kandidat
+PID **248367** sempat `listening` sekitar **00:57:39.337**, tanpa marker error.
+Rollback mulai menghentikan keduanya sekitar **00:57:39.396**. Ini bukan bukti
+bahwa layanan kandidat gagal start. Pemeriksaan identitas executable/readiness
+terlalu dini merupakan kemungkinan, bukan diagnosis terkonfirmasi: unit memakai
+`Type=simple`, sementara harness langsung memeriksa `is-active`, PID, dan hash
+executable tanpa polling readiness. Sumber: harness
+`rast-deploy-20261206-verify.py` dan kedua `*-journal-summary.json`.
+
+H5 anaconda3/prowlarr/gopeed/multica serta penolakan alist/dockhand **belum diuji
+lewat API kandidat**. Replay offline tidak menggantikan gate live tersebut.
+`POST /api/admin/app-shortcuts` tidak pernah dijalankan. Inspeksi Docker
+read-only telah membuktikan publikasi alist **5244/tcp ke host 5244** dan dockhand
+**3000/tcp ke host 3003**, tetapi respons URL app dan daftar shortcut kandidat
+belum diuji.
+
+### Pemulihan dan pemeriksaan akhir
+
+**Rollback biner/database selesai dan layanan lama kembali aktif. Pemeriksaan
+preservasi ketat tidak identik penuh karena namespace mount web berubah.**
+`rollback.json`, **00:57:40**, mencatat ketiga layanan RAST dihentikan sebelum
+pemulihan SQLite dan penggantian biner. DB hasil migrasi beserta sidecar yang
+masih ada diarsipkan terpisah. Backup konsisten dipulihkan dengan UID/GID/mode
+asli, kemudian worker, helper, dan web dijalankan menggunakan biner lama.
+
+| Pemeriksaan akhir | Hasil dan sumber bukti lokal |
+|---|---|
+| Layanan | `final-rollback.json`, **01:06:48**: web PID **248405**, worker **248403**, helper **248404**, semuanya aktif dan `NRestarts=0`; seluruh hash executable proses cocok dengan biner lama. Status enabled/disabled tidak berubah. |
+| Database/akun | Skema kembali **v41**, `app_shortcuts` tidak ada, `quick_check=ok`. Seluruh baris tabel koeksistensi/katalog kembali cocok dengan backup. Satu akun lama terpreservasi; setelah login verifikasi rollback, hanya `users.last_login_at` berubah. Sumber: `rollback.json`, `rollback-database-comparison.json`, `rollback-account-assessment.json`. |
+| Handshake lama | `rollback-handshakes.json`: worker `op=version`, `ok=true`; helper root **exit 0**, rast **exit 0**, keduanya `on`; nobody ditolak **exit 3**. |
+| API lama | `rollback-api.json`, **01:05:02**: login fresh **200**, report CasaOS **200**, `dockerAvailable=true`, worker reachable, CasaOS terdeteksi dan AppData readable. |
+| Container dan layanan lain | Seluruh ID, state, `StartedAt`, restart count, port, mount, dan label Compose container cocok. Layanan non-RAST yang disnapshot tidak berubah, termasuk CasaOS PID **1331**, `NRestarts=0`. Journal CasaOS pada snapshot akhir memiliki **0 marker fatal**. |
+| Hash dan metadata | Biner lama, backup upstream asli, konfigurasi RAST/CasaOS/Samba, fstab, unit, sumber Compose/`.env` yang disnapshot, identitas, dan metadata direktori persisten cocok dengan baseline. Hash file dicatat tanpa menyalin isi environment app. |
+| Mount host | `/proc/1/mountinfo` identik byte-for-byte dengan baseline. Tidak ada perintah mount/unmount/remount host yang dijalankan. |
+| Mount web | `/proc/<web-pid>/mountinfo` berubah dari **74 menjadi 72 entri**. Raw equality **gagal**. Diff ternormalisasi kehilangan `/run/user/112` dan `/run/user/112/doc`; sebagian mount yang diwarisi web berubah ke read-only/nosuid, tanpa perubahan backing source/device pada entri yang dibandingkan. Sumber: `rollback-mount-diff.json`. |
+| Hasil agregat | `final-rollback-assessment.json`: **13/14 checks cocok**, `strict_pass=false`; satu mismatch adalah mountinfo namespace web. PID RAST berubah sesuai restart yang diotorisasi. Direktori socket runtime tidak dianggap identik inode setelah restart. |
+
+Perbedaan namespace web harus tetap dilaporkan, bukan dihapus dari gate agar
+hasil tampak lulus. Unit yang hash-nya tidak berubah memakai
+`ProtectSystem=strict`, `ProtectHome=yes`, dan `PrivateTmp=yes`. Opsi tersebut
+konsisten dengan namespace baru yang lebih ketat, tetapi tidak membuktikan
+penyebab seluruh diff. Host mount dan metadata container tetap identik.
+
+Tidak ada perubahan biner/config CasaOS, konfigurasi Samba, fstab, lifecycle
+container, atau penulisan ke `/DATA` oleh prosedur ini. Tidak ada prune maupun
+`POST` adopt/import/handover. Backup tetap tersedia; hasil ini bukan izin
+cutover atau retry deployment.
+
+Sebelum retry, operator perlu menyiapkan pencatatan hasil setiap sub-check,
+polling terbatas untuk executable/socket readiness, dan klasifikasi diff
+namespace web yang eksplisit. Itu rekomendasi perbaikan harness, belum
+dijalankan sebagai retry live. Deployment ulang memerlukan instruksi owner
+berikutnya.
+
 ## Prasyarat
 
 - Pastikan target adalah VM Linux disposable dalam sesi yang terpisah dari PC
