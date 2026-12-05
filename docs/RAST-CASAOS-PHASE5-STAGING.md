@@ -13,6 +13,75 @@ keseluruhan **gagal**: konflik port tidak ditolak dan impor metadata layout
 native CasaOS mengembalikan 404. Handover lifecycle nyata, autostart saat boot,
 dan penghapusan CasaOS tetap belum terbukti.
 
+## Phase 6: backup /DATA dan verifikasi rollback CasaOS pada 6 Desember 2026
+
+**Backup penuh `/DATA` ke disk terpisah `/mnt/hdd2_HDD-1` (`539.548.289` byte, `21.791` entri), verifikasi restore pada direktori staging terisolasi (`0` mismatch, `0` live drift), serta verifikasi integritas dan rehearsal rollback biner/konfigurasi CasaOS lulus.** Seluruh layanan RAST, CasaOS, Docker, Samba, `/DATA`, dan `/etc/fstab` tetap utuh tanpa mutasi. Pada tingkat kode dan konfigurasi RAST yang berjalan di live host (`2a0e8e3`), scope `data` serta gate `backup-verified` dan `rollback-available` pada `GET /api/admin/storage/casaos/removal-readiness` masih tertutup (`false`) hingga perubahan kode/konfigurasi Phase 6 diotorisasi untuk deployment.
+
+### Baseline segar dan pemetaan `/DATA`
+
+Seluruh artefak bukti Phase 6 disimpan di `/mnt/hdd2_HDD-1/backups/rast-phase6-20261206/` (mode `0700`, milik `root:root`). Tidak ada kredensial, cookie, token, body login, maupun nilai environment aplikasi yang dicatat ke artefak atau repositori.
+
+| Komponen baseline | Hasil terverifikasi (`baseline.json`, **02:15:31 WIB**) |
+|---|---|
+| Pemisahan disk | `/DATA` dan `/var/lib/rast/backups` berada pada `/dev/sda2` (`ext4`, `st_dev=2050`, `26.751.180.800` byte tersedia). `/mnt/hdd2_HDD-1` berada pada `/dev/sdb1` (`ext4`, `st_dev=2065`, `87.641.366.528` byte tersedia). |
+| Layanan RAST (4 unit) | `rast.service` (`active/running`, PID `299835`, `enabled`), `rast-worker.service` (`active/running`, PID `301907`, `disabled`), `rast-storage-helper.service` (`active/running`, PID `301948`, `enabled`), `rast-terminal.service` (`active/running`, PID `793`, `enabled`). |
+| Layanan CasaOS (6 unit) | `casaos.service` (PID `1331`), `casaos-app-management` (PID `4288`), `casaos-local-storage` (PID `1598`), `casaos-gateway` (PID `1150`), `casaos-message-bus` (PID `1261`), `casaos-user-service` (PID `1364`), seluruhnya `active/running` dan `enabled`. |
+| Layanan infrastruktur (3 unit) | `docker.service` (PID `2842`), `smbd.service` (PID `1438`), `nmbd.service` (PID `1415`), seluruhnya `active/running` dan `enabled`. |
+| Container Docker (10 total) | `7` running sejak `2026-12-05T14:09:03Z` (`restarts=0`): `alist`, `cloudflared`, `dockhand`, `earnapp`, `honeygain-1`, `honeygain-pot`, `webdav`. `3` exited tetap: `earnapp1`, `hgi-manager`, `omniroute_old-omniroute_old-1`. |
+| RAST DB & mountinfo | Skema `v42`; `backups=0`, `managed_mounts=0`, `casaos_app_imports=0`, `casa_app_instances=0`, `app_shortcuts=2` (`Alist`, `Dockhand`). `/proc/1/mountinfo` `54` baris; `/proc/299835/mountinfo` `72` baris. |
+| Inventaris `/DATA` | `21.795` inode total (`5.274` direktori, `16.513` berkas reguler sebesar `1.538.046.394` byte / ~`1,43 GiB`, `4` symlink, `4` soket UNIX runtime, `0` error scan). |
+
+Rincian direktori di bawah `/DATA`:
+
+| Direktori | Berkas reguler | Direktori | Symlink | Soket dieksklusi | Ukuran reguler (byte) |
+|---|---|---|---|---|---|
+| `/DATA/AppData` (`20` app) | `16.513` | `5.265` | `4` | `4` | `1.538.046.394` |
+| `/DATA/Documents` | `0` | `0` | `0` | `0` | `0` |
+| `/DATA/Downloads` | `0` | `0` | `0` | `0` | `0` |
+| `/DATA/Gallery` | `0` | `0` | `0` | `0` | `0` |
+| `/DATA/Media` (`Movies`, `TV Shows`, `Music`) | `0` | `3` | `0` | `0` | `0` |
+
+Empat soket UNIX runtime (`DATA/AppData/obsidian/config/.XDG/.obsidian-cli.sock`, `DATA/AppData/obsidian/config/.XDG/wayland-1`, `DATA/AppData/pycharm/config/.XDG/wayland-0`, `DATA/AppData/pycharm/config/.XDG/wayland-1`) dicatat sebagai `excluded_sockets` karena `tar` tidak dapat mengarsipkan berkas soket. Empat symlink (`big-bear-seerr/config/logs/{.machinelogs.json,seerr.log}` dan `obsidian/config/.XDG/selkies-cups/bin/{daemon,filter}`) diarsipkan sebagai symlink beserta targetnya.
+
+### Backup penuh `/DATA` dan verifikasi restore di staging
+
+Backup dijalankan secara online sementara 7 container tetap berjalan (salinan level-berkas, bukan snapshot blok atomik) ke disk sekunder `/mnt/hdd2_HDD-1`:
+
+| Tahap | Artefak & hasil terverifikasi |
+|---|---|
+| Manifest pra-backup | `data-pre-manifest.json` (SHA-256 manifest di `data-pre-manifest.sha256`): `16.513` hash SHA-256 berkas reguler, `5.274` direktori, `4` symlink, `4` soket dieksklusi, `0` error. |
+| Pembuatan arsip | `data-full-20261206.tar.gz` (`tar --format=pax --acls --xattrs --numeric-owner --sparse --no-recursion`): `539.548.289` byte, `21.791` entri, selesai dalam `29,601` detik, exit code `0`, `stderr` kosong. |
+| Hash arsip | `data-full-20261206.tar.gz.sha256`: `9469d5ae8cffa1c1418c5f4d3990498dee87524d5f2cfa62b373dffb0f2c13f1`. |
+| Ekstraksi staging | Diekstrak ke `/mnt/hdd2_HDD-1/backups/rast-phase6-20261206/staging-restore-data/` (bukan `/DATA` live) dalam `54,723` detik, exit code `0`, lalu direktori staging dibersihkan (`staging_dir_cleaned=true`). |
+| Verifikasi integritas restore | `data-verify-restore.json` (`02:18:49 WIB`): `archive_sha256_matched=true`, `0` direktori hilang/ekstra/mismatch metadata, `0` berkas reguler hilang/ekstra/mismatch (ukuran, mode, UID/GID, dan SHA-256 seluruh `16.513` berkas cocok 100%), `0` symlink mismatch (`4/4` target cocok). |
+| Pemeriksaan drift live | Pemindaian ulang `/DATA` live setelah verifikasi mencatat `0` `live_drift_files`, `0` path baru, dan `0` path terhapus. |
+
+### Verifikasi kesiapan rollback CasaOS
+
+Verifikasi rollback dilakukan secara non-destruktif tanpa mengganti biner atau konfigurasi CasaOS live:
+
+| Pemeriksaan rollback | Hasil terverifikasi (`casaos-rollback-verify.json`, **02:18:56 WIB**) |
+|---|---|
+| Biner CasaOS live (`/usr/bin/casaos`) | `23.986.336` byte, SHA-256 `6c17cd33f721b193cb740eae2e51b66d7eeb4aa6a42eae70707c80f6bedfc0dc`, cocok dengan `/proc/1331/exe` pada `before.json` deployment `2a0e8e3`. |
+| Biner backup upstream (`/usr/bin/casaos.v0.4.15-orig`) | `6.846.944` byte, SHA-256 `f7e39c308e3cc5c226c31b8971a8542007e577e45360514f87e7153f85a081da` (utuh sejak `2026-06-16`), eksekusi `-v` mengembalikan `v0.4.15`. |
+| Paket snapshot rollback (`casaos-rollback-20261206.tar.gz`) | `79.668.475` byte, SHA-256 `f73ef064c41d1adbfcf3ded9f141ca9ae27f0bb5512e3bc0ec8978e24026fafb`, `3.330` entri (`2.254` berkas reguler): seluruh `/usr/bin/casaos*`, `/etc/casaos`, `/var/lib/casaos`, `/etc/samba/smb.casa.conf`, `/etc/samba/smb.conf`, dan unit `/usr/lib/systemd/system/casaos*.service*`. |
+| Rehearsal restore & swap biner di staging | Ekstraksi ke `staging-restore-casaos/` menunjukkan `0` mismatch dari `3.330` entri; salinan `casaos.v0.4.15-orig` ke `casaos.rollback-rehearsal` menghasilkan SHA-256 `f7e39c308e3cc5c226c31b8971a8542007e577e45360514f87e7153f85a081da` dan `-v` = `v0.4.15`, lalu direktori staging dibersihkan. |
+
+Prosedur rollback CasaOS terverifikasi untuk jendela pemeliharaan:
+1. Jika hanya mengembalikan biner upstream `v0.4.15`: hentikan `casaos.service` (dan layanan CasaOS dependen bila perlu), salin `/usr/bin/casaos` yang berjalan ke path backup sementara, salin `/usr/bin/casaos.v0.4.15-orig` ke `/usr/bin/casaos` (verifikasi SHA-256 `f7e39c308e3cc5c226c31b8971a8542007e7153f85a081da`), jalankan kembali `casaos.service`, dan verifikasi status systemd serta UI CasaOS.
+2. Jika mengembalikan state CasaOS, Samba, atau `/DATA` secara penuh: verifikasi `.sha256` arsip di `/mnt/hdd2_HDD-1/backups/rast-phase6-20261206/`, hentikan container/layanan terkait, ekstrak terlebih dahulu ke direktori staging sementara untuk pemeriksaan, lalu pulihkan `/etc/casaos`, `/var/lib/casaos`, `/etc/samba/smb*.conf`, atau `/DATA` menggunakan `tar --numeric-owner --preserve-permissions --same-owner`, kemudian jalankan `systemctl daemon-reload`, nyalakan layanan, dan validasi terhadap `data-pre-manifest.json` dan `casaos-pre-manifest.json`.
+
+### Status gate Phase 6 dan pemeriksaan pasca-uji
+
+`after-check.json` (**02:18:56 WIB**) mengonfirmasi `services_unchanged=true`, `containers_unchanged=true`, `mountinfo_unchanged=true`, dan `GET /healthz` mengembalikan `200 ok`. Ruang tersisa pada `/mnt/hdd2_HDD-1` setelah penyimpanan kedua arsip dan manifest adalah `82G` (`83%` terpakai).
+
+| Gate / kriteria Phase 6 (`PLAN.md`) | Status saat ini | Keterangan terverifikasi |
+|---|---|---|
+| Backup penuh `/DATA` di disk terpisah & verifikasi restore staging | **Lulus (operasional)** | `data-full-20261206.tar.gz` di `/mnt/hdd2_HDD-1` (`/dev/sdb1`) lolos verifikasi SHA-256 dan restore staging `16.513/16.513` berkas (`0` mismatch, `0` drift). |
+| Integritas `casaos.v0.4.15-orig`, snapshot rollback CasaOS, & rehearsal non-destruktif | **Lulus (operasional)** | SHA-256 biner asli & ter-patch cocok; `casaos-rollback-20261206.tar.gz` lolos verifikasi `3.330` entri dan rehearsal copy `-v` `v0.4.15`. |
+| Scope `"data"` pada `src/backup/mod.rs` (`SCOPES`) | **Belum aktif** | `SCOPES` masih `["db", "config", "users", "apps", "system"]`; `rast-storage-helper` masih mengarah ke `RAST_BACKUP_DIR=/var/lib/rast/backups` (`/dev/sda2`, satu filesystem dengan `/DATA`) dan `/DATA` memiliki `4` soket UNIX + `4` symlink yang belum dikonfigurasi di `backup_data_excludes`. |
+| Gate `backup-verified` & `rollback-available` pada `GET /api/admin/storage/casaos/removal-readiness` | **Tertutup (`false`)** | `casaos::removal_readiness` (`src/host_storage/casaos.rs`) masih meneruskan `backup_verified=false`, dan `evaluate_removal_gates` masih menetapkan `rollback-available=false`. Phase 7 (cutover/pelepasan CasaOS) belum dimulai. |
+
 ## Deployment live dan verifikasi H5/shortcut pada 6 Desember 2026
 
 **Build `dev-rastplus` pada `2a0e8e3ac4345cde65a8eea31083461754883610` berhasil
