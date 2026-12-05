@@ -1426,6 +1426,122 @@ generik tetap administratif pada shared daemon. Guardrail operator tidak
 menggantikan enforcement worker. Proteksi registration-only adopsi tidak
 melindungi container CasaOS dari seluruh endpoint Docker generik.
 
+## Perbaikan resolusi AppID di repo (5 Desember 2026)
+
+**Resolusi `$AppID` diperbaiki secara terbatas; target meluluskan Compose asli
+`alist` dan `big-bear-dockhand` belum terpenuhi karena mount terlarang yang
+independen dari interpolasi.** Ini perubahan kode repo, bukan deployment.
+Penolakan mount sistem/socket tetap dipertahankan, termasuk ketika admin
+menyetujui override. Hasil H5 live sebelumnya tetap berlaku untuk biner live;
+perubahan ini belum diuji lewat API host.
+
+### Diagnosis dan batas desain
+
+Replay offline mengikuti metode investigasi `0beed8f`: baca Compose native
+asli dan `.env` bila ada ke memori, jalankan parser/`prepare_adoption`, lalu
+bandingkan dengan klasifikasi fitur pada salinan memori yang token AppID-nya
+sudah diganti. Tidak ada YAML mentah, nilai environment, atau hasil render
+disimpan ke repo. Probe mengonfirmasi dua lapis penolakan:
+
+- `alist`: setelah AppID diganti, bind source `/` dengan target `/host`
+  diklasifikasikan sebagai restricted system directory.
+- `big-bear-dockhand`: setelah AppID diganti, bind Docker socket
+  `/var/run/docker.sock` tetap ditolak.
+- `anaconda3`: tidak ada fitur Unsupported setelah AppID diganti; kasus ini
+  berbeda dari dua app di atas.
+
+Melonggarkan hanya gate `CompatibilityStatus::Unsupported` tidak cukup atau
+aman. `prepare_adoption` juga membentuk policy yang harus lolos
+`compose::validate_policy` dan memanggil `compose::check_compose_text`.
+Jalur penyimpanan Store selanjutnya memakai `stage_and_validate_casa_app`,
+yang memvalidasi lewat worker. Root bind tidak boleh menjadi allowed bind
+root; socket juga ditolak oleh pemeriksaan Compose. Tidak ada perubahan pada
+lapisan tersebut. Mendukung pencatatan app dengan mount terlarang tanpa
+memberikan policy deployment memerlukan desain registration-only tersendiri,
+bukan pengecualian diam-diam pada renderer saat ini.
+
+### Implementasi terbatas
+
+`src/casaos_store/template.rs` menambahkan `resolve_adoption_bind_source`:
+
+1. Hanya source volume bertipe bind yang boleh memakai token persis `$AppID`
+   atau `${AppID}`. ID berasal dari basename direktori app asli, divalidasi
+   dengan validator nama CasaOS, tanpa lowercasing, truncation, atau pembacaan
+   environment host. Project name Compose tetap literal dan tidak diubah.
+2. Scanner menghormati batas token: `$AppID_SUFFIX`, `${AppID:-fallback}`,
+   `$$AppID`, `$APP_ID`, serta variabel lain tetap gagal. Tidak memakai
+   substitusi install-time yang juga mempunyai default TZ/PUID/PGID/DATA.
+3. Cek traversal dijalankan pada source hasil substitusi. Bind relatif tetap
+   di-rebase ke direktori sumber asli; mount flags dan opsi long syntax
+   dipertahankan. Resolver tidak melakukan canonicalization, membuat path,
+   atau mengikuti symlink; reader no-follow dan validasi worker tidak diubah.
+4. Setelah resolusi, cek `$` pada struktur tetap dijalankan. Environment,
+   target mount, image, port, command, project, dan named volume tidak mendapat
+   pengecualian AppID. Gate Unsupported, persetujuan override, serta policy
+   mount/socket tetap berlaku.
+
+Empat unit test baru mencakup resolusi bind absolut/relatif pada short/long
+syntax, preservasi mount flags/opsi, penolakan token ambigu/traversal, penolakan
+mount terlarang yang juga mengandung AppID, serta preservasi ID direktori
+panjang/mixed-case yang berbeda dari project name. Regresi positif telah
+dijalankan sebelum fix dan gagal dengan pesan literal-path semula; delapan
+test terfilter `adoption_` lolos pada putaran awal setelah fix. Review kode
+terpisah tidak menemukan regresi keamanan baru; dua gap cakupan yang ditemukan
+ditutup dengan kasus bind relatif dan restricted source terinterpolasi.
+
+### Replay offline sumber native asli
+
+Probe `/tmp/rast-appid-replay.rs` ditautkan ulang dengan library debug repo
+hasil `cargo test`, bukan library cached sebelum fix. Sumber native tetap
+dibaca ke memori saja. Probe menjalankan `prepare_adoption`, reader asli
+`casaos_source::read`, lalu body mapping native (renderer, parse hasil, dan
+`casaos::map_compose`); tidak menghubungi helper, worker, Docker, atau API live.
+Mode `--check-after` meng-assert hasil renderer, reader, dan mapping untuk
+kesembilan app, bukan hanya mencetak status.
+
+| App | Renderer sebelum fix | Renderer setelah fix | Reader / mapping native setelah fix |
+|---|---|---|---|
+| `alist` | Gagal literal-path (`$AppID`) | Gagal Unsupported: bind `/` ke `/host` | Reader lolos; mapping tetap ditolak |
+| `big-bear-dockhand` | Gagal literal-path (`$AppID`) | Gagal Unsupported: bind Docker socket | Reader lolos; mapping tetap ditolak |
+| `anaconda3` | Gagal literal-path (`$AppID`) | **LOLOS** | **LOLOS**, 1 service |
+| `prowlarr` | LOLOS | **LOLOS** | **LOLOS**, 1 service |
+| `gopeed` | LOLOS | **LOLOS** | **LOLOS**, 1 service; shared-bind override tetap diperlukan |
+| `multica` | LOLOS | **LOLOS** | **LOLOS**, 3 service |
+| `blinko` | Gagal environment interpolation | Tetap gagal environment interpolation (`$TZ`) | Reader lolos; mapping tetap ditolak |
+| `obsidian` | Gagal environment interpolation | Tetap gagal environment interpolation (`$TZ`) | Reader lolos; mapping tetap ditolak |
+| `9router-go` | Renderer lolos; reader gagal | Renderer tetap lolos | Reader tetap gagal; dir/file UID 1000, file `0664`; mapping tidak dijalankan |
+
+Perubahan perilaku positif tambahan adalah `anaconda3`: sumber bind AppID-nya
+kini literal dan tidak ada restricted bind atau fitur Unsupported lain.
+Environment app ini literal, berbeda dari `$TZ` pada `blinko`/`obsidian`.
+Resolusi berlaku untuk app lain yang memakai pola bind AppID persis dan lolos
+seluruh gate yang sama, bukan allowlist nama app. Tidak ada default variabel
+lain yang ditambahkan. Replay ini mencakup 9 app native; 11 app lain pada scan
+20 app sebelumnya tidak mempunyai sumber native dan tidak memperoleh klaim
+kelulusan baru.
+
+### Verifikasi repo dan batas hasil
+
+- `cargo test -j 1`: **820 passed, 5 ignored**, 9 suite, exit 0, durasi test
+  `532.36s`. Lima test ignored tidak dijalankan; hasil ini bukan klaim semua
+  uji privileged/live sudah dilakukan. Putaran ini mendahului penambahan kasus
+  bind relatif dan restricted source terinterpolasi pada dua test yang sama.
+- Verifikasi final setelah penambahan kasus: `cargo fmt --all -- --check`
+  lolos; `cargo test -j 1 --lib adoption_` **8 passed, 726 filtered out**;
+  `cargo clippy -j 1 --all-targets -- -D warnings` lolos tanpa temuan. Seluruh
+  perintah exit 0, dijalankan serial dengan satu build job dan tanpa VM aktif.
+- SHA-256 sembilan file Compose native dibandingkan dengan snapshot sebelum
+  replay: **9/9 identik**. Probe tidak mencetak atau menyimpan nilai environment
+  maupun YAML mentah. Tidak ada perubahan pada input untuk mendapatkan hasil.
+- Target meluluskan Compose asli `alist` dan `big-bear-dockhand` **belum
+  tercapai**. Interpolasinya sudah ter-resolve, tetapi kedua konfigurasi itu
+  tetap tidak memenuhi policy renderer saat ini. Tidak ada bypass Unsupported,
+  pengecualian root/socket, atau perubahan Compose asli untuk memaksakan PASS.
+- Tidak ada deploy, instalasi helper, penggantian biner `/usr/local/bin/rast`,
+  restart layanan, login/GET/POST live, perintah Docker, handover lifecycle,
+  perubahan Samba/CasaOS/data, atau Phase 6/7. Uji H5 live memerlukan persetujuan
+  owner terpisah setelah review; hasil offline ini bukan bukti H5 live.
+
 ## Uji adopsi aman prowlarr (metadata-only) — berhenti terkontrol pada Step 2 (5 Desember 2026, 21:59 WIB)
 
 **5 Desember 2026, 21:59 WIB.** Owner menyetujui uji adopsi aman metadata-only

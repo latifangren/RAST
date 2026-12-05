@@ -903,8 +903,51 @@ pub fn adoption_metadata(compose_yaml: &str) -> AppResult<AdoptionMetadata> {
     })
 }
 
+/// Resolve only CasaOS AppID tokens in bind sources. Adoption must not guess
+/// host environment values or reuse install-time defaults/ID normalization.
+fn resolve_adoption_bind_source(source: &str, app_dir: &Path) -> AppResult<String> {
+    let invalid = || AppError::bad_request("unresolved or unsafe adoption bind source");
+    if !source.contains('$') {
+        return Ok(source.to_string());
+    }
+    let app_id = app_dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| crate::host_storage::protocol::valid_casaos_app_name(s))
+        .ok_or_else(invalid)?;
+    let mut resolved = String::new();
+    let mut rest = source;
+    while let Some(index) = rest.find('$') {
+        resolved.push_str(&rest[..index]);
+        rest = &rest[index..];
+        if let Some(tail) = rest.strip_prefix("${AppID}") {
+            rest = tail;
+        } else if let Some(tail) = rest.strip_prefix("$AppID") {
+            // `$AppID_SUFFIX` is a different variable, not an AppID prefix.
+            if tail.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_') {
+                return Err(invalid());
+            }
+            rest = tail;
+        } else {
+            return Err(invalid());
+        }
+        resolved.push_str(app_id);
+    }
+    resolved.push_str(rest);
+    if (!Path::new(&resolved).is_absolute() && !resolved.starts_with('.'))
+        || Path::new(&resolved)
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(invalid());
+    }
+    Ok(resolved)
+}
+
 /// A deliberately conservative adoption planner. Unlike store installation it
 /// never normalizes project names, ports, container names or named volumes.
+/// Only bind-source AppID tokens are resolved from the original app directory;
+/// the resolved document still passes all literal-path and sandbox checks.
 /// Values are kept out of the saved Compose document and all imported values
 /// are encrypted, including keys that do not look like passwords.
 pub fn prepare_adoption(
@@ -1045,30 +1088,35 @@ pub fn prepare_adoption(
         service.remove("x-casaos");
         if let Some(volumes) = service.get_mut("volumes").and_then(Value::as_array_mut) {
             for volume in volumes {
-                if let Some((source, target, read_only, kind)) = parse_volume_entry(volume) {
-                    if kind == "bind" && source.starts_with('.') {
+                if let Some((source, _target, _read_only, kind)) = parse_volume_entry(volume) {
+                    if kind != "bind" {
+                        continue;
+                    }
+                    let mut resolved = resolve_adoption_bind_source(&source, app_dir)?;
+                    if resolved.starts_with('.') {
                         // Relative sources would otherwise resolve under RAST's
                         // staging directory, not the original AppData directory.
-                        if Path::new(&source)
+                        if Path::new(&resolved)
                             .components()
                             .any(|c| matches!(c, std::path::Component::ParentDir))
                         {
                             return Err(invalid());
                         }
-                        let absolute = app_dir.join(&source).to_string_lossy().into_owned();
+                        resolved = app_dir.join(&resolved).to_string_lossy().into_owned();
+                    }
+                    if resolved != source {
                         match volume {
                             Value::String(text) => {
                                 // Preserve all original mount flags, not just ro.
                                 let suffix = text.split_once(':').ok_or_else(invalid)?.1;
-                                *text = format!("{absolute}:{suffix}");
+                                *text = format!("{resolved}:{suffix}");
                             }
                             Value::Object(map) => {
-                                map.insert("source".into(), Value::String(absolute));
+                                map.insert("source".into(), Value::String(resolved));
                             }
                             _ => return Err(invalid()),
                         }
                     }
-                    let _ = (target, read_only);
                 }
             }
         }
@@ -1191,6 +1239,114 @@ volumes:
             doc["services"]["database"]["environment"]["IDENTICAL_KEY"]
         );
         compose::check_compose_text(&plan.compose_yaml, &plan.project_name).unwrap();
+    }
+
+    #[test]
+    fn adoption_resolves_only_casaos_appid_in_bind_sources() {
+        // The directory identity, not a normalized/truncated project name or
+        // host/.env variable, is the CasaOS AppID.
+        let dir = Path::new("/DATA/AppData/casa-app");
+        let relative = dir.join("./casa-app/data").to_string_lossy().into_owned();
+        for (source, expected) in [
+            ("/DATA/AppData/$AppID/data", "/DATA/AppData/casa-app/data"),
+            ("/DATA/AppData/${AppID}/data", "/DATA/AppData/casa-app/data"),
+            ("./$AppID/data", relative.as_str()),
+            ("./${AppID}/data", relative.as_str()),
+        ] {
+            let compose = format!(
+                "name: different-project\nservices:\n  web:\n    image: alpine\n    volumes:\n      - type: bind\n        source: {source}\n        target: /config\n        read_only: true\n        bind:\n          create_host_path: false\n      - {source}:/short:ro,z\n"
+            );
+            let plan = prepare_adoption(&compose, "AppID=wrong-id", dir, true).unwrap();
+            let doc = yaml::parse_yaml(&plan.compose_yaml).unwrap();
+            let volumes = &doc["services"]["web"]["volumes"];
+            assert_eq!(volumes[0]["source"], expected);
+            assert_eq!(volumes[0]["read_only"], true);
+            assert_eq!(volumes[0]["bind"]["create_host_path"], false);
+            assert_eq!(volumes[1], format!("{expected}:/short:ro,z"));
+            assert_eq!(plan.project_name, "different-project");
+        }
+    }
+
+    #[test]
+    fn adoption_resolved_appid_keeps_restricted_mounts_unsupported() {
+        // Minimal structural reproductions of the native alist and dockhand
+        // blockers. Resolving AppID must not turn metadata adoption into a
+        // way to grant system roots or daemon sockets to managed apps.
+        for restricted in [
+            "/",
+            "/var/run/docker.sock",
+            "/etc",
+            "/proc",
+            "/etc/${AppID}",
+            "/var/run/${AppID}/docker.sock",
+        ] {
+            let compose = format!(
+                "name: casa-app\nservices:\n  web:\n    image: alpine\n    volumes:\n      - /DATA/AppData/$AppID/data:/data\n      - {restricted}:/host\n"
+            );
+            let error = prepare_adoption(
+                &compose,
+                "",
+                Path::new("/var/lib/casaos/apps/casa-app"),
+                true,
+            )
+            .unwrap_err();
+            assert!(error
+                .to_string()
+                .contains("Compose features are not supported for safe adoption"));
+        }
+    }
+
+    #[test]
+    fn adoption_appid_does_not_normalize_directory_identity_or_auto_approve() {
+        let id = format!("Mixed.ID_{}", "a".repeat(60));
+        let dir = Path::new("/var/lib/casaos/apps").join(&id);
+        let compose = "name: literal-project\nservices:\n  web:\n    image: alpine\n    volumes:\n      - /DATA/AppData/${AppID}/data:/config\n";
+        assert!(prepare_adoption(compose, "", &dir, false).is_err());
+        let plan = prepare_adoption(compose, "", &dir, true).unwrap();
+        let doc = yaml::parse_yaml(&plan.compose_yaml).unwrap();
+        assert_eq!(
+            doc["services"]["web"]["volumes"][0],
+            format!("/DATA/AppData/{id}/data:/config")
+        );
+        assert_eq!(plan.project_name, "literal-project");
+    }
+
+    #[test]
+    fn adoption_appid_does_not_bypass_interpolation_or_mount_policy() {
+        let dir = Path::new("/var/lib/casaos/apps/casa-app");
+        for source in [
+            "/DATA/AppData/$AppID_SUFFIX/data",
+            "/DATA/AppData/${AppID:-other}/data",
+            "/DATA/AppData/$$AppID/data",
+            "/DATA/AppData/$UNKNOWN/data",
+            "/DATA/AppData/${AppID}/$UNKNOWN",
+            "/DATA/AppData/$APP_ID/data",
+            "/DATA/AppData/$AppID/../other",
+            "./${AppID}/../other",
+            "/var/run/docker.sock",
+            "/",
+        ] {
+            let compose = format!(
+                "name: casa-app\nservices:\n  web:\n    image: alpine\n    volumes:\n      - type: bind\n        source: {source}\n        target: /config\n"
+            );
+            assert!(
+                prepare_adoption(&compose, "", dir, true).is_err(),
+                "{source}"
+            );
+        }
+        for field in [
+            "ports: [\"$AppID:80\"]",
+            "environment: {TZ: $TZ}",
+            "command: $AppID",
+            "volumes: [\"/DATA/AppData/casa-app:/etc/$AppID\"]",
+        ] {
+            let compose =
+                format!("name: casa-app\nservices:\n  web:\n    image: alpine\n    {field}\n");
+            assert!(
+                prepare_adoption(&compose, "", dir, true).is_err(),
+                "{field}"
+            );
+        }
     }
 
     #[test]
