@@ -78,6 +78,23 @@ Atas persetujuan owner, fresh login mengembalikan HTTP `200` dan kedua `POST /ap
 
 Pemeriksaan sebelum/sesudah cocok untuk 13 unit (state, PID, waktu mulai, status enablement), 10 container (7 running; state, PID, restart, network, port), hash/mode/pemilik konfigurasi Samba, dan hash mountinfo host. Tidak ada port baru, perubahan container atau Samba, akses pohon `/DATA`, perubahan layanan, atau reboot. Kata sandi, cookie, dan token CSRF tidak ditulis ke artefak atau log verifikasi. Gate akses URL untuk empat endpoint tercatat; kartu untuk workload headless dan uji dari klien LAN masih terbuka. Soft cutover belum dimulai.
 
+### Gate C: uji lifecycle Docker worker di staging (6 Desember 2026, 06:56 WIB)
+
+**Lulus untuk satu canary di VM `rast-phase5`.** VM tidak punya NIC, proxy, folder host bersama, atau socket Docker host; `lxc exec` memakai guest agent. Worker sementara `phase7-lifecycle-worker` dijalankan di guest dengan biner rilis `b9cba85` (SHA-256 `3867f2fc5a8bc4e74e29c7cc5f5d8e4021724435b606e83c25f33404fb7962c5`), socket khusus, dan Docker Unix socket guest. Uji ini memanggil RPC worker langsung, bukan melalui browser atau API admin RAST.
+
+Dua dummy lama hanya menjalankan `sleep` dan tidak punya endpoint HTTP. Dibuat satu fixture nonkritis, `phase7-lifecycle-canary` (`bd6ad097720b3314d2a88d0bbe8f32f5980a2a0b51cb0205f0b0e1d2b832fef5`), dari BusyBox `1.37.0` yang sudah ada di guest (`--pull=never`, `--restart=no`). Fixture menyajikan halaman bermarker `phase7-lifecycle-canary-ready` dan Docker healthcheck; binding hanya `127.0.0.1:18081` guest → `8080/tcp` container.
+
+| Langkah | Bukti |
+|---|---|
+| Baseline | Worker dan Docker: `running`; Docker: `healthy`; GET `200` dan marker benar. |
+| `container-logs` | RPC sukses; satu baris dengan marker startup. |
+| `container-stop` | RPC sukses; worker dan Docker melaporkan `exited`, PID `0`, HTTP tidak terjangkau (`5,82` detik dari RPC hingga verifikasi). |
+| `container-start` | RPC sukses; worker `running`, Docker `healthy`, GET `200` dan marker pulih (`4,02` detik). Log pasca-start menampilkan dua baris marker. |
+| Tidak ada recreate | ID penuh dan `Created=2026-12-05T23:56:28.276716208Z` tetap; hanya `StartedAt` berubah dari `23:56:32.099015937Z` menjadi `23:56:42.218604962Z` pada hari UTC yang sama. Inventaris akhir berisi canary dan dua ID lama saja. |
+| Container lain | `phase5browser-dummy-1` (`5cf6b5b1bee4`) dan `phase5dummy-dummy-1` (`606fac20903c`) tetap `exited`. Pembandingan mentah pertama gagal karena urutan `Mounts` dari `docker inspect` berubah antar-pembacaan. Verifikasi hanya-baca atas 32 sampel menemukan dua urutan mentah (salah satunya cocok dengan hash baseline) dan satu hasil setelah mengurutkan `Mounts`. SHA-256 baseline dan hasil yang dinormalisasi: `f2de5eeec116f10078d094c8687cf22a55cb76fef1fd619b61c10a9f808650ac`. Stop/start tidak diulang. |
+
+VM dikembalikan ke `STOPPED` pukul 06:59 WIB; fixture ditinggalkan hanya di guest. Tidak ada aksi lifecycle atau perubahan pada Docker, Samba, `/DATA`, atau layanan live; host live tidak direboot. Bukti ini menutup uji canary staging Gate C, bukan verifikasi lifecycle live atau persetujuan cutover.
+
 ## Phase 7.0: penilaian cutover live pada 6 Desember 2026
 
 **Catatan historis:** Ini hasil penilaian sebelum keputusan model sederhana di atas. Gate adopsi lama tidak lagi menjadi syarat cutover.
