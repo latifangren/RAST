@@ -307,6 +307,7 @@ mod tests {
             packages_shell_path: false,
             packages_system_wide: false,
             backup_data_excludes: Vec::new(),
+            backup_dir: None,
             loaded_from: None,
         }
     }

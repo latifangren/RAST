@@ -95,6 +95,8 @@ pub struct FileConfig {
     /// Optional relative path or glob exclusions applied when backing up
     /// `/DATA` (for example `Media`, `Downloads/ISO`, `*.iso`).
     pub backup_data_excludes: Option<Vec<String>>,
+    /// Archive directory, on a separate filesystem from /DATA for data backups.
+    pub backup_dir: Option<PathBuf>,
 }
 
 /// Fully resolved configuration.
@@ -124,6 +126,7 @@ pub struct Config {
     pub packages_shell_path: bool,
     pub packages_system_wide: bool,
     pub backup_data_excludes: Vec<String>,
+    pub backup_dir: Option<PathBuf>,
     /// Config file that was actually loaded, if any.
     pub loaded_from: Option<PathBuf>,
 }
@@ -369,6 +372,22 @@ impl Config {
         let backup_data_excludes =
             crate::host_storage::protocol::normalize_data_excludes(&raw_backup_data_excludes)
                 .map_err(ConfigError::Invalid)?;
+        let backup_dir = env("RAST_BACKUP_DIR")
+            .map(PathBuf::from)
+            .or(file.backup_dir);
+        if let Some(path) = &backup_dir {
+            if !path.is_absolute()
+                || path
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
+                || path.to_string_lossy().chars().any(char::is_control)
+            {
+                return Err(ConfigError::Invalid(
+                    "backup_dir must be an absolute path without traversal or control characters"
+                        .into(),
+                ));
+            }
+        }
 
         if data_dir.as_os_str().is_empty() || storage_dir.as_os_str().is_empty() {
             return Err(ConfigError::Invalid(
@@ -401,6 +420,7 @@ impl Config {
             packages_shell_path,
             packages_system_wide,
             backup_data_excludes,
+            backup_dir,
             loaded_from,
         })
     }
@@ -409,7 +429,9 @@ impl Config {
         self.data_dir.join("rast.db")
     }
     pub fn backup_dir(&self) -> PathBuf {
-        self.data_dir.join("backups")
+        self.backup_dir
+            .clone()
+            .unwrap_or_else(|| self.data_dir.join("backups"))
     }
     pub fn apps_dir(&self) -> PathBuf {
         self.data_dir.join("apps")
@@ -581,6 +603,7 @@ pub fn to_toml_example(cfg: &Config) -> String {
         packages_shell_path: bool,
         packages_system_wide: bool,
         backup_data_excludes: &'a [String],
+        backup_dir: String,
         // packages_github_token is a secret and is never written here.
     }
     let ex = Example {
@@ -607,6 +630,7 @@ pub fn to_toml_example(cfg: &Config) -> String {
         packages_shell_path: cfg.packages_shell_path,
         packages_system_wide: cfg.packages_system_wide,
         backup_data_excludes: &cfg.backup_data_excludes,
+        backup_dir: cfg.backup_dir().display().to_string(),
     };
     let body = toml::to_string_pretty(&ex).unwrap_or_default();
     format!(
@@ -745,6 +769,33 @@ mod tests {
         );
         assert_eq!(parsed.packages_check_interval_minutes, Some(360));
         assert!(!text.contains("packages_github_token"));
+    }
+
+    #[test]
+    fn backup_directory_override_is_shared_and_validated() {
+        let default = Config::from_parts(None, FileConfig::default(), no_env).unwrap();
+        assert_eq!(default.backup_dir(), default.data_dir.join("backups"));
+        let file = FileConfig {
+            backup_dir: Some("/mnt/archive/rast".into()),
+            ..Default::default()
+        };
+        let configured = Config::from_parts(None, file, no_env).unwrap();
+        assert_eq!(configured.backup_dir(), PathBuf::from("/mnt/archive/rast"));
+        let env = |key: &str| (key == "RAST_BACKUP_DIR").then(|| "/mnt/other/rast".into());
+        let overridden = Config::from_parts(
+            None,
+            FileConfig {
+                backup_dir: Some("/mnt/archive/rast".into()),
+                ..Default::default()
+            },
+            env,
+        )
+        .unwrap();
+        assert_eq!(overridden.backup_dir(), PathBuf::from("/mnt/other/rast"));
+        for path in ["relative", "/mnt/../etc", "/mnt/new\nline", ""] {
+            let env = |key: &str| (key == "RAST_BACKUP_DIR").then(|| path.to_string());
+            assert!(Config::from_parts(None, FileConfig::default(), env).is_err());
+        }
     }
 
     #[test]

@@ -268,6 +268,15 @@ impl StorageHelperClient {
         })
     }
 
+    pub async fn recovery_evidence(
+        &self,
+    ) -> Result<super::recovery_evidence::RecoveryEvidence, HelperError> {
+        let response = self.roundtrip(Request::RecoveryEvidence).await?;
+        response.recovery_evidence.ok_or_else(|| {
+            HelperError::Protocol("helper answered without recovery evidence".into())
+        })
+    }
+
     pub async fn backup_data(
         &self,
         backup_dir: &str,
@@ -314,6 +323,8 @@ impl StorageHelperClient {
 
     async fn roundtrip(&self, request: Request) -> Result<Response, HelperError> {
         let native_source = matches!(request, Request::CasaosAdoptionSource { .. });
+        #[cfg(target_os = "linux")]
+        let privileged_read = native_source || matches!(request, Request::RecoveryEvidence);
         let max_line = if native_source {
             protocol::MAX_CASAOS_SOURCE_RESPONSE
         } else {
@@ -332,7 +343,7 @@ impl StorageHelperClient {
             ))
         })?;
         #[cfg(target_os = "linux")]
-        if native_source {
+        if privileged_read {
             let cred = stream.peer_cred().map_err(|_| {
                 HelperError::Protocol("cannot authenticate the storage helper".into())
             })?;
@@ -437,6 +448,23 @@ mod tests {
         assert!(matches!(
             missing.status().await,
             Err(HelperError::Unavailable(_))
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn recovery_verdict_requires_root_peer_and_payload() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("helper.sock");
+        let _helper = fake_helper(socket.clone(), |request| {
+            assert!(matches!(request, Request::RecoveryEvidence));
+            Response::ok()
+        })
+        .await;
+        let client = StorageHelperClient::new(socket);
+        assert!(matches!(
+            client.recovery_evidence().await,
+            Err(HelperError::Protocol(_))
         ));
     }
 

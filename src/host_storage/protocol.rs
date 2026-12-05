@@ -135,6 +135,8 @@ pub enum Request {
     },
     /// Read the native Compose source of one installed CasaOS app.
     CasaosAdoptionSource { app: String },
+    /// Read-only verification of root-configured recovery artifacts. No caller path.
+    RecoveryEvidence,
     /// Create a streamed archive of `/DATA` under the configured RAST backup
     /// directory. The helper only accepts the exact configured directory.
     BackupData {
@@ -392,6 +394,8 @@ pub struct Response {
     )]
     pub data_backup: Option<DataBackupInfo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_evidence: Option<super::recovery_evidence::RecoveryEvidence>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) casaos_source: Option<CasaosSource>,
 }
 
@@ -408,6 +412,7 @@ impl Response {
             smb_status: None,
             smart: None,
             data_backup: None,
+            recovery_evidence: None,
             casaos_source: None,
         }
     }
@@ -424,6 +429,7 @@ impl Response {
             smb_status: None,
             smart: None,
             data_backup: None,
+            recovery_evidence: None,
             casaos_source: None,
         }
     }

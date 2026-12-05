@@ -1108,8 +1108,8 @@ pub struct RemovalGate {
 }
 
 /// The readiness verdict: CasaOS may only be removed when every gate is
-/// satisfied. Two gates cannot pass yet (no verified /DATA backup, no
-/// rollback path), so `ready` is false until those mechanisms exist.
+/// satisfied. Recovery gates require independently verified on-disk evidence;
+/// they never imply that the remaining adoption/cutover gates have passed.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RemovalReadiness {
@@ -1124,11 +1124,13 @@ pub struct RemovalReadiness {
 /// * `imports` — the recorded app imports.
 /// * `adopted_mounts` — mountpoints already adopted as managed mounts.
 /// * `backup_verified` — a verified backup snapshot covering /DATA exists.
+/// * `rollback_available` — the rollback bundle and rehearsal are verified.
 pub fn evaluate_removal_gates(
     report: &CasaOsReport,
     imports: &[CasaAppImport],
     adopted_mounts: &[String],
     backup_verified: bool,
+    rollback_available: bool,
 ) -> Vec<RemovalGate> {
     let mut gates = Vec::new();
     gates.push(RemovalGate {
@@ -1138,7 +1140,7 @@ pub fn evaluate_removal_gates(
         detail: if backup_verified {
             "A verified backup snapshot covering /DATA exists.".into()
         } else {
-            "No verified backup snapshot covers /DATA: /DATA backup scope is unavailable until the privileged archive path is independently verified. \
+            "No independently verified backup archive, manifest and staging restore proof covers /DATA. \
              CasaOS must not be removed before a complete data archive is tested."
                 .into()
         },
@@ -1146,10 +1148,12 @@ pub fn evaluate_removal_gates(
     gates.push(RemovalGate {
         id: "rollback-available".into(),
         label: "Rollback path".into(),
-        satisfied: false,
-        detail: "No CasaOS reinstall/rollback path is implemented in RAST; \
-            removal cannot be undone from here."
-            .into(),
+        satisfied: rollback_available,
+        detail: if rollback_available {
+            "CasaOS rollback archive, manifest, original binary and staging rehearsal verified; restoration remains an operator maintenance procedure.".into()
+        } else {
+            "No independently verified CasaOS rollback archive and staging rehearsal is available.".into()
+        },
     });
     let unadopted: Vec<&str> = report
         .mounts
@@ -1233,10 +1237,8 @@ pub fn evaluate_removal_gates(
     gates
 }
 
-/// Gather the inputs and evaluate the gates. The backup check looks for a
-/// completed RAST backup whose scope covers host data. The status must match
-/// the backup engine's persisted `done` value, and the gate stays unsatisfied
-/// until a complete /DATA archive can be independently verified.
+/// Gather inputs and verify recovery artifacts through the privileged helper.
+/// Missing evidence, a failed checksum, or an unavailable helper fails closed.
 pub async fn removal_readiness(
     pool: &SqlitePool,
     config: &Config,
@@ -1252,11 +1254,28 @@ pub async fn removal_readiness(
         .collect();
     let report = build_report(config, docker, &managed).await;
     let imports = list_imports(pool).await?;
-    // No current backup artifact proves complete `/DATA` coverage: `data` is
-    // not an enabled backup scope and the privileged archive is not integrated
-    // with the backup record/restore verification path. Never infer readiness
-    // from a DB row's scope label and non-empty hash alone.
-    let gates = evaluate_removal_gates(&report, &imports, adopted_mounts, false);
+    // Root-owned artifacts are not readable by the web account. The fixed,
+    // read-only helper RPC recomputes integrity; DB labels never prove recovery.
+    let evidence = super::client::StorageHelperClient::new(super::protocol::socket_path())
+        .recovery_evidence()
+        .await;
+    let (backup_verified, rollback_available) = evidence
+        .as_ref()
+        .map(|proof| (proof.backup_verified, proof.rollback_available))
+        .unwrap_or((false, false));
+    let mut gates = evaluate_removal_gates(
+        &report,
+        &imports,
+        adopted_mounts,
+        backup_verified,
+        rollback_available,
+    );
+    if let Ok(proof) = evidence {
+        for gate in gates.iter_mut().take(2) {
+            gate.detail.push(' ');
+            gate.detail.push_str(&proof.detail);
+        }
+    }
     Ok(RemovalReadiness {
         ready: gates.iter().all(|g| g.satisfied),
         gates,
@@ -1821,9 +1840,40 @@ mod tests {
     }
 
     #[test]
+    fn recovery_gates_are_independent_and_do_not_bypass_adoption() {
+        let mut report = empty_report();
+        report.mounts.push(MountOwnership {
+            mount_point: "/mnt/pending".into(),
+            owner: "casaos".into(),
+            source: "/dev/fixture".into(),
+            filesystem: "ext4".into(),
+        });
+        for (backup, rollback) in [(false, false), (true, false), (false, true), (true, true)] {
+            let gates = evaluate_removal_gates(&report, &[], &[], backup, rollback);
+            assert_eq!(
+                gates
+                    .iter()
+                    .find(|g| g.id == "backup-verified")
+                    .unwrap()
+                    .satisfied,
+                backup
+            );
+            assert_eq!(
+                gates
+                    .iter()
+                    .find(|g| g.id == "rollback-available")
+                    .unwrap()
+                    .satisfied,
+                rollback
+            );
+            assert!(!gates.iter().all(|gate| gate.satisfied));
+        }
+    }
+
+    #[test]
     fn removal_gates_refuse_without_backup_and_rollback() {
         let report = empty_report();
-        let gates = evaluate_removal_gates(&report, &[], &[], false);
+        let gates = evaluate_removal_gates(&report, &[], &[], false, false);
         assert_eq!(gates.len(), 6);
         assert!(!gates.iter().all(|g| g.satisfied));
         let backup = gates.iter().find(|g| g.id == "backup-verified").unwrap();
@@ -1884,7 +1934,7 @@ mod tests {
             mapping_error: None,
             mapping_skipped: true,
         }];
-        let gates = evaluate_removal_gates(&report, &[], &[], true);
+        let gates = evaluate_removal_gates(&report, &[], &[], true, false);
         let mounts = gates.iter().find(|g| g.id == "mounts-adopted").unwrap();
         assert!(!mounts.satisfied);
         // /DATA itself is never in the adoption list — only /DATA/media.
@@ -1909,7 +1959,7 @@ mod tests {
             created_at: 0,
             updated_at: 0,
         }];
-        let gates = evaluate_removal_gates(&report, &imports, &adopted, true);
+        let gates = evaluate_removal_gates(&report, &imports, &adopted, true, false);
         assert!(
             gates
                 .iter()

@@ -40,6 +40,7 @@ pub fn unit_text(binary: &Path, peer_user: &str, backup_dir: &Path) -> String {
          Description=RAST storage helper (mount/unmount managed filesystems)\n\
          Documentation=https://github.com/Enricko/rast/blob/main/docs/HOST_STORAGE.md\n\
          After=local-fs.target\n\
+         RequiresMountsFor={backup_dir}\n\
          \n\
          [Service]\n\
          Type=simple\n\
@@ -224,6 +225,7 @@ mod tests {
         assert!(text.contains("Environment=RAST_STORAGE_HELPER_PEER_USER=rast\n"));
         assert!(text.contains("RuntimeDirectory=rast-storage\n"));
         assert!(text.contains("Environment=RAST_BACKUP_DIR=/tmp/rast-backups\n"));
+        assert!(text.contains("RequiresMountsFor=/tmp/rast-backups\n"));
         assert!(text.contains("ReadWritePaths=/etc/samba /var/lib/samba /tmp/rast-backups\n"));
         assert!(!text.contains("User="), "the helper runs as root");
         assert!(

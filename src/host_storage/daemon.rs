@@ -216,6 +216,14 @@ async fn serve_connection(stream: UnixStream) {
         })
         .await
         .unwrap_or_else(|_| Response::failed("helper_error", "CasaOS source read failed".into())),
+        Request::RecoveryEvidence => tokio::task::spawn_blocking(|| Response {
+            recovery_evidence: Some(super::recovery_evidence::verify_configured()),
+            ..Response::ok()
+        })
+        .await
+        .unwrap_or_else(|_| {
+            Response::failed("helper_error", "recovery verification failed".into())
+        }),
         Request::BackupData {
             backup_dir,
             archive_name,

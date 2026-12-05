@@ -41,7 +41,7 @@ pub mod remote;
 pub mod schedule;
 
 pub const BACKUP_FORMAT: u32 = 1;
-pub const SCOPES: [&str; 5] = ["db", "config", "users", "apps", "system"];
+pub const SCOPES: [&str; 6] = ["db", "config", "users", "apps", "system", "data"];
 pub const BACKUP_EXTENSION: &str = "tar.gz";
 /// Maximum backup retention window (in days) included in the free/standard plan.
 /// Longer retention windows (> 7 days) are reserved for subscription plans.
@@ -104,7 +104,7 @@ pub fn normalize_scopes(scopes: &[String]) -> AppResult<Vec<String>> {
         }
         if !known.contains(scope.as_str()) {
             return Err(AppError::bad_request(format!(
-                "unknown backup scope {scope:?}; valid scopes: db, config, users, apps, system"
+                "unknown backup scope {scope:?}; valid scopes: db, config, users, apps, system, data"
             )));
         }
         if !out.contains(&scope) {
@@ -495,7 +495,18 @@ async fn create_inner(
         }
 
         if let Some(path) = &data_archive {
-            import_data_archive(&mut builder, &mut entries, path, created_at)?;
+            let imported_excludes =
+                import_data_archive(&mut builder, &mut entries, path, created_at)?;
+            let configured_excludes =
+                crate::host_storage::protocol::normalize_data_excludes(&cfg.backup_data_excludes)
+                    .map_err(|error| {
+                    AppError::internal(format!("configured /DATA exclusions are invalid: {error}"))
+                })?;
+            if imported_excludes != configured_excludes {
+                return Err(AppError::internal(
+                    "/DATA helper manifest exclusions do not match configured exclusions",
+                ));
+            }
         }
 
         // User files (streamed one by one, bounded memory)
@@ -596,7 +607,7 @@ fn import_data_archive<W: Write>(
     entries: &mut Vec<ManifestEntry>,
     path: &Path,
     created_at: i64,
-) -> AppResult<()> {
+) -> AppResult<Vec<String>> {
     let file = File::open(path)?;
     let mut archive = tar::Archive::new(GzDecoder::new(BufReader::new(file)));
     let data_entries = archive
@@ -642,6 +653,15 @@ fn import_data_archive<W: Write>(
             {
                 return Err(AppError::internal(
                     "helper /DATA manifest has unexpected scope/source",
+                ));
+            }
+            if !value
+                .get("excludes")
+                .and_then(Value::as_array)
+                .is_some_and(|excludes| excludes.iter().all(Value::is_string))
+            {
+                return Err(AppError::internal(
+                    "helper /DATA manifest has an invalid excludes list",
                 ));
             }
             data_manifest = Some(value);
@@ -693,6 +713,17 @@ fn import_data_archive<W: Write>(
     }
     let manifest =
         data_manifest.ok_or_else(|| AppError::internal("helper /DATA manifest is missing"))?;
+    let excludes = manifest
+        .get("excludes")
+        .and_then(Value::as_array)
+        .ok_or_else(|| AppError::internal("helper /DATA manifest has an invalid excludes list"))?
+        .iter()
+        .map(|value| {
+            value.as_str().map(str::to_string).ok_or_else(|| {
+                AppError::internal("helper /DATA manifest has an invalid excludes list")
+            })
+        })
+        .collect::<AppResult<Vec<_>>>()?;
     let expected = manifest
         .get("entries")
         .and_then(Value::as_array)
@@ -735,7 +766,7 @@ fn import_data_archive<W: Write>(
             "helper /DATA archive has missing or extra files",
         ));
     }
-    Ok(())
+    Ok(excludes)
 }
 
 /// Verify an archive: checksums of every entry, manifest sanity and (when
@@ -750,6 +781,7 @@ pub async fn verify(path: &Path) -> AppResult<Value> {
     let mut archive = tar::Archive::new(decoder);
 
     let mut manifest: Option<Manifest> = None;
+    let mut data_manifest: Option<Value> = None;
     let mut db_bytes: Option<Vec<u8>> = None;
 
     let mut actual_digests: std::collections::HashMap<String, (u64, String)> =
@@ -769,7 +801,10 @@ pub async fn verify(path: &Path) -> AppResult<Value> {
         if actual_digests.contains_key(&entry_path) {
             duplicate_entries = true;
         }
-        if entry_path == "manifest.json" || entry_path == "db/rast.db" {
+        if entry_path == "manifest.json"
+            || entry_path == "manifest-data.json"
+            || entry_path == "db/rast.db"
+        {
             let mut data = Vec::new();
             entry
                 .read_to_end(&mut data)
@@ -779,6 +814,8 @@ pub async fn verify(path: &Path) -> AppResult<Value> {
             actual_digests.insert(entry_path.clone(), (size, sha));
             if entry_path == "manifest.json" {
                 manifest = serde_json::from_slice(&data).ok();
+            } else if entry_path == "manifest-data.json" {
+                data_manifest = serde_json::from_slice(&data).ok();
             } else {
                 db_bytes = Some(data);
             }
@@ -801,8 +838,14 @@ pub async fn verify(path: &Path) -> AppResult<Value> {
         }
     }
 
-    let mut checks =
-        json!({"archive": true, "manifest": false, "checksums": false, "database": Value::Null});
+    let mut checks = json!({
+        "archive": true,
+        "manifest": false,
+        "checksums": false,
+        "database": Value::Null,
+        "dataManifest": Value::Null,
+        "dataExcludes": Value::Null,
+    });
     let Some(manifest) = manifest else {
         return Ok(json!({
             "ok": false,
@@ -814,6 +857,110 @@ pub async fn verify(path: &Path) -> AppResult<Value> {
 
     // Compare streamed digests against the manifest.
     let mut mismatches = Vec::new();
+    let mut data_excludes: Option<Vec<String>> = None;
+    let data_manifest_ok = if manifest.scopes.iter().any(|scope| scope == "data") {
+        match data_manifest.as_ref() {
+            Some(value)
+                if value.get("scope").and_then(Value::as_str) == Some("data")
+                    && value.get("source").and_then(Value::as_str) == Some("/DATA") =>
+            {
+                if let Some(data_entries) = value.get("entries").and_then(Value::as_array) {
+                    match value
+                        .get("excludes")
+                        .and_then(Value::as_array)
+                        .and_then(|values| {
+                            values.iter().map(Value::as_str).collect::<Option<Vec<_>>>()
+                        }) {
+                        Some(excludes) => {
+                            data_excludes =
+                                Some(excludes.into_iter().map(str::to_string).collect());
+                            let mut data_valid = !data_entries.is_empty();
+                            if data_entries.is_empty() {
+                                mismatches.push("manifest-data.json has no entries".to_string());
+                            }
+                            let mut expected_data_paths = HashSet::new();
+                            for expected_item in data_entries {
+                                let Some(entry_rel) =
+                                    expected_item.get("path").and_then(Value::as_str)
+                                else {
+                                    mismatches.push(
+                                        "manifest-data.json has an entry without a path".to_string(),
+                                    );
+                                    data_valid = false;
+                                    continue;
+                                };
+                                let rel_path = Path::new(entry_rel);
+                                let full_key = format!("data/{entry_rel}");
+                                if rel_path.is_absolute()
+                                    || rel_path
+                                        .components()
+                                        .any(|c| matches!(c, std::path::Component::ParentDir))
+                                    || !entry_rel.starts_with("DATA/")
+                                    || !expected_data_paths.insert(full_key.clone())
+                                {
+                                    mismatches.push(format!(
+                                        "manifest-data.json invalid path: {entry_rel}"
+                                    ));
+                                    data_valid = false;
+                                    continue;
+                                }
+                                match actual_digests.get(&full_key) {
+                                    Some((size, sha))
+                                        if Some(*size)
+                                            == expected_item.get("size").and_then(Value::as_u64)
+                                            && Some(sha.as_str())
+                                                == expected_item
+                                                    .get("sha256")
+                                                    .and_then(Value::as_str) => {}
+                                    _ => {
+                                        mismatches.push(format!(
+                                            "manifest-data.json digest mismatch: {entry_rel}"
+                                        ));
+                                        data_valid = false;
+                                    }
+                                }
+                            }
+                            let actual_data_paths: HashSet<String> = actual_digests
+                                .keys()
+                                .filter(|path| path.starts_with("data/DATA/"))
+                                .cloned()
+                                .collect();
+                            if actual_data_paths != expected_data_paths {
+                                for extra_or_missing in
+                                    actual_data_paths.symmetric_difference(&expected_data_paths)
+                                {
+                                    mismatches.push(format!(
+                                        "manifest-data.json entry mismatch: {extra_or_missing}"
+                                    ));
+                                }
+                                data_valid = false;
+                            }
+                            data_valid
+                        }
+                        None => {
+                            mismatches.push(
+                                "manifest-data.json has an invalid excludes list".to_string(),
+                            );
+                            false
+                        }
+                    }
+                } else {
+                    mismatches.push("manifest-data.json has invalid scope/source/entries".to_string());
+                    false
+                }
+            }
+            Some(_) => {
+                mismatches.push("manifest-data.json has invalid scope/source/entries".to_string());
+                false
+            }
+            None => {
+                mismatches.push("manifest-data.json is missing or invalid".to_string());
+                false
+            }
+        }
+    } else {
+        true
+    };
     if duplicate_entries {
         mismatches.push("duplicate archive entry".to_string());
     }
@@ -844,6 +991,12 @@ pub async fn verify(path: &Path) -> AppResult<Value> {
         mismatches.push(format!("unexpected archive entry: {extra}"));
     }
     checks["checksums"] = json!(mismatches.is_empty() && seen == expected.len());
+    checks["dataManifest"] = if manifest.scopes.iter().any(|scope| scope == "data") {
+        json!(data_manifest_ok)
+    } else {
+        Value::Null
+    };
+    checks["dataExcludes"] = json!(data_excludes.clone());
 
     // Database integrity check on the extracted snapshot.
     let mut db_ok = Value::Null;
@@ -1345,6 +1498,7 @@ pub async fn test_restore(archive: &Path) -> AppResult<Value> {
     // DATA scope is a distinct, helper-produced archive artifact. RAST's
     // unprivileged walker intentionally cannot claim completeness for /DATA.
     let mut data_ok = true;
+    let mut reported_data_excludes: Option<Vec<String>> = None;
     if manifest.scopes.iter().any(|s| s == "data") {
         match data_manifest.clone() {
             Some(ref value)
@@ -1356,7 +1510,27 @@ pub async fn test_restore(archive: &Path) -> AppResult<Value> {
                     .and_then(Value::as_array)
                     .cloned()
                     .unwrap_or_default();
+                let excludes = value
+                    .get("excludes")
+                    .and_then(Value::as_array)
+                    .and_then(|values| values.iter().map(Value::as_str).collect::<Option<Vec<_>>>())
+                    .map(|values| values.into_iter().map(str::to_string).collect::<Vec<_>>());
+                let excludes_valid = excludes.is_some();
+                let excludes = excludes.unwrap_or_default();
+                reported_data_excludes = Some(excludes.clone());
+                let excludes_note = if excludes_valid {
+                    if excludes.is_empty() {
+                        " (excludes: none)".to_string()
+                    } else {
+                        format!(" (excludes: {})", excludes.join(", "))
+                    }
+                } else {
+                    " (excludes: invalid or missing)".to_string()
+                };
                 let mut mismatches = Vec::new();
+                if !excludes_valid {
+                    mismatches.push("(invalid or missing excludes list)".to_string());
+                }
                 let mut expected_paths = HashSet::new();
                 for expected in &entries {
                     let Some(path) = expected.get("path").and_then(Value::as_str) else {
@@ -1390,33 +1564,19 @@ pub async fn test_restore(archive: &Path) -> AppResult<Value> {
                 if actual_data_paths != expected_paths {
                     mismatches.extend(actual_data_paths.difference(&expected_paths).cloned());
                 }
-                data_ok = !entries.is_empty() && mismatches.is_empty();
-                let excludes: Vec<String> = value
-                    .get("excludes")
-                    .and_then(Value::as_array)
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(Value::as_str)
-                            .map(str::to_string)
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let excludes_note = if excludes.is_empty() {
-                    String::new()
-                } else {
-                    format!(" (excludes: {})", excludes.join(", "))
-                };
+                data_ok = !entries.is_empty() && mismatches.is_empty() && excludes_valid;
                 steps.push(json!({
                     "id": "data",
                     "label": "/DATA archive contents and SHA-256",
                     "ok": data_ok,
+                    "excludes": excludes,
                     "detail": if data_ok {
                         format!(
                             "Verified {} privileged /DATA file entries{excludes_note}; restore remains a dry run",
                             entries.len()
                         )
                     } else {
-                        format!("/DATA entry mismatch: {}", mismatches.join(", "))
+                        format!("/DATA entry mismatch: {}{excludes_note}", mismatches.join(", "))
                     },
                 }));
             }
@@ -1570,6 +1730,7 @@ pub async fn test_restore(archive: &Path) -> AppResult<Value> {
             "userFiles": user_files,
             "userBytes": user_bytes,
             "system": system_summary,
+            "dataExcludes": reported_data_excludes,
         },
         "mismatches": mismatches,
         "warnings": warnings,
@@ -2133,6 +2294,15 @@ fn is_safe_restore_entry(entry_type: tar::EntryType) -> bool {
     entry_type.is_file() || entry_type.is_dir()
 }
 
+fn validate_data_restore_scope(scopes: &[String], staged: bool) -> AppResult<()> {
+    if !staged && scopes.iter().any(|scope| scope == "data") {
+        return Err(AppError::bad_request(
+            "live restore of /DATA is disabled; use an isolated staging root",
+        ));
+    }
+    Ok(())
+}
+
 fn validate_nested_restore_archive(archive: &Path) -> AppResult<()> {
     let file = File::open(archive)?;
     let decoder = GzDecoder::new(BufReader::new(file));
@@ -2195,6 +2365,12 @@ fn validate_outer_restore_archive(archive: &Path, staging_root: Option<&Path>) -
                 rel.display()
             )));
         }
+        if staging_root.is_none() && (rel == Path::new("data/DATA") || rel.starts_with("data/DATA"))
+        {
+            return Err(AppError::bad_request(
+                "live restore of /DATA is disabled; use an isolated staging root",
+            ));
+        }
         if let Some(restore_root) = staging_root {
             let mut parent = restore_root.to_path_buf();
             if let Some(parent_rel) = rel.parent() {
@@ -2246,6 +2422,16 @@ pub async fn restore_system_snapshot(
             "backup verification failed; full restore was not started: {verification}"
         )));
     }
+    let scopes: Vec<String> = verification
+        .get("manifest")
+        .and_then(|manifest| manifest.get("scopes"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect();
+    validate_data_restore_scope(&scopes, opts.staging_root.is_some())?;
     let restore_root = if let Some(staging_root) = opts.staging_root.as_deref() {
         if !staging_root.is_absolute() {
             return Err(AppError::bad_request(
@@ -2833,6 +3019,7 @@ pub fn scope_description(scope: &str) -> &'static str {
         "users" => "User home directories, shared folders and mail (file data)",
         "apps" => "Managed application definitions and encrypted environment variables",
         "system" => "Full server rollback snapshot (/etc, /var/www, /opt, /usr/local, /srv, /root, /home, crontabs, package & service lists)",
+        "data" => "Privileged /DATA snapshot with explicit manifest exclusions (staged restore only)",
         _ => "Unknown scope",
     }
 }
@@ -3133,11 +3320,22 @@ mod tests {
             normalize_scopes(&["db".into(), "DB".into(), " config ".into()]).unwrap(),
             vec!["db".to_string(), "config".to_string()]
         );
+        assert_eq!(
+            normalize_scopes(&["DATA".into(), "data".into()]).unwrap(),
+            vec!["data".to_string()]
+        );
         assert!(normalize_scopes(&["nope".into()]).is_err());
         assert_eq!(
             normalize_scopes(&[]).unwrap(),
             vec!["db".to_string(), "config".to_string()]
         );
+    }
+
+    #[test]
+    fn live_data_restore_requires_staging() {
+        assert!(validate_data_restore_scope(&["data".into()], false).is_err());
+        assert!(validate_data_restore_scope(&["data".into()], true).is_ok());
+        assert!(validate_data_restore_scope(&["system".into()], false).is_ok());
     }
 
     #[tokio::test]
@@ -3629,6 +3827,7 @@ mod tests {
             "format": 1,
             "scope": "data",
             "source": "/DATA",
+            "excludes": [],
             "entries": [{
                 "path": "DATA/AppData/alist/config.json",
                 "size": bad_payload.len(),
@@ -3669,7 +3868,18 @@ mod tests {
             ],
         );
 
-        assert_eq!(verify(&tampered).await.unwrap()["ok"], true);
+        let verify_report = verify(&tampered).await.unwrap();
+        assert_eq!(verify_report["ok"], false, "{verify_report}");
+        assert_eq!(verify_report["checks"]["dataManifest"], false);
+        assert!(
+            verify_report["mismatches"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|item| item.contains("DATA/AppData/alist/config.json")),
+            "{verify_report}"
+        );
         let dry_run = test_restore(&tampered).await.unwrap();
         assert_eq!(dry_run["ok"], false);
         let data_step = dry_run["steps"]
@@ -3742,9 +3952,14 @@ mod tests {
             encoder.finish().unwrap();
         }
 
-        assert_eq!(verify(&backup_archive).await.unwrap()["ok"], true);
+        let verify_report = verify(&backup_archive).await.unwrap();
+        assert_eq!(verify_report["ok"], true, "{verify_report}");
+        assert_eq!(verify_report["checks"]["dataManifest"], true);
+        assert_eq!(verify_report["checks"]["dataExcludes"], json!(excludes));
+
         let dry_run = test_restore(&backup_archive).await.unwrap();
         assert_eq!(dry_run["ok"], true, "{dry_run}");
+        assert_eq!(dry_run["summary"]["dataExcludes"], json!(excludes));
         let data_step = dry_run["steps"]
             .as_array()
             .unwrap()
@@ -3752,8 +3967,163 @@ mod tests {
             .find(|step| step["id"] == "data")
             .unwrap();
         assert_eq!(data_step["ok"], true);
+        assert_eq!(data_step["excludes"], json!(excludes));
         let detail = data_step["detail"].as_str().unwrap();
         assert!(detail.contains("excludes: Media, *.iso"), "{detail}");
+    }
+
+    #[tokio::test]
+    async fn data_manifest_requires_explicit_excludes_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let payload = b"data-payload";
+        let missing_excludes_manifest = serde_json::to_vec(&json!({
+            "format": 1,
+            "scope": "data",
+            "source": "/DATA",
+            "entries": [{
+                "path": "DATA/AppData/alist/config.json",
+                "size": payload.len(),
+                "sha256": sha256_bytes(payload),
+            }]
+        }))
+        .unwrap();
+
+        let helper_archive = dir.path().join("helper-missing-excludes.tar.gz");
+        write_restore_fixture(
+            &helper_archive,
+            &[
+                (
+                    "manifest-data.json",
+                    &missing_excludes_manifest,
+                    tar::EntryType::Regular,
+                ),
+                (
+                    "DATA/AppData/alist/config.json",
+                    payload,
+                    tar::EntryType::Regular,
+                ),
+            ],
+        );
+        let imported_archive = dir.path().join("imported-outer.tar.gz");
+        {
+            let file = File::create(&imported_archive).unwrap();
+            let mut builder = tar::Builder::new(GzEncoder::new(file, Compression::fast()));
+            let mut entries = Vec::new();
+            let err = import_data_archive(&mut builder, &mut entries, &helper_archive, 1)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("excludes"), "{err}");
+        }
+
+        let outer_manifest = serde_json::to_vec(&Manifest {
+            format: BACKUP_FORMAT,
+            app: crate::NAME.to_string(),
+            app_version: crate::VERSION.to_string(),
+            schema_version: db::embedded_schema_version(),
+            created_at: 1,
+            hostname: "fixture".into(),
+            scopes: vec!["data".into()],
+            note: String::new(),
+            entries: vec![
+                fixture_manifest_entry("manifest-data.json", &missing_excludes_manifest),
+                fixture_manifest_entry("data/DATA/AppData/alist/config.json", payload),
+            ],
+        })
+        .unwrap();
+        let outer_archive = dir.path().join("outer-missing-excludes.tar.gz");
+        write_restore_fixture(
+            &outer_archive,
+            &[
+                (
+                    "manifest-data.json",
+                    &missing_excludes_manifest,
+                    tar::EntryType::Regular,
+                ),
+                (
+                    "data/DATA/AppData/alist/config.json",
+                    payload,
+                    tar::EntryType::Regular,
+                ),
+                ("manifest.json", &outer_manifest, tar::EntryType::Regular),
+            ],
+        );
+
+        let verify_report = verify(&outer_archive).await.unwrap();
+        assert_eq!(verify_report["ok"], false, "{verify_report}");
+        assert_eq!(verify_report["checks"]["dataManifest"], false);
+
+        let dry_run = test_restore(&outer_archive).await.unwrap();
+        assert_eq!(dry_run["ok"], false, "{dry_run}");
+        let data_step = dry_run["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|step| step["id"] == "data")
+            .unwrap();
+        assert_eq!(data_step["ok"], false);
+        assert!(
+            data_step["detail"].as_str().unwrap().contains("excludes"),
+            "{data_step}"
+        );
+    }
+
+    #[test]
+    fn live_data_restore_rejects_outer_data_entries_without_staging() {
+        let dir = tempfile::tempdir().unwrap();
+        let staging = dir.path().join("staging");
+        std::fs::create_dir_all(&staging).unwrap();
+        let payload = b"staged-only";
+        let manifest_data = serde_json::to_vec(&json!({
+            "format": 1,
+            "scope": "data",
+            "source": "/DATA",
+            "excludes": [],
+            "entries": [{
+                "path": "DATA/AppData/alist/config.json",
+                "size": payload.len(),
+                "sha256": sha256_bytes(payload),
+            }]
+        }))
+        .unwrap();
+        let outer_manifest = serde_json::to_vec(&Manifest {
+            format: BACKUP_FORMAT,
+            app: crate::NAME.to_string(),
+            app_version: crate::VERSION.to_string(),
+            schema_version: db::embedded_schema_version(),
+            created_at: 1,
+            hostname: "fixture".into(),
+            scopes: vec!["data".into()],
+            note: String::new(),
+            entries: vec![
+                fixture_manifest_entry("manifest-data.json", &manifest_data),
+                fixture_manifest_entry("data/DATA/AppData/alist/config.json", payload),
+            ],
+        })
+        .unwrap();
+        let archive = dir.path().join("data-outer.tar.gz");
+        write_restore_fixture(
+            &archive,
+            &[
+                (
+                    "manifest-data.json",
+                    &manifest_data,
+                    tar::EntryType::Regular,
+                ),
+                (
+                    "data/DATA/AppData/alist/config.json",
+                    payload,
+                    tar::EntryType::Regular,
+                ),
+                ("manifest.json", &outer_manifest, tar::EntryType::Regular),
+            ],
+        );
+
+        let err = validate_outer_restore_archive(&archive, None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("live restore of /DATA is disabled"), "{err}");
+        assert!(validate_outer_restore_archive(&archive, Some(&staging)).is_ok());
+        assert_ne!(scope_description("data"), "Unknown scope");
     }
 
     #[tokio::test]

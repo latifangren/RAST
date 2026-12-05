@@ -8,7 +8,9 @@ import http.client
 import json
 import os
 import pathlib
+import pwd
 import re
+import stat
 import shutil
 import socket
 import sqlite3
@@ -27,6 +29,24 @@ CONFIG_PATH = pathlib.Path('/etc/rast/rast.toml')
 WORKER_SOCKET = '/run/rast/worker.sock'
 BASE_HOST = '192.168.100.40'
 BASE_PORT = 8720
+PHASE6_BACKUP_DIR = pathlib.Path('/mnt/hdd2_HDD-1/backups/rast')
+PHASE6_RECOVERY_EVIDENCE_DIR = pathlib.Path('/mnt/hdd2_HDD-1/backups/rast-phase6-20261206')
+PHASE6_DROPIN_PATHS = {
+    'rast.service': pathlib.Path('/etc/systemd/system/rast.service.d/phase6-backup.conf'),
+    'rast-storage-helper.service': pathlib.Path(
+        '/etc/systemd/system/rast-storage-helper.service.d/phase6-backup.conf'
+    ),
+}
+PHASE6_DATA_EXCLUDES = (
+    'AppData/obsidian/config/.XDG/.obsidian-cli.sock',
+    'AppData/obsidian/config/.XDG/wayland-1',
+    'AppData/pycharm/config/.XDG/wayland-0',
+    'AppData/pycharm/config/.XDG/wayland-1',
+    'AppData/big-bear-seerr/config/logs/.machinelogs.json',
+    'AppData/big-bear-seerr/config/logs/seerr.log',
+    'AppData/obsidian/config/.XDG/selkies-cups/bin/daemon',
+    'AppData/obsidian/config/.XDG/selkies-cups/bin/filter',
+)
 
 MONITORED_UNITS = (
     'casaos.service',
@@ -350,6 +370,7 @@ def normalize_and_compare_web_mountinfo(
     read_write_paths=DEFAULT_READ_WRITE_PATHS,
     unit_sandbox=None,
     rast_uid=None,
+    allow_new_readwrite_paths=(),
 ):
     """Compare web service mountinfo strictly, allowing only verified systemd restart artifacts."""
     sandbox = unit_sandbox or {}
@@ -407,7 +428,29 @@ def normalize_and_compare_web_mountinfo(
             continue
 
         if not b_list:
-            violations.append({'kind': 'mount_added', 'mount_point': path, 'count': len(a_list)})
+            permitted = set(allow_new_readwrite_paths)
+            host_ancestors = [
+                rec for rec in host_after_recs
+                if path == rec['mount_point'] or path.startswith(rec['mount_point'].rstrip('/') + '/')
+            ]
+            host_parent = max(host_ancestors, key=lambda rec: len(rec['mount_point']), default=None)
+            if (
+                path in permitted
+                and path in set(read_write_paths)
+                and sandbox_strict
+                and len(a_list) == 1
+                and host_parent is not None
+                and a_list[0]['maj_min'] == host_parent['maj_min']
+                and a_list[0]['fs_type'] == host_parent['fs_type']
+                and a_list[0]['mount_source'] == host_parent['mount_source']
+                and 'rw' in a_list[0]['mount_options']
+            ):
+                allowed_artifacts.append({
+                    'kind': 'systemd_readwrite_path_added',
+                    'mount_point': path,
+                })
+            else:
+                violations.append({'kind': 'mount_added', 'mount_point': path, 'count': len(a_list)})
             continue
 
         if len(b_list) != len(a_list):
@@ -988,7 +1031,9 @@ def sqlite_consistent_backup(dest_path):
     os.chmod(dest_path, 0o600)
 
 
-def compare_snapshots(before, after, *, mode, expected_candidate_sha=None, expected_shortcuts=0):
+def compare_snapshots(
+    before, after, *, mode, expected_candidate_sha=None, expected_shortcuts=0, preserve_shortcuts=False
+):
     restarted = set(RAST_UNITS)
     checks = {}
     checks['containers'] = before['containers'] == after['containers']
@@ -1021,6 +1066,7 @@ def compare_snapshots(before, after, *, mode, expected_candidate_sha=None, expec
         read_write_paths=tuple(after.get('unit_sandbox', {}).get('ReadWritePathsList', DEFAULT_READ_WRITE_PATHS)),
         unit_sandbox=after.get('unit_sandbox'),
         rast_uid=rast_uid,
+        allow_new_readwrite_paths=(str(PHASE6_BACKUP_DIR),) if preserve_shortcuts else (),
     )
     checks['web_mountinfo_normalized_equal'] = web_mount_check['passed']
 
@@ -1031,12 +1077,16 @@ def compare_snapshots(before, after, *, mode, expected_candidate_sha=None, expec
         expected_live_sha = before['hashes'][str(LIVE_BIN)]
     elif mode == 'deploy':
         checks['migrations'] = (
-            before['migrations'] + [{'version': 42, 'success': 1}] == after['migrations']
+            expected_deploy_migrations(before['migrations']) == after['migrations']
         )
         b_tables = {k: v for k, v in before['tables'].items() if k != 'app_shortcuts'}
         a_tables = {k: v for k, v in after['tables'].items() if k != 'app_shortcuts'}
         checks['tables_except_shortcuts_equal'] = b_tables == a_tables
         checks['app_shortcuts_count_matches'] = len(after['tables'].get('app_shortcuts', [])) == expected_shortcuts
+        if preserve_shortcuts:
+            checks['app_shortcuts_preserved'] = (
+                before['tables'].get('app_shortcuts', []) == after['tables'].get('app_shortcuts', [])
+            )
         b_hashes = {k: v for k, v in before['hashes'].items() if k != str(LIVE_BIN)}
         a_hashes = {k: v for k, v in after['hashes'].items() if k != str(LIVE_BIN)}
         checks['hashes_except_live_rast_equal'] = b_hashes == a_hashes
@@ -1096,6 +1146,9 @@ def perform_rollback(evidence_dir, binary_backup_path, reason, recorder=None):
     os.chmod(DB_PATH, meta['mode'])
 
     atomic_replace_binary(backup_bin)
+    if backup_meta.get('profile') == 'phase6':
+        restore_phase6_configuration(edir, backup_meta)
+        run_cmd('systemctl', 'daemon-reload')
     run_cmd('systemctl', 'start', 'rast-worker.service', 'rast-storage-helper.service', 'rast.service')
 
     health = wait_for_healthz(timeout_s=20.0)
@@ -1123,7 +1176,12 @@ def perform_rollback(evidence_dir, binary_backup_path, reason, recorder=None):
         raise HarnessError('rollback helper did not reject nobody')
 
     schema = read_schema_state()
-    if schema['version'] != 41 or schema['app_shortcuts'] or schema['quick_check'] != 'ok':
+    baseline_schema = backup_meta.get('baseline_schema') or {
+        'version': before['migrations'][-1]['version'],
+        'app_shortcuts': 'app_shortcuts' in before['tables'],
+        'quick_check': 'ok',
+    }
+    if schema != baseline_schema:
         raise HarnessError(f'unexpected schema state after rollback: {schema!r}')
     if file_sha256(CONFIG_PATH) != before['hashes'][str(CONFIG_PATH)]:
         raise HarnessError('config hash mismatch after rollback')
@@ -1153,7 +1211,190 @@ def perform_rollback(evidence_dir, binary_backup_path, reason, recorder=None):
     return result
 
 
-def deploy_binary(evidence_dir, candidate_path, binary_backup_path, expected_head=None):
+def validate_predeploy_schema(schema):
+    """Accept both the original 41->42 deployment and a schema-42 redeploy."""
+    if schema.get('quick_check') != 'ok' or schema.get('version') not in (41, 42):
+        return False
+    return schema.get('app_shortcuts') is (schema['version'] == 42)
+
+
+def validate_deploy_profile_schema(schema, phase6=False):
+    return validate_predeploy_schema(schema) and (not phase6 or schema['version'] == 42)
+
+
+def http_timeout_for_path(path):
+    return 300 if path.endswith('/readiness') or path.endswith('/removal-readiness') else 30
+
+
+def expected_deploy_migrations(migrations):
+    if not migrations:
+        raise HarnessError('baseline migrations are empty')
+    version = migrations[-1].get('version')
+    if version == 41:
+        return migrations + [{'version': 42, 'success': 1}]
+    if version == 42:
+        return migrations
+    raise HarnessError(f'unsupported baseline migration version: {version!r}')
+
+
+def _stat_metadata(path):
+    st = pathlib.Path(path).lstat()
+    if not stat.S_ISREG(st.st_mode):
+        raise HarnessError(f'expected regular file: {path}')
+    return {
+        'uid': st.st_uid,
+        'gid': st.st_gid,
+        'mode': st.st_mode & 0o7777,
+        'mtime_ns': st.st_mtime_ns,
+        'atime_ns': st.st_atime_ns,
+    }
+
+
+def capture_phase6_dropins(evidence_dir):
+    backup_dir = pathlib.Path(evidence_dir) / 'systemd-dropins'
+    backup_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(backup_dir, 0o700)
+    entries = []
+    for unit, path in PHASE6_DROPIN_PATHS.items():
+        parent = path.parent
+        parent_state = []
+        cursor = parent
+        missing = []
+        while not cursor.exists():
+            missing.append(cursor)
+            cursor = cursor.parent
+        for missing_dir in reversed(missing):
+            parent_state.append({'path': str(missing_dir), 'existed': False})
+        if path.is_symlink():
+            raise HarnessError(f'unsupported symlink drop-in: {path}')
+        exists = path.exists()
+        item = {
+            'unit': unit,
+            'path': str(path),
+            'exists': exists,
+            'metadata': _stat_metadata(path) if exists else None,
+            'created_directories': parent_state,
+            'backup_copy': None,
+        }
+        if exists:
+            backup_copy = backup_dir / f'{unit}.phase6-backup.conf.original'
+            shutil.copy2(path, backup_copy)
+            os.chown(backup_copy, 0, 0)
+            os.chmod(backup_copy, 0o600)
+            item['backup_copy'] = str(backup_copy)
+        entries.append(item)
+    return entries
+
+
+def prepare_phase6_backup_dir():
+    backup_dir = PHASE6_BACKUP_DIR
+    if backup_dir.is_symlink() or backup_dir.parent.is_symlink():
+        raise HarnessError(f'Phase 6 backup directory must not be a symlink: {backup_dir}')
+    backup_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if not backup_dir.is_dir():
+        raise HarnessError(f'Phase 6 backup path is not a directory: {backup_dir}')
+    try:
+        rast = pwd.getpwnam('rast')
+        data_dev = pathlib.Path('/DATA').stat().st_dev
+    except (KeyError, OSError) as exc:
+        raise HarnessError(f'cannot validate Phase 6 backup ownership or /DATA device: {exc}') from exc
+    if backup_dir.stat().st_dev == data_dev:
+        raise HarnessError('Phase 6 backup directory must be on a different device from /DATA')
+    os.chown(backup_dir, rast.pw_uid, rast.pw_gid)
+    os.chmod(backup_dir, 0o700)
+    st = backup_dir.stat()
+    if st.st_uid != rast.pw_uid or st.st_gid != rast.pw_gid or stat.S_IMODE(st.st_mode) != 0o700:
+        raise HarnessError('Phase 6 backup directory owner/mode verification failed')
+    return {'path': str(backup_dir), 'uid': st.st_uid, 'gid': st.st_gid, 'mode': st.st_mode & 0o7777, 'dev': st.st_dev}
+
+
+def apply_phase6_dropins():
+    backup_csv = ','.join(PHASE6_DATA_EXCLUDES)
+    for unit, path in PHASE6_DROPIN_PATHS.items():
+        path.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+        lines = [
+            '[Service]',
+            f'Environment=RAST_BACKUP_DIR={PHASE6_BACKUP_DIR}',
+            f'Environment=RAST_BACKUP_DATA_EXCLUDES={backup_csv}',
+        ]
+        if unit == 'rast-storage-helper.service':
+            lines.append(f'Environment=RAST_RECOVERY_EVIDENCE_DIR={PHASE6_RECOVERY_EVIDENCE_DIR}')
+        lines.append(f'ReadWritePaths={PHASE6_BACKUP_DIR}')
+        path.write_text('\n'.join(lines) + '\n')
+        os.chmod(path, 0o644)
+        os.chown(path, 0, 0)
+
+
+def restore_phase6_configuration(evidence_dir, backup_meta):
+    phase6 = backup_meta.get('phase6') or {}
+    config_metadata = phase6.get('config_metadata')
+    if config_metadata:
+        config_backup = pathlib.Path(evidence_dir) / 'rast.toml'
+        shutil.copy2(config_backup, CONFIG_PATH)
+        os.chown(CONFIG_PATH, config_metadata['uid'], config_metadata['gid'])
+        os.chmod(CONFIG_PATH, config_metadata['mode'])
+        os.utime(
+            CONFIG_PATH,
+            ns=(config_metadata['atime_ns'], config_metadata['mtime_ns']),
+        )
+
+    for item in phase6.get('dropins', []):
+        path = pathlib.Path(item['path'])
+        if path.exists() or path.is_symlink():
+            path.unlink()
+        if item['exists']:
+            source = pathlib.Path(item['backup_copy'])
+            path.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+            shutil.copy2(source, path)
+            metadata = item['metadata']
+            os.chown(path, metadata['uid'], metadata['gid'])
+            os.chmod(path, metadata['mode'])
+            os.utime(path, ns=(metadata['atime_ns'], metadata['mtime_ns']))
+        for directory in reversed(item.get('created_directories', [])):
+            if not directory['existed']:
+                try:
+                    pathlib.Path(directory['path']).rmdir()
+                except OSError:
+                    pass
+
+
+def _phase6_from_backup(evidence_dir):
+    backup_path = pathlib.Path(evidence_dir) / 'backup.json'
+    if not backup_path.exists():
+        return False
+    return json.loads(backup_path.read_text()).get('profile') == 'phase6'
+
+
+def _safe_readiness_summary(payload):
+    gates = payload.get('gates') if isinstance(payload, dict) else None
+    if not isinstance(gates, list):
+        raise HarnessError('removal-readiness response omitted gates')
+    wanted = ('backup-verified', 'rollback-available')
+    summary = []
+    for gate_id in wanted:
+        matches = [g for g in gates if isinstance(g, dict) and g.get('id') == gate_id]
+        if len(matches) != 1:
+            raise HarnessError(f'removal-readiness response has invalid {gate_id} gate count')
+        summary.append({'id': gate_id, 'satisfied': matches[0].get('satisfied') is True})
+    return {'ready': payload.get('ready') is True, 'gates': summary}
+
+
+def run_removal_readiness_check(http_json, recorder):
+    payload, _ = http_json('GET', '/api/admin/storage/casaos/removal-readiness', expected=200)
+    summary = _safe_readiness_summary(payload)
+    recorder.save_json('removal-readiness.json', summary)
+    if any(gate['satisfied'] is not True for gate in summary['gates']):
+        raise HarnessError('removal-readiness recovery gates are not satisfied')
+    return summary
+
+
+def handle_verification_failure(evidence_dir, binary_backup_path, stage, failed_name, exc, recorder, rollback_fn=None):
+    recorder.write_failure(stage, failed_name, exc)
+    rollback = rollback_fn or perform_rollback
+    rollback(evidence_dir, binary_backup_path, f'verification gate failed at {stage}/{failed_name}', recorder)
+
+
+def deploy_binary(evidence_dir, candidate_path, binary_backup_path, expected_head=None, *, phase6=False):
     edir = pathlib.Path(evidence_dir)
     recorder = SubcheckRecorder(edir)
     backup_bin = pathlib.Path(binary_backup_path)
@@ -1178,14 +1419,15 @@ def deploy_binary(evidence_dir, candidate_path, binary_backup_path, expected_hea
         if backup_bin.exists() or (edir / 'rast.db').exists():
             raise HarnessError('backup destination already exists')
         schema = read_schema_state()
-        if schema != {'version': 41, 'app_shortcuts': False, 'quick_check': 'ok'}:
+        if not validate_deploy_profile_schema(schema, phase6=phase6):
             raise HarnessError(f'unexpected pre-deploy schema state: {schema!r}')
         return {'live_sha256': live_sha, 'schema': schema}
 
     try:
-        recorder.run_check('deploy_preflight', 'deploy', _preflight)
+        preflight = recorder.run_check('deploy_preflight', 'deploy', _preflight)
 
         def _backup():
+            config_metadata = _stat_metadata(CONFIG_PATH) if phase6 else None
             shutil.copy2(LIVE_BIN, backup_bin)
             shutil.copy2(CONFIG_PATH, edir / 'rast.toml')
             os.chmod(edir / 'rast.toml', 0o600)
@@ -1204,10 +1446,24 @@ def deploy_binary(evidence_dir, candidate_path, binary_backup_path, expected_hea
             }
             if meta['binary_sha256'] != before['hashes'][str(LIVE_BIN)]:
                 raise HarnessError('binary backup verification failed')
+            meta['baseline_schema'] = preflight['schema']
+            meta['profile'] = 'phase6' if phase6 else 'default'
+            if phase6:
+                meta['phase6'] = {
+                    'config_metadata': _stat_metadata(CONFIG_PATH),
+                    'dropins': capture_phase6_dropins(edir),
+                }
             recorder.save_json('backup.json', meta)
             return meta
 
         backup_meta = recorder.run_check('backup_binary_db_config', 'deploy', _backup)
+        if phase6:
+            def _configure_phase6():
+                directory = prepare_phase6_backup_dir()
+                apply_phase6_dropins()
+                run_cmd('systemctl', 'daemon-reload')
+                return {'backup_directory': directory, 'dropins': list(PHASE6_DROPIN_PATHS)}
+            recorder.run_check('phase6_backup_configuration', 'deploy', _configure_phase6)
 
         def _quiescent_swap():
             established = run_cmd(
@@ -1257,7 +1513,13 @@ def deploy_binary(evidence_dir, candidate_path, binary_backup_path, expected_hea
         raise
 
 
-def verify_live(evidence_dir, binary_backup_path, *, creds):
+def verify_live(evidence_dir, binary_backup_path, *, creds=None, credential_reader=None):
+    if creds is None:
+        if credential_reader is None:
+            raise HarnessError('verify_live requires creds or credential_reader')
+        creds = dict(credential_reader())
+    else:
+        creds = dict(creds)
     edir = pathlib.Path(evidence_dir)
     recorder = SubcheckRecorder(edir)
     if creds.get('password'):
@@ -1265,6 +1527,7 @@ def verify_live(evidence_dir, binary_backup_path, *, creds):
     before = json.loads((edir / 'before.json').read_text())
     deployment = json.loads((edir / 'deployment.json').read_text())
     candidate_sha = deployment['sha256']
+    phase6 = _phase6_from_backup(edir)
     requests_log = []
     session_cookie = None
     csrf_token = None
@@ -1278,7 +1541,8 @@ def verify_live(evidence_dir, binary_backup_path, *, creds):
             headers['X-CSRF-Token'] = csrf_token
         if body is not None:
             headers['Content-Type'] = 'application/json'
-        conn = http.client.HTTPConnection(BASE_HOST, BASE_PORT, timeout=30)
+        timeout = http_timeout_for_path(path)
+        conn = http.client.HTTPConnection(BASE_HOST, BASE_PORT, timeout=timeout)
         try:
             conn.request(method, path, body=json.dumps(body) if body is not None else None, headers=headers)
             resp = conn.getresponse()
@@ -1356,6 +1620,12 @@ def verify_live(evidence_dir, binary_backup_path, *, creds):
             return summary
 
         recorder.run_check('coexistence_after_restarts', stage, _coexistence_after)
+        if phase6:
+            stage = 'removal-readiness'
+            recorder.run_check(
+                'phase6_removal_readiness', stage,
+                lambda: run_removal_readiness_check(http_json, recorder),
+            )
 
         stage = 'h5-live'
         h5_results = {}
@@ -1437,8 +1707,19 @@ def verify_live(evidence_dir, binary_backup_path, *, creds):
 
             recorder.run_check(f'probe_url_{item["containerRef"]}', stage, _probe_url)
 
-        stage = 'shortcut-register'
+        stage = 'shortcut-preservation' if phase6 else 'shortcut-register'
         def _register_shortcuts():
+            if phase6:
+                listing, _ = http_json('GET', '/api/admin/app-shortcuts', expected=200)
+                baseline = before['tables'].get('app_shortcuts', [])
+                items = listing.get('items', [])
+                if len(baseline) != 2 or len(items) != 2:
+                    raise HarnessError('Phase 6 requires exactly the existing two shortcuts')
+                baseline_ids = {row['id'] for row in baseline}
+                if {row.get('id') for row in items} != baseline_ids:
+                    raise HarnessError('Phase 6 shortcut identities changed')
+                recorder.save_json('shortcuts.json', listing)
+                return {'count': 2, 'urls': [row.get('url') for row in items]}
             existing, _ = http_json('GET', '/api/admin/app-shortcuts', expected=200)
             if existing.get('items') != []:
                 raise HarnessError(f'expected empty shortcuts before registration, got {len(existing.get("items", []))}')
@@ -1463,7 +1744,11 @@ def verify_live(evidence_dir, binary_backup_path, *, creds):
             recorder.save_json('shortcuts.json', listing)
             return {'count': len(items), 'urls': [i['url'] for i in created]}
 
-        recorder.run_check('register_and_list_shortcuts', stage, _register_shortcuts)
+        recorder.run_check(
+            'preserve_existing_shortcuts' if phase6 else 'register_and_list_shortcuts',
+            stage,
+            _register_shortcuts,
+        )
 
         session_cookie = None
         csrf_token = None
@@ -1476,7 +1761,8 @@ def verify_live(evidence_dir, binary_backup_path, *, creds):
                 after_snap,
                 mode='deploy',
                 expected_candidate_sha=candidate_sha,
-                expected_shortcuts=len(targets),
+                expected_shortcuts=2 if phase6 else len(targets),
+                preserve_shortcuts=phase6,
             )
             recorder.save_json('h6-comparison.json', comp)
             if not comp['passed']:
@@ -1501,8 +1787,7 @@ def verify_live(evidence_dir, binary_backup_path, *, creds):
         session_cookie = None
         csrf_token = None
         failed_name = recorder.entries[-1]['name'] if recorder.entries else stage
-        recorder.write_failure(stage, failed_name, exc)
-        perform_rollback(edir, binary_backup_path, f'verification gate failed at {stage}/{failed_name}', recorder)
+        handle_verification_failure(edir, binary_backup_path, stage, failed_name, exc, recorder)
         raise
 
 
@@ -1636,6 +1921,7 @@ def main(argv=None):
     p_dep.add_argument('--candidate', required=True)
     p_dep.add_argument('--binary-backup', required=True)
     p_dep.add_argument('--expected-head')
+    p_dep.add_argument('--phase6', action='store_true', help='schema-42 redeploy with verified recovery gates')
 
     p_ver = sub.add_parser('verify')
     p_ver.add_argument('--evidence-dir', required=True)
@@ -1665,7 +1951,7 @@ def main(argv=None):
             'casaos_fatal': snap['casaos_journal']['fatal_count'],
         }, indent=2))
     elif args.cmd == 'deploy':
-        res = deploy_binary(args.evidence_dir, args.candidate, args.binary_backup, args.expected_head)
+        res = deploy_binary(args.evidence_dir, args.candidate, args.binary_backup, args.expected_head, phase6=args.phase6)
         print(json.dumps(res, indent=2))
     elif args.cmd == 'verify':
         creds = json.loads(sys.stdin.readline())

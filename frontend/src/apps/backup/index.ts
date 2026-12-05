@@ -145,6 +145,11 @@ const SCOPES: Array<{ id: string; label: string; description: string }> = [
     label: "Full server (OS rollback)",
     description: "Entire server rollback snapshot (/etc, /var/www, /opt, /usr/local, /srv, /root, /home, crontabs, package & service lists, auto-detected PostgreSQL/MySQL/MongoDB/Redis dumps, and Docker named volumes).",
   },
+  {
+    id: "data",
+    label: "/DATA files",
+    description: "Privileged snapshot of files under /DATA, with configured exclusions listed in the backup manifest and restore report.",
+  },
 ];
 
 const MAX_FREE_RETENTION_DAYS = 7;
@@ -1327,7 +1332,7 @@ class BackupCenterApp {
       "button",
       { class: "btn btn-ghost btn-xs", type: "button", style: "margin-bottom:6px;align-self:flex-start;" },
       iconSvg("shield", 13),
-      document.createTextNode("Full Disaster Recovery (select all 5 scopes)"),
+      document.createTextNode("Full Disaster Recovery (select all 6 scopes)"),
     );
     fullDrBtn.addEventListener("click", () => {
       for (const entry of createChecks) {
@@ -1556,7 +1561,7 @@ class BackupCenterApp {
             "button",
             { class: "btn btn-ghost btn-xs", type: "button", style: "margin-bottom:6px;align-self:flex-start;" },
             iconSvg("shield", 13),
-            document.createTextNode("Select Full Disaster Recovery (all 5 scopes)"),
+            document.createTextNode("Select Full Disaster Recovery (all 6 scopes)"),
           );
           allBtn.addEventListener("click", () => {
             for (const entry of scopeChecks) entry.checkbox.checked = true;
