@@ -13,6 +13,68 @@ keseluruhan **gagal**: konflik port tidak ditolak dan impor metadata layout
 native CasaOS mengembalikan 404. Handover lifecycle nyata, autostart saat boot,
 dan penghapusan CasaOS tetap belum terbukti.
 
+## Deployment live dan verifikasi H5/shortcut pada 6 Desember 2026
+
+**Build `dev-rastplus` pada `2a0e8e3ac4345cde65a8eea31083461754883610` berhasil
+di-deploy ke host live dengan 24/24 sub-check dan 16/16 pemeriksaan akhir H6
+lulus.** Seluruh layanan RAST menjalankan biner baru, skema database naik ke
+**v42** dengan tabel `app_shortcuts`, gate H5 `anaconda3` berbalik dari `400` ke
+**HTTP 200**, dan shortcut WebUI untuk `alist` serta `dockhand` terdaftar dan
+terverifikasi merespons. Hasil ini memvalidasi binary deployment dan API
+read-only/shortcut; Phase 6 dan Phase 7 belum dimulai dan ini bukan izin
+cutover.
+
+### Baseline, build, backup, dan penggantian biner
+
+Seluruh bukti berada di `/var/backups/rast-deploy-20261206T014900+0700/` (mode
+`0700`, milik `root:root`). Tidak ada password, cookie, token CSRF, body login,
+Compose mentah, atau nilai environment app yang ditulis ke repo maupun file
+bukti.
+
+| Tahap | Hasil dan sumber bukti lokal |
+|---|---|
+| Baseline fresh & quiescence | `before.json`, **01:55:58 WIB**: `0` koneksi established ke `:8720`, skema **v41**, `10` container total (`7` running), CasaOS PID **1331** (`NRestarts=0`, `0` marker fatal), web PID **248405**, worker PID **248403**, helper PID **248404**, biner live SHA-256 `f6564494a86f72c8db42b77bef9349a276a9e0d7a85ccb9e3c46d6db369a689d`. |
+| Build release serial | VM staging mati (tidak ada proses QEMU). `npm --prefix frontend run build` lolos dalam **3,42s**; `cargo build --release --locked -j 1` lolos dalam **3m 53s**. Biner baru berukuran **21.711.768 byte**, SHA-256 `711b75ba5a69504cf43f2a413d4b4dabb3401a0c7c2396bf24635ff393c600a5`. Sumber: `build.json`. |
+| Replay offline | Probe ditautkan dengan `-C panic=abort` ke `target/release/librast.rlib`. `prepare_adoption` meluluskan `anaconda3`, `prowlarr`, `gopeed`, dan `multica`, serta menolak `alist` dan `big-bear-dockhand` (`approve_overrides=true`). Sumber: `rast-deploy-20261206-r2-replay.log`. |
+| Backup pra-penggantian | Biner lama disalin ke `/usr/local/bin/rast.4905e55-backup-20261206-r2` (backup `/usr/local/bin/rast.v0.11.0-orig` tetap utuh). `/etc/rast/rast.toml` dan `/var/lib/rast/rast.db` (via SQLite backup API, lalu diperbarui setelah web berhenti) disimpan dalam `rast.toml` dan `rast.db` (`backup.json`). |
+| Penggantian & migrasi web | Stop/start `rast.service` pada **01:56:12-01:56:13 WIB** (`deployment.json`). PID baru **299835**, `/healthz` **HTTP 200** pada percobaan ke-2 (**254,16 ms**), hash `/proc/299835/exe` cocok dengan kandidat, skema naik **v41 -> v42**, tabel `app_shortcuts` tercipta, `PRAGMA quick_check=ok`. |
+
+### Restart terpisah, handshake, H5 live, dan app shortcuts
+
+| Gate | Hasil terverifikasi |
+|---|---|
+| Login & koeksistensi awal | Login fresh **HTTP 200** (hanya di memori); `GET /api/admin/storage/casaos` **HTTP 200**, `dockerAvailable=true`, `dockerReason="docker worker is reachable"`, `detected=true`, `appdataReadable=true` (`coexistence-initial.json`). |
+| Restart `rast-worker.service` | PID **248403 -> 301907**, aktif dalam **2** polling (**172,28 ms** setelah artefak transien hash exe pada polling ke-1), `op=version` atas nama `rast` **ok=true** (`protocolVersion=1`, `rastVersion=0.11.0`, Docker `29.10.1`). Sumber: `worker-restart.json`. |
+| Restart `rast-storage-helper.service` | PID **248404 -> 301948**, aktif dalam **2** polling (**173,59 ms**). `rast storage status` sebagai `root` **exit 0** (`on`) dan sebagai `rast` **exit 0** (`on`); caller `nobody` ditolak **exit 3** (`off`). Sumber: `helper-restart.json`. |
+| Koeksistensi pasca-restart | `GET /api/admin/storage/casaos` tetap **HTTP 200** dengan `dockerAvailable=true` (`coexistence-after-restarts.json`). |
+| H5 live (`GET /api/admin/storage/casaos/apps/{app}`) | `anaconda3` **HTTP 200** (1 service, `/var/lib/casaos/apps/anaconda3/docker-compose.yml`); `prowlarr` **HTTP 200** (1 service); `gopeed` **HTTP 200** (1 service); `multica` **HTTP 200** (3 service); `alist` **HTTP 400** (ditolak sesuai desain); `big-bear-dockhand` **HTTP 400** (ditolak sesuai desain). Sumber: `h5-live-results.json`. |
+| Penemuan port & verifikasi URL | `docker inspect` membaca publikasi live `alist` `5244/tcp -> 5244` dan `dockhand` `3000/tcp -> 3003` (`shortcut-port-evidence.json`). `GET http://192.168.100.40:5244/` mengembalikan **HTTP 200** (`text/html`, **3.905** byte); `GET http://192.168.100.40:3003/` mengembalikan **HTTP 200** (`text/html`, **940** byte). Sumber: `url-alist.json`, `url-dockhand.json`. |
+| Registrasi & daftar shortcut | `POST /api/admin/app-shortcuts` mendaftarkan `Alist` (`containerRef=alist`, `http://192.168.100.40:5244/`) dan `Dockhand` (`containerRef=dockhand`, `http://192.168.100.40:3003/`); `GET /api/admin/app-shortcuts` mengembalikan **2** item sesuai payload (`shortcuts.json`). |
+
+### Perbandingan akhir gaya H6
+
+`h6-comparison.json` mencatat **16/16** pemeriksaan lulus penuh (`passed=true`):
+
+- **Layanan & stabilitas:** `rast.service` PID **299835**, `rast-worker.service`
+  PID **301907**, `rast-storage-helper.service` PID **301948**, ketiganya
+  `active` dengan `NRestarts=0` dan executable process cocok dengan SHA-256
+  kandidat. `UnitFileState` seluruh layanan terjaga (`rast-worker.service` tetap
+  `disabled` saat boot). Seluruh layanan non-RAST identik, termasuk `casaos.service`
+  PID **1331**, `NRestarts=0`, dan **0** marker fatal pada journal CasaOS.
+- **Container & data:** **10** container total (**7** running) tetap memiliki
+  ID, state, `StartedAt`, `RestartCount`, port, mount, dan label Compose yang
+  identik. Seluruh hash file konfigurasi, Compose, fstab, Samba, unit, dan
+  backup asal tidak berubah kecuali `/usr/local/bin/rast`.
+- **Database & quiescence:** seluruh tabel non-shortcut identik,
+  `app_shortcuts` berisi **2** baris, migrasi berakhir pada **v42**, dan `0`
+  koneksi established ke `:8720`.
+- **Mountinfo:** `/proc/1/mountinfo` identik byte-for-byte. Namespace web tetap
+  **72** entri dengan hanya **2** artefak `PrivateTmp=yes` yang terizinkan
+  (`/tmp` dan `/var/tmp` direkreasikan) dan **0** pelanggaran.
+
+Tidak ada perubahan biner/config CasaOS, `/DATA`, container Docker, Samba, atau
+fstab. Tidak ada prune maupun `POST` adopt, import, atau handover.
+
 ## Perbaikan harness deployment dan investigasi namespace web (6 Desember 2026)
 
 **Penyebab kegagalan `restart-worker-helper` terlacak ke balapan kesiapan
