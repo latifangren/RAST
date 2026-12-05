@@ -13,6 +13,26 @@ keseluruhan **gagal**: konflik port tidak ditolak dan impor metadata layout
 native CasaOS mengembalikan 404. Handover lifecycle nyata, autostart saat boot,
 dan penghapusan CasaOS tetap belum terbukti.
 
+## Phase 6 Tahap 2: deployment live pada 6 Desember 2026
+
+**PASS.** RAST `b9cba85` berjalan di live sejak 05:04 WIB. Endpoint `removal-readiness` mengembalikan HTTP `200` dengan `backup-verified=true` dan `rollback-available=true` berdasarkan bukti Phase 6 di disk. Verdict keseluruhan tetap `ready=false`; Phase 7 tidak dimulai.
+
+Bukti deployment: `/var/backups/rast-phase6-deploy-20261206T050445+0700/` (`root`, mode `0700`). Build `cargo build --release --locked -j 1` lulus. Biner kandidat dan biner live memiliki SHA-256 `3867f2fc5a8bc4e74e29c7cc5f5d8e4021724435b606e83c25f33404fb7962c5` dan ukuran `21.861.496` byte.
+
+| Pemeriksaan | Hasil |
+|---|---|
+| Baseline dan quiescence | Skema `42`, `7` dari `10` container berjalan, `0` koneksi RAST established, dan `0` error fatal CasaOS. Quiescence diperiksa kembali sebelum menghentikan web. |
+| Cadangan sebelum swap | `rast.previous`, salinan DB konsisten `rast.db` yang diambil ulang saat web berhenti (`0600`), dan salinan konfigurasi `rast.toml` (`0600`). Profil `--phase6` mencatat keadaan awal drop-in untuk rollback. |
+| Konfigurasi backup | Web dan helper menggunakan `/mnt/hdd2_HDD-1/backups/rast` (`rast:rast`, `0700`, `/dev/sdb1`) melalui drop-in systemd. `/DATA` tetap di `/dev/sda2`. Eksklusi 4 soket dan 4 symlink dikonfigurasi eksplisit; direktori bukti Phase 6 tetap terpisah dan hanya dibaca helper. |
+| Readiness layanan | `rast.service`, `rast-worker.service`, dan `rast-storage-helper.service` aktif setelah swap/restart dan polling readiness. PID baru berturut-turut `553350`, `553460`, `553517`. Status enablement dipertahankan, termasuk worker yang tetap `disabled` untuk boot. |
+| HTTP dan skema | `/healthz` `200`, login baru `200`, coexistence `200` dengan `dockerAvailable=true` sebelum dan sesudah restart worker/helper. Skema `42` tetap, `quick_check=ok`. |
+| Recovery | `removal-readiness.json`: `backup-verified=true`, `rollback-available=true`, `ready=false`. Verifikator memeriksa arsip, manifest, checksum, laporan restore staging dan bukti rollback yang sudah ada; tidak menjalankan backup atau restore baru ke `/DATA` live. |
+| H5 | `anaconda3`, `prowlarr`, `gopeed`, dan `multica` `200`; `alist` dan `big-bear-dockhand` tetap `400` sesuai kebijakan. |
+| Shortcut | Tepat dua entri baseline tetap ada: Alist `:5244` dan Dockhand `:3003`. Tidak mendaftarkan shortcut ulang. |
+| Preservasi H6 | **17/17 lulus**, termasuk lifecycle container, layanan lain, mountinfo host identik, mountinfo web setelah normalisasi sandbox, konfigurasi tetap, dan hash executable ketiga proses RAST cocok dengan kandidat. |
+
+Verifikasi selesai pukul **05:05:17 WIB**. Tidak diperlukan rollback deployment. Biner dan konfigurasi CasaOS, `/DATA` live, container Docker, Samba, dan `/etc/fstab` tidak diubah. Tidak ada global prune atau POST adopt/import/handover.
+
 ## Phase 6 Tahap 1: aktivasi scope data dan gate readiness (6 Desember 2026)
 
 **Gate lokal Tahap 1 lulus.** Implementasi awal di `4158aec` mengaktifkan scope `data`, menambahkan `Config::backup_dir`, menghubungkan gate ke bukti disk melalui `RecoveryEvidence`, dan menyediakan profil harness `--phase6`. Perbaikan lanjutan menyesuaikan pembacaan manifest rollback: direktori mencatat ukuran inode dan tidak memiliki `sha256`, sedangkan entri tar direktori berukuran nol. Hash tetap wajib untuk berkas reguler. Replay offline terhadap bukti Phase 6 nyata lulus untuk kedua gate; bukti yang tidak dikonfigurasi menghasilkan `false` untuk keduanya.
