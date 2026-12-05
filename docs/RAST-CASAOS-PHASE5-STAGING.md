@@ -1426,6 +1426,96 @@ generik tetap administratif pada shared daemon. Guardrail operator tidak
 menggantikan enforcement worker. Proteksi registration-only adopsi tidak
 melindungi container CasaOS dari seluruh endpoint Docker generik.
 
+## Retry helper 6: harness diperbaiki, H5 HTTP 400 dan rollback
+
+**5 Desember 2026, 17:30-17:36 WIB.** Pengguna mengotorisasi dua bagian
+berurutan: perbaikan harness beserta commit/push, kemudian retry H1-H6 dengan
+baseline fresh setelah deployment patch CasaOS yang dilaporkan pengguna.
+Tidak ada perubahan biner/konfigurasi CasaOS, direktori build CasaOS, loop
+observasi terpisah, web RAST, data `/DATA`, atau lifecycle container.
+
+### Bagian 1: bukti HTTP sebelum gate
+
+Harness sebelumnya hanya ada di `/tmp/rast-storage-retry5-h5.py`, bukan file
+tracked. Versi diperbaiki kini tracked sebagai `scripts/storage-helper-h5.py`,
+dengan tes offline `scripts/test-storage-helper-h5.py`. Commit **`1a86c53`**
+(`fix(phase5): persist safe H5 HTTP evidence before gates`) sudah dipush sebelum
+retry live. **8 tes offline PASS**, tanpa jaringan atau pemasangan helper:
+login/mapping gagal, urutan penyimpanan sebelum rollback, respons sukses,
+error nested/non-JSON, kegagalan transport, serta status numerik yang sudah
+tersedia ketika pembacaan body terputus.
+
+Sebelum gate HTTP, harness menyimpan **status numerik, URL, method, timestamp**,
+dan ringkasan error dari proyeksi frasa allowlist. Body mentah/header tidak
+persist; kredensial/cookie/token hanya di memori. Teks error yang tidak dikenali
+sengaja dihilangkan, bukan disalin sebagai potongan bebas yang berisiko rahasia.
+Karena itu bukti status HTTP lebih baik dari retry #5, tetapi diagnosis tetap
+terbatas bila error tidak mengandung frasa allowlist.
+
+### Bagian 2: retry live
+
+| Gate | Hasil |
+|---|---|
+| **H1** | Baseline fresh **17:33:59 WIB**: 0 established ke `:8720`, `storage_operations=0`, `managed_mounts=0`; 10 container/7 running. CasaOS PID **2951606**, `NRestarts=0`, start **17:18:57 WIB** diverifikasi live, bukan disalin dari laporan pengguna. Hash executable CasaOS yang sedang berjalan ditambahkan ke baseline tanpa membaca direktori build atau mengubah biner. |
+| **H2** | Prasyarat direktori, pemilik data, akun/grup dan ketiadaan override peer/socket lolos. Web tetap UID **996**, grup **986**. Baseline dicek ulang sebelum enable. |
+| **H3** | `storage enable` sukses, helper root PID **2965475**, active/running dan enabled saat boot, `NRestarts=0`. Executable cocok hash biner RAST baseline; environment allowlist peer `rast`/backup `/var/lib/rast/backups` sesuai; parent/socket **0750/0660 root:rast**. Web tidak direstart. |
+| **H4** | Root dan akun web `rast` sama-sama **exit 0**, status helper versi **0.11.0**; `nobody` ditolak (**exit 1**). Baseline pasca-H4 tetap cocok. |
+| **H5** | Login fresh **HTTP 200** pada **17:35:13.227901 WIB**. `alist` diverifikasi tidak memiliki Compose lokal, memiliki sumber native. GET `/api/admin/storage/casaos/apps/alist` **HTTP 400** pada **17:35:13.273243 WIB**. Bukti disimpan sebelum gate gagal; berhenti pada app pertama, tidak memperluas ke sembilan app. |
+| **H6** | Tidak dicapai sebagai gate sukses setup. Sebagai gantinya dilakukan pemeriksaan preservasi pascarollback. |
+
+Bukti kegagalan yang aman:
+
+```json
+{
+  "timestamp": "2026-12-05T17:35:13.273243+07:00",
+  "method": "GET",
+  "url": "http://192.168.100.40:8720/api/admin/storage/casaos/apps/alist",
+  "http_status": 400,
+  "body_omitted": true,
+  "error_summary": {
+    "format": "json",
+    "diagnostics": [],
+    "detail": "no recognized safe diagnostic; free text omitted"
+  }
+}
+```
+
+**Error gate persis:** `GET /api/admin/storage/casaos/apps/alist: HTTP 400; see h5-response-alist.json`.
+Respons error berbentuk JSON, tetapi tidak menghasilkan frasa diagnostik aman
+yang dikenali harness. **Penyebab belum ditetapkan**; HTTP 400 bukan bukti
+spesifik kegagalan socket, peer, sumber native, atau patch CasaOS. Tidak ada
+pengulangan login/GET, investigasi lanjutan, atau perbaikan host improvisasi
+setelah gate gagal.
+
+### Rollback dan kondisi akhir
+
+Pemeriksaan quiescence sebelum rollback lolos (0 established, operasi storage
+kosong). `storage disable` **exit 0**, selesai **17:35:14 WIB**. Helper kembali
+**not-found/inactive/dead, MainPID=0**; enable-at-boot/unit/socket runtime hilang.
+Tidak ada unmount atau penghapusan trees/database, perubahan fstab/SMB,
+POST import/adopt/install/handover/lifecycle, maupun prune.
+
+Verifikasi **17:36:12 WIB: 22/22 PASS**. Hash biner/config/fstab/Samba/unit serta
+executable CasaOS, metadata direktori, identitas/grup, mountinfo host/web,
+container ID/status/StartedAt/RestartCount/image, dan tabel storage tetap cocok
+baseline. Web tetap PID **2420891**/`NRestarts=0`, worker **2420789**/`0` dan
+masih disabled saat boot. Mountinfo web baseline baru **73 entri**, SHA-256
+`0354ecfa9f4de9c954a4b562a107c239041074dd3da0d9e10fdac78ca7b4daa9`;
+bukan memaksakan nilai 72 entri dari retry terdahulu.
+
+**CasaOS tidak teramati crash/restart dalam jendela retry ini:** PID **2951606**,
+`NRestarts=0`, start **17:18:57 WIB** tetap sama; 61 entri journal sejak baseline
+hingga verifikasi akhir tidak memuat marker fatal/exit/restart baru. Ini bukan
+hasil loop observasi 30 menit terpisah; loop tersebut tidak disentuh.
+
+Bukti root-only `/var/backups/rast-storage-retry6-swm0652z/` (**0700**, seluruh
+file **0600**): `baseline.json`, `pre-h3-checks.json`, `h3-enable.json`,
+`h3-verification.json`, `h4-handshakes.json`, `h5-login-response.json`,
+`h5-response-alist.json`, `h5-failure.json`, `rollback.json`, dan
+`post-rollback-verification.json`. Tidak ada raw body, Compose, `.env`,
+kredensial, cookie atau token di bukti. **Setup belum selesai; berhenti menunggu
+instruksi berikutnya.**
+
 ## Retry helper 5: H3-H4 lolos, H5 gagal dan rollback
 
 **5 Desember 2026, 09:09-09:17 WIB.** Pengguna menyetujui retry dengan
@@ -1732,9 +1822,9 @@ jalankan gate H2 sebelum aktivasi H3. Tidak ada retry helper otomatis.
 
 > Status dan larangan eksekusi di bawah adalah catatan historis saat rencana
 > disusun, bukan status live terbaru. H1-H6 termasuk enable-at-boot kemudian
-> diotorisasi pada 5 Desember 2026. Retry #5 mencapai H3-H4, gagal di H5 dan
-> berhasil rollback; helper kembali tidak terpasang. Lihat
-> [hasil retry #5](#retry-helper-5-h3-h4-lolos-h5-gagal-dan-rollback).
+> diotorisasi pada 5 Desember 2026. Retry #6 dengan harness diperbaiki mencapai
+> H3-H4, gagal di H5 (HTTP 400) dan berhasil rollback; helper kembali tidak
+> terpasang. Lihat [hasil retry #6](#retry-helper-6-harness-diperbaiki-h5-http-400-dan-rollback).
 
 **Hanya rencana, membutuhkan persetujuan terpisah.** Otorisasi Docker tidak
 meliputi storage helper. Tidak ada pemasangan/start/enable helper, perubahan
