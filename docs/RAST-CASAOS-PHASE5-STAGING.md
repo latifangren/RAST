@@ -1426,6 +1426,115 @@ generik tetap administratif pada shared daemon. Guardrail operator tidak
 menggantikan enforcement worker. Proteksi registration-only adopsi tidak
 melindungi container CasaOS dari seluruh endpoint Docker generik.
 
+## Uji adopsi aman prowlarr (metadata-only) — berhenti terkontrol pada Step 2 (5 Desember 2026, 21:59 WIB)
+
+**5 Desember 2026, 21:59 WIB.** Owner menyetujui uji adopsi aman metadata-only
+untuk `prowlarr` mengikuti alur `Adopt into RAST Store` pada
+`RAST-CASAOS-REPLACEMENT-PLAN.md` (`GET /api/admin/casa-store/adopt/prowlarr/plan`
+→ `POST /api/admin/casa-store/adopt/prowlarr` tanpa lifecycle handover →
+`POST /api/admin/casa-store/instances/{id}/detach`). Sesuai aturan stop bila
+gate preview gagal, **eksekusi berhenti terkontrol pada Step 2 (`HTTP 409 Conflict`)**
+sebelum melakukan mutasi apa pun. Tidak ada `POST` adopt, `POST` detach,
+handover lifecycle, `compose up/down/restart`, modifikasi `/DATA/AppData/prowlarr`,
+modifikasi `/var/lib/casaos/apps/prowlarr/docker-compose.yml`, atau perubahan
+Samba/CasaOS/layanan.
+
+### Step 1 — Baseline fresh, inventaris host, dan backup sebelum aksi (PASS)
+
+- **Quiescence & DB awal (`21:59:19 WIB`):** `0` koneksi established ke
+  `:8720`; `/var/lib/rast/rast.db` tetap kosong untuk tabel koeksistensi
+  (`apps=0`, `casa_app_instances=0`, `casaos_app_imports=0`,
+  `app_deployments=0`, `storage_operations=0`, `managed_mounts=0`).
+- **Layanan host:** `rast.service` PID **1373** (`NRestarts=0`, `enabled`),
+  `rast-worker.service` PID **8206** (`NRestarts=0`, `disabled`),
+  `rast-storage-helper.service` PID **32723** (`NRestarts=0`, `enabled`),
+  `casaos.service` PID **1331** (`NRestarts=0`, `enabled`).
+- **Inventaris container & Compose (10 total / 7 running):** `earnapp`
+  (running, tanpa label Compose), `earnapp1` (exited, tanpa label Compose),
+  `omniroute_old-omniroute_old-1` (exited, project `omniroute_old`), `alist`
+  (running, project `alist`, workdir `/var/lib/casaos/apps/alist`), `webdav`
+  (running, project `webdav`, workdir `/var/lib/casaos/apps/webdav`),
+  `cloudflared` (running, project `cloudflared`), `hgi-manager` (exited,
+  project `hgi-manager`), `honeygain-pot` & `honeygain-1` (running, project
+  `honeygain`), dan `dockhand` (running, project `big-bear-dockhand`, workdir
+  `/var/lib/casaos/apps/big-bear-dockhand`). **Tidak ada container Docker untuk
+  `prowlarr`** (maupun `gopeed` atau `multica`).
+- **Inventaris mount & SMB:** mountinfo namespace web `rast.service` **74 entri**
+  (SHA-256 `7d99c0c935853cf37f39d75f1b881f0ab837d37309e9055378622a58635a741a`);
+  preview SMB read-only (`GET /api/admin/storage/casaos/smb-preview`, **HTTP 200**)
+  mencatat **6 share** (`hdd2_HDD`, `mnt`,
+  `latifangren_google_drive_1784483483`, `hdd2_HDD-1`, `magpie`, `ubuntu`),
+  `writesConfig=false`.
+- **Backup sebelum aksi (root-only `0700`/`0600` di `/var/backups/rast-adopt-prowlarr-oi1u2i6u/`):**
+  - `backup-appdata-prowlarr.tar.gz` (**7.204.363 byte**, SHA-256
+    `23b422d394dbbc330c34b87a10afc1c993ce6a47ce6b823cc2ee475205b2ce99`), mencakup
+    **630 file** `/DATA/AppData/prowlarr` (`manifest_sha256`
+    `adf22978528b443439712e1e7657674c1d8e4954401cb905a0ababc54b9af078`).
+  - `backup-native-prowlarr.tar.gz` (**6.896 byte**, SHA-256
+    `eea7860af32765ac04e6f077991162ec3a2736c108eb021cb6f740183d529ad8`), mencakup
+    `/var/lib/casaos/apps/prowlarr/docker-compose.yml` (SHA-256
+    `dbd998f792d0b1342be1b12ab9961c487ff126adde37504c541b39fc152a8b9b`) dan
+    `docker-compose.yml.bak`.
+
+### Step 2 — Preview rencana adopsi & alasan penghentian (`HTTP 409 Conflict`)
+
+- Login fresh khusus uji (hanya di memori, tanpa menyimpan credential/cookie)
+  berhasil **HTTP 200** pada **21:59:20 WIB**.
+- `GET /api/admin/casa-store/adopt/prowlarr/plan` pada
+  **2026-12-05T21:59:21.018335+07:00** mengembalikan **HTTP 409 Conflict**:
+  - `error.code`: `"conflict"`
+  - `error.message`: `"Docker has no matching non-one-off container for every Compose service"`
+- **Akar masalah dan keputusan:**
+  1. `prepare_adoption` (`src/api/casaos_store/adoption.rs`) berhasil membaca dan
+     memetakan `/var/lib/casaos/apps/prowlarr/docker-compose.yml`, tetapi
+     `verify_adoption_identity` mensyaratkan adanya minimal satu container Docker
+     non-one-off (running atau exited) yang label `com.docker.compose.*`-nya
+     cocok untuk setiap service Compose. Karena `prowlarr` tidak memiliki
+     container di daemon Docker host, endpoint menolak preview dengan `409 Conflict`.
+  2. Sesuai aturan stop pada Step 2 (`"Bila gate mana pun gagal atau preview
+     mencurigakan: hentikan, kembalikan ke state asal (detach bila sudah adopt),
+     laporkan"`), alur dihentikan tanpa memanggil
+     `POST /api/admin/casa-store/adopt/prowlarr`.
+  3. Endpoint fallback `POST /api/admin/storage/casaos/apps/prowlarr/adopt`
+     **tidak digunakan** karena jalur `casa-store` tersedia dan merespons normal
+     dengan penolakan identitas container yang memang diharapkan oleh desain
+     guardrail (`RAST-CASAOS-REPLACEMENT-PLAN.md`).
+  4. Keterbatasan host saat ini: belum ada app di antara 20 direktori
+     `/DATA/AppData` yang memenuhi kedua syarat alur `casa-store` secara
+     bersamaan — tiga app yang lolos `prepare_adoption` (`prowlarr`, `gopeed`,
+     `multica`) tidak punya container pada host, sedangkan dua app yang memiliki
+     pasangan AppData + Compose native + container (`alist` dan
+     `big-bear-dockhand`/`dockhand`) masih ditolak `prepare_adoption` (`HTTP 400`
+     `$AppID` literal-path).
+
+### Verifikasi preservasi host & panduan rollback per langkah
+
+- **Verifikasi pasca-stop (`21:59:21 WIB`):** seluruh layanan unchanged
+  (`rast.service` PID **1373**, `rast-worker.service` PID **8206**,
+  `rast-storage-helper.service` PID **32723**, `casaos.service` PID **1331**,
+  seluruhnya `NRestarts=0`), `0` crash/restart CasaOS baru pada journal jendela
+  uji, seluruh 10 container/7 running identik dengan baseline, mountinfo host &
+  web (`74` entri) identik, seluruh hash config/binary/Samba/Compose identik,
+  dan tabel DB tetap kosong (`apps=0`, `casa_app_instances=0`,
+  `casaos_app_imports=0`, `app_deployments=0`, `storage_operations=0`,
+  `managed_mounts=0`).
+- **Undo / rollback per langkah:**
+  - **Step 1 (backup & snapshot):** baca-saja terhadap host; jika direktori
+    bukti/backup tidak lagi diperlukan, hapus manual
+    `sudo rm -rf /var/backups/rast-adopt-prowlarr-oi1u2i6u`. (Bila pemulihan
+    `/DATA/AppData/prowlarr` atau `/var/lib/casaos/apps/prowlarr` pernah
+    diperlukan di uji mendatang, ekstrak dari dua arsip `.tar.gz` di direktori
+    tersebut.)
+  - **Step 2 (GET plan preview):** murni read-only (`0` perubahan DB/disk/Docker);
+    tidak ada state yang perlu di-detach.
+  - **Step 3–5 (POST adopt / verifikasi / detach):** tidak dieksekusi karena
+    berhenti pada Step 2.
+- **Artefak bukti root-only:** `/var/backups/rast-adopt-prowlarr-oi1u2i6u/`
+  (`0700`, file `0600`): `baseline.json`, `prowlarr-appdata-manifest.json`,
+  `backup-appdata-prowlarr.tar.gz`, `backup-native-prowlarr.tar.gz`,
+  `step2-login.json`, `step2-smb-preview.json`,
+  `step2-adopt-plan-prowlarr.json`, dan `post-step2-check.json`.
+
 ## Retry helper 7: H1-H6 PASS dengan gate H5 prowlarr (5 Desember 2026, 21:38-21:40 WIB)
 
 **5 Desember 2026, 21:38-21:40 WIB.** Owner mengotorisasi retry #7
