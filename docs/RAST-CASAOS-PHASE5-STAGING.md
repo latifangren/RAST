@@ -1426,6 +1426,52 @@ generik tetap administratif pada shared daemon. Guardrail operator tidak
 menggantikan enforcement worker. Proteksi registration-only adopsi tidak
 melindungi container CasaOS dari seluruh endpoint Docker generik.
 
+## Retry helper 08:19 WIB masih terblokir koneksi klien Windows
+
+**Hasil 5 Desember 2026: BLOCKED H1; H2-H6 tidak dijalankan.** Pengguna
+mengonfirmasi `192.168.100.115` adalah PC Windows mereka, tab dashboard sudah
+ditutup, dan jendela UI eksklusif berlaku. Gate tetap diperiksa langsung.
+Pada **08:18:55 WIB**, `ss` menemukan koneksi **ESTABLISHED** dari
+**192.168.100.115:60548** menuju **192.168.100.40:8720**, proses `rast` PID
+**2420891**, fd **11**. Port sumber berbeda dari koneksi **60812** pada retry
+sebelumnya. Koneksi ini tidak membuktikan adanya mutasi storage, tetapi cukup
+untuk menggagalkan gate eksplisit pengguna; tidak ada upaya memutusnya atau
+memaksa aktivasi. Koneksi yang sama masih ada pada baseline **08:19:13 WIB**.
+
+### Baseline fresh dan pemeriksaan preservasi
+
+Baseline diambil ulang dari nol, bukan menyalin baseline 08:09. Identitas
+CasaOS dibaca langsung dan sesuai koreksi `ec04fdb`:
+
+| Layanan | MainPID | NRestarts | Status / waktu mulai |
+|---|---|---|---|
+| `rast.service` | **2420891** | **0** | active/running, **06:10:12 WIB** |
+| `rast-worker.service` | **2420789** | **0** | active/running, **06:10:11 WIB** |
+| `casaos.service` | **2482265** | **23** | active/running, **07:24:35 WIB** |
+| `rast-storage-helper.service` | **0** | **0** | not-found/inactive; belum terpasang |
+
+- `storage_operations=[]` dan `managed_mounts=[]`: **0 operasi in-flight**;
+  SQLite dibaca dengan `mode=ro` dan `PRAGMA query_only=ON`.
+- Container **10 total / 7 running**. Pemeriksaan **08:19:35 WIB** terhadap
+  baseline **08:19:13 WIB**: metadata container termasuk StartedAt/RestartCount,
+  state keempat layanan di atas, hash executable/config/fstab/Samba baseline,
+  mountinfo shell, dan kedua tabel storage semuanya tidak berubah.
+- Metadata path, akun, unit/drop-in/socket dicatat ulang. Fingerprint tambahan
+  file konfigurasi CasaOS dan drop-in hanya menyimpan hash/metadata, bukan isi.
+  Mount namespace web PID **2420891** dicatat terpisah (**72 entri**).
+- Config tetap `docker_enabled=true`. Tidak ada restart web, perubahan
+  membership/permission, start/enable helper, login, atau GET mapping native.
+  Tidak ada respons mentah, Compose, `.env`, atau nilai environment aplikasi
+  yang dicetak/disimpan.
+
+H2-H6 tidak dicoba; H6 belum dapat dinyatakan PASS dan checklist helper tetap
+belum selesai. Tidak ada aktivasi yang perlu di-rollback, sehingga
+`storage disable` tidak dijalankan. Agen berhenti dan tidak retry otomatis.
+
+Bukti baru: `/var/backups/rast-storage-h1-20261205-a2vm99ze/`, direktori
+**0700**, file **0600**, berisi `baseline.json` dan `fresh-h1-recheck.json`.
+Sumber koneksi yang perlu diperiksa operator: **192.168.100.115:60548**.
+
 ## Retry helper 08:09 WIB berhenti pada koneksi established
 
 **Hasil 5 Desember 2026: BLOCKED H1; H2-H6 tidak dijalankan.** Pengguna
