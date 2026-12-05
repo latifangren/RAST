@@ -1426,6 +1426,66 @@ generik tetap administratif pada shared daemon. Guardrail operator tidak
 menggantikan enforcement worker. Proteksi registration-only adopsi tidak
 melindungi container CasaOS dari seluruh endpoint Docker generik.
 
+## Retry helper 5: H3-H4 lolos, H5 gagal dan rollback
+
+**5 Desember 2026, 09:09-09:17 WIB.** Pengguna menyetujui retry dengan
+baseline CasaOS baru, jendela eksklusif (PC Windows mati), enable-at-boot H3,
+dan login fresh khusus H5. Hasil keseluruhan **FAIL pada gate H5; rollback
+PASS**. Setup helper belum selesai; sembilan mapping native belum tervalidasi.
+
+### Pelaksanaan gate
+
+| Gate | Hasil dan bukti |
+|---|---|
+| **H1** | Baseline fresh 09:09:00 WIB: **0 koneksi established** ke `:8720`; `storage_operations=0`, `managed_mounts=0`; 10 container/7 running. CasaOS PID **2554887**, `NRestarts=24`, start **08:55:20 WIB**, cocok dengan baseline yang diotorisasi. Inventaris mencakup hash executable/config/fstab/Samba/unit, identitas/grup, metadata direktori, container, dan mountinfo host/web. |
+| **H2** | Prasyarat direktori/identitas lolos tanpa perubahan membership atau permission: web `rast` UID **996**, grup `rast` GID **986**; pemilik direktori data cocok dengan peer yang akan dihasilkan. Pemeriksaan baseline ulang sebelum H3 seluruhnya lolos. |
+| **H3** | `sudo /usr/local/bin/rast --config /etc/rast/rast.toml storage enable` sukses pada **09:13:32 WIB**. Unit managed ditulis, enabled saat boot dan active/running, PID **2570223**, `NRestarts=0`. Proses UID root; `/proc/2570223/exe` cocok dengan biner live SHA-256 `f6564494a86f72c8db42b77bef9349a276a9e0d7a85ccb9e3c46d6db369a689d`. Environment allowlist: `RAST_STORAGE_HELPER_PEER_USER=rast`, `RAST_BACKUP_DIR=/var/lib/rast/backups`, tanpa override socket. Parent `/run/rast-storage` **0750 root:rast**; socket **0660 root:rast**. `rast.service` tidak direstart. |
+| **H4** | `storage status` root **exit 0**, user web `rast` **exit 0**, keduanya `on (rast-storage-helper.service, version 0.11.0)`. Caller `nobody` ditolak (**exit 1**). Baseline selain penambahan helper tetap cocok setelah handshake. |
+| **H5** | Login baru khusus jendela ini **HTTP 200** pada **09:16:33 WIB**, cookie hanya di memori, tanpa sesi Docker. App pertama **`alist`** diverifikasi melalui metadata filename tidak memiliki Compose lokal di `/DATA/AppData/alist`, tetapi memiliki sumber native `/var/lib/casaos/apps/alist/docker-compose.yml`. GET `/api/admin/storage/casaos/apps/alist` mengembalikan **bukan HTTP 200**; gate langsung gagal sebelum validasi mapping dan sebelum ekspansi ke delapan app lain. |
+| **H6** | **Tidak tercapai** sebagai gate sukses setup. Perbandingan preservasi penuh dilakukan setelah rollback, bukan dilabeli sebagai PASS H6. |
+
+**Batas bukti kegagalan H5:** harness memeriksa status sebelum menyimpan ringkasan
+mapping dan tidak mempersist kode numerik HTTP untuk cabang gagal. Karena proses
+sudah keluar, kode numerik dan penyebab respons tersebut **tidak tersedia** dari
+bukti yang tersimpan. Tidak ada klaim bahwa kegagalan berasal dari permission,
+helper, mapping native, atau autentikasi. Body respons mentah, Compose dan `.env`
+tidak dicetak atau disimpan. Tidak ada login kedua atau pengulangan GET setelah
+gate gagal. Kekurangan instrumentasi ini harus diperbaiki pada rencana retry
+berikutnya agar setiap respons mencatat **status numerik dan ringkasan error
+allowlist yang disanitasi sebelum evaluasi gate**, tanpa menyimpan body mentah.
+
+### Rollback dan preservasi
+
+- Sebelum rollback, pemeriksaan ulang memastikan **0 koneksi established** dan
+  `storage_operations=0`. `storage disable` **exit 0**, selesai **09:16:34 WIB**:
+  helper berhenti, unit managed dan enable-at-boot dihapus, status kembali
+  **not-found/inactive/dead, MainPID=0**; parent/socket runtime kembali tidak ada.
+  Tidak ada unmount, penghapusan trees/database, atau perubahan fstab/SMB.
+- Verifikasi pascarollback **09:17:43 WIB: 22/22 pemeriksaan PASS**. Seluruh hash
+  baseline, metadata direktori/identitas/grup, mountinfo host/web dan container
+  cocok. Web tetap PID **2420891**, `NRestarts=0`; worker tetap PID **2420789**,
+  `NRestarts=0`, disabled saat boot. `storage_operations` dan `managed_mounts`
+  tetap **0 row**. Sepuluh container beserta ID/status/image/StartedAt/RestartCount
+  identik; tujuh tetap running.
+- Mountinfo web tetap **72 entri**, SHA-256
+  `51e55a7d4233f39526f87edfabcae2a982047cd457e35c55600d4edb9c81b0fd`.
+- **CasaOS tidak teramati crash/restart selama retry ini:** PID **2554887**,
+  `NRestarts=24`, start **08:55:20 WIB** tetap sama. Filter 228 entri journal
+  sejak 09:09:00 hingga verifikasi akhir tidak menemukan marker fatal/exit/restart
+  baru. Ini hanya temuan pada jendela tersebut, bukan bukti bug heap sudah hilang.
+- Tidak ada POST import/adopt/install/handover/lifecycle, perubahan konfigurasi
+  RAST, restart web, operasi mount/format/partisi, atau global prune.
+
+Bukti root-only: `/var/backups/rast-storage-retry5-1h3y22ec/` (**0700**,
+seluruh file **0600**): `baseline.json`, `pre-h3-checks.json`, `h3-enable.json`,
+`h3-verification.json`, `h4-handshakes.json`, `h5-login-result.json`,
+`h5-failure.json`, `rollback.json`, dan `post-rollback-verification.json`.
+Bukti login hanya status HTTP dan flag sesi fresh, bukan kredensial/cookie/token.
+Tidak ada ringkasan mapping sukses karena gate app pertama gagal.
+
+**Status akhir:** Docker tetap aktif seperti hasil retry Docker #3; storage
+helper kembali tidak terpasang. Jangan retry atau memperluas scope otomatis.
+
 ## Retry helper 4: quiescence lolos, berhenti sebelum H3 karena crash CasaOS
 
 **Hasil 5 Desember 2026: STOP sebelum H3; helper belum dipasang.** Setelah
@@ -1668,11 +1728,13 @@ restart web. Menutup satu tab saja atau melihat antrean kosong belum menjamin
 semua producer berhenti. Setelah quiescence terjamin, ulangi baseline H1 lalu
 jalankan gate H2 sebelum aktivasi H3. Tidak ada retry helper otomatis.
 
-## Rencana setup storage helper native CasaOS — belum dieksekusi
+## Rencana setup storage helper native CasaOS — catatan rencana awal
 
-> Status persetujuan di bawah adalah catatan saat rencana disusun.
-> H1-H6 sudah diotorisasi pada 5 Desember 2026; eksekusi berhenti pada gate H1.
-> Lihat [hasil pemeriksaan](#setup-storage-helper-berhenti-pada-h1-quiescence-belum-terjamin).
+> Status dan larangan eksekusi di bawah adalah catatan historis saat rencana
+> disusun, bukan status live terbaru. H1-H6 termasuk enable-at-boot kemudian
+> diotorisasi pada 5 Desember 2026. Retry #5 mencapai H3-H4, gagal di H5 dan
+> berhasil rollback; helper kembali tidak terpasang. Lihat
+> [hasil retry #5](#retry-helper-5-h3-h4-lolos-h5-gagal-dan-rollback).
 
 **Hanya rencana, membutuhkan persetujuan terpisah.** Otorisasi Docker tidak
 meliputi storage helper. Tidak ada pemasangan/start/enable helper, perubahan
