@@ -65,6 +65,19 @@ Hanya **2** shortcut di DB. Mapping `8090 → 8080/tcp` untuk `hgi-manager` dan 
 
 Ringkasan: belum siap soft cutover. Kontrak `removal-readiness` live tidak diubah; `ready` lama masih mencakup `apps-handed-over`. Gunakan daftar gate baru untuk pekerjaan persiapan, bukan untuk melewati pengamanan remove. Tidak ada perubahan container, Samba, `/DATA`, registrasi shortcut, kode adopsi, atau reboot.
 
+### Registrasi shortcut Cloudflared dan WebDAV (6 Desember 2026, 06:46 WIB)
+
+Atas persetujuan owner, fresh login mengembalikan HTTP `200` dan kedua `POST /api/admin/app-shortcuts` mengembalikan `200`. Endpoint dipakai hanya untuk registrasi shortcut; tidak ada pembacaan Compose, adopsi, impor, handover, atau aksi lifecycle. `GET /api/admin/app-shortcuts` sebelum/sesudah mengembalikan `200`, dengan **2 → 4** entri. Seluruh field dua entri lama (Alist dan Dockhand) identik; ID kedua entri baru cocok dengan respons POST. Semua URL absolut HTTP tanpa userinfo atau kredensial.
+
+| Shortcut | URL | Hasil probe ulang |
+|---|---|---|
+| Alist (lama) | `http://192.168.100.40:5244/` | GET `200` |
+| Dockhand (lama) | `http://192.168.100.40:3003/` | GET `200` |
+| Cloudflared (baru) | `http://192.168.100.40:14333/` | GET `200`, halaman Cloudflare. Listener `0.0.0.0:14333` milik container di host network; bukan published port Docker. |
+| WebDAV (baru) | `http://192.168.100.40:5005/` | Host `5005/tcp` → container `80/tcp`. GET `401` dengan `WWW-Authenticate`, OPTIONS `200` dengan header `DAV`. Ini respons yang diharapkan dari endpoint DAV berautentikasi, bukan WebUI terbuka. Tidak ada uji login DAV atau perubahan autentikasi. |
+
+Pemeriksaan sebelum/sesudah cocok untuk 13 unit (state, PID, waktu mulai, status enablement), 10 container (7 running; state, PID, restart, network, port), hash/mode/pemilik konfigurasi Samba, dan hash mountinfo host. Tidak ada port baru, perubahan container atau Samba, akses pohon `/DATA`, perubahan layanan, atau reboot. Kata sandi, cookie, dan token CSRF tidak ditulis ke artefak atau log verifikasi. Gate akses URL untuk empat endpoint tercatat; kartu untuk workload headless dan uji dari klien LAN masih terbuka. Soft cutover belum dimulai.
+
 ## Phase 7.0: penilaian cutover live pada 6 Desember 2026
 
 **Catatan historis:** Ini hasil penilaian sebelum keputusan model sederhana di atas. Gate adopsi lama tidak lagi menjadi syarat cutover.
