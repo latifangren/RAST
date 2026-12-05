@@ -919,7 +919,8 @@ struct CasaosManifestEntry {
     uid: u64,
     gid: u64,
     size: u64,
-    sha256: String,
+    #[serde(default)]
+    sha256: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -976,16 +977,19 @@ fn verify_casaos_bundle(
         require(entry.path == format!("/{}", entry.rel))?;
         let (kind, mode, hash, size) = match entry.kind.as_str() {
             "dir" => {
-                require(entry.size == 0)?;
+                // Manifests record the filesystem directory inode st_size (e.g.
+                // 4096 on ext4) and omit `sha256`, whereas tar directory headers carry 0 bytes.
+                require(entry.sha256.is_none())?;
                 (ExpectedKind::Directory, Some(entry.mode), None, 0)
             }
             "file" => {
-                parse_digest(&entry.sha256)?;
+                let sha256 = entry.sha256.as_deref().ok_or(EvidenceError)?;
+                parse_digest(sha256)?;
                 file_count = file_count.checked_add(1).ok_or(EvidenceError)?;
                 (
                     ExpectedKind::File,
                     Some(entry.mode),
-                    Some(entry.sha256.as_str()),
+                    Some(sha256),
                     entry.size,
                 )
             }
@@ -1230,6 +1234,143 @@ mod tests {
         assert!(sha256_sparse_reader(&mut Cursor::new(&packed), 16, 515).is_err());
         let packed = sparse_fixture(b"1\n4\n3\n", b"abc");
         assert!(sha256_sparse_reader(&mut Cursor::new(&packed), 16, 514).is_err());
+    }
+
+    #[test]
+    fn casaos_manifest_accepts_non_zero_dir_inode_size_and_rejects_dir_digest() {
+        let dir = tempfile::tempdir().unwrap();
+        let evidence = dir.path().join("evidence");
+        fs::create_dir_all(&evidence).unwrap();
+        let orig_bin = dir.path().join("casaos.v0.4.15-orig");
+        let patched_bin = dir.path().join("casaos");
+        let orig_bytes = b"orig-casaos-v0.4.15";
+        let patched_bytes = b"patched-casaos";
+        fs::write(&orig_bin, orig_bytes).unwrap();
+        fs::write(&patched_bin, patched_bytes).unwrap();
+        let orig_sha = sha256_bytes(orig_bytes);
+        let patched_sha = sha256_bytes(patched_bytes);
+
+        let required_files: Vec<(&str, &[u8])> = vec![
+            ("usr/bin/casaos", patched_bytes),
+            ("usr/bin/casaos.v0.4.15-orig", orig_bytes),
+            ("etc/casaos/casaos.conf", b"[app]\n"),
+            ("var/lib/casaos/db.sqlite", b"sqlite"),
+            ("etc/samba/smb.casa.conf", b"[global]\n"),
+            ("etc/samba/smb.conf", b"[global]\n"),
+            ("usr/lib/systemd/system/casaos.service", b"[Unit]\n"),
+            (
+                "usr/lib/systemd/system/casaos-app-management.service",
+                b"[Unit]\n",
+            ),
+            (
+                "usr/lib/systemd/system/casaos-local-storage.service",
+                b"[Unit]\n",
+            ),
+            ("usr/lib/systemd/system/casaos-gateway.service", b"[Unit]\n"),
+            (
+                "usr/lib/systemd/system/casaos-message-bus.service",
+                b"[Unit]\n",
+            ),
+            (
+                "usr/lib/systemd/system/casaos-user-service.service",
+                b"[Unit]\n",
+            ),
+        ];
+        let required_dirs = ["etc/casaos", "var/lib/casaos", "usr/lib/systemd/system"];
+
+        let archive_path = evidence.join(CASAOS_ARCHIVE);
+        let mut builder = Builder::new(GzEncoder::new(
+            File::create(&archive_path).unwrap(),
+            Compression::default(),
+        ));
+        let mut manifest_entries = Vec::new();
+        for d in required_dirs {
+            append_fixture_directory(&mut builder, d);
+            manifest_entries.push(serde_json::json!({
+                "path": format!("/{d}"),
+                "rel": d,
+                "kind": "dir",
+                "mode": 0o755,
+                "uid": 0,
+                "gid": 0,
+                "size": 4096
+            }));
+        }
+        for (rel, payload) in &required_files {
+            append_fixture_file(&mut builder, rel, payload);
+            manifest_entries.push(serde_json::json!({
+                "path": format!("/{rel}"),
+                "rel": rel,
+                "kind": "file",
+                "mode": 0o644,
+                "uid": 0,
+                "gid": 0,
+                "size": payload.len(),
+                "sha256": sha256_bytes(payload)
+            }));
+        }
+        builder.finish().unwrap();
+        builder.into_inner().unwrap().finish().unwrap();
+
+        let (archive_size, archive_sha) = sha256_file(&archive_path).unwrap();
+        fs::write(
+            evidence.join(CASAOS_ARCHIVE_SHA),
+            format!("{archive_sha}  {CASAOS_ARCHIVE}\n"),
+        )
+        .unwrap();
+        let entry_count = manifest_entries.len() as u64;
+        let file_count = required_files.len() as u64;
+        fs::write(
+            evidence.join(CASAOS_MANIFEST),
+            serde_json::to_vec(&serde_json::json!({
+                "captured_at": "2026-12-06T02:18:00+07:00",
+                "entry_count": entry_count,
+                "file_count": file_count,
+                "entries": manifest_entries,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            evidence.join(CASAOS_ROLLBACK_REPORT),
+            serde_json::to_vec(&serde_json::json!({
+                "verified_at": "2026-12-06T02:18:56+07:00",
+                "archive": evidence.join(CASAOS_ARCHIVE).display().to_string(),
+                "archive_size_bytes": archive_size,
+                "archive_sha256": archive_sha,
+                "entries_verified": entry_count,
+                "mismatches": [],
+                "live_casaos_patched_sha256": patched_sha,
+                "deploy_record_proc_1331_exe_sha256": patched_sha,
+                "live_patched_matches_deploy_record": true,
+                "live_casaos_orig_sha256": orig_sha,
+                "expected_orig_sha256": orig_sha,
+                "live_orig_matches_expected": true,
+                "rehearsal_copy_sha256": orig_sha,
+                "rehearsal_copy_matches_orig": true,
+                "rehearsal_version_output": "v0.4.15",
+                "staging_dir_cleaned": true,
+                "rollback_ready": true
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        assert!(verify_casaos_bundle(&evidence, &evidence, &orig_bin, &patched_bin, false).is_ok());
+
+        // A directory entry claiming a file digest must fail.
+        let mut manifest_json: serde_json::Value =
+            serde_json::from_slice(&fs::read(evidence.join(CASAOS_MANIFEST)).unwrap()).unwrap();
+        manifest_json["entries"][0]["sha256"] = serde_json::json!(orig_sha);
+        fs::write(
+            evidence.join(CASAOS_MANIFEST),
+            serde_json::to_vec(&manifest_json).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            verify_casaos_bundle(&evidence, &evidence, &orig_bin, &patched_bin, false).is_err()
+        );
+        let _ = required_files.len();
     }
 
     fn sparse_fixture(map: &[u8], data: &[u8]) -> Vec<u8> {

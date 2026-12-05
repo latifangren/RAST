@@ -13,6 +13,28 @@ keseluruhan **gagal**: konflik port tidak ditolak dan impor metadata layout
 native CasaOS mengembalikan 404. Handover lifecycle nyata, autostart saat boot,
 dan penghapusan CasaOS tetap belum terbukti.
 
+## Phase 6 Tahap 1: aktivasi scope data dan gate readiness (6 Desember 2026)
+
+**Gate lokal Tahap 1 lulus.** Implementasi awal di `4158aec` mengaktifkan scope `data`, menambahkan `Config::backup_dir`, menghubungkan gate ke bukti disk melalui `RecoveryEvidence`, dan menyediakan profil harness `--phase6`. Perbaikan lanjutan menyesuaikan pembacaan manifest rollback: direktori mencatat ukuran inode dan tidak memiliki `sha256`, sedangkan entri tar direktori berukuran nol. Hash tetap wajib untuk berkas reguler. Replay offline terhadap bukti Phase 6 nyata lulus untuk kedua gate; bukti yang tidak dikonfigurasi menghasilkan `false` untuk keduanya.
+
+### Keputusan konfigurasi `RAST_BACKUP_DIR` dan scope `data`
+
+1. **`RAST_BACKUP_DIR` dipindahkan ke disk terpisah `/mnt/hdd2_HDD-1/backups/rast` (`/dev/sdb1`)**: `src/host_storage/daemon.rs` (`create_data_archive_with_excludes`) menolak menulis arsip `/DATA` ke filesystem yang sama dengan `/DATA` (`/dev/sda2`). `Config::backup_dir` (`src/config.rs`) kini menerima override `RAST_BACKUP_DIR` atau `backup_dir` pada `rast.toml`, dan `src/host_storage/unit.rs` menambahkan `RequiresMountsFor=` pada unit `rast-storage-helper.service`. Saat deploy Phase 6, direktori `/mnt/hdd2_HDD-1/backups/rast` (`0700`, milik `rast:rast`) dan drop-in systemd (`rast.service.d/phase6-backup.conf` dan `rast-storage-helper.service.d/phase6-backup.conf`) disiapkan untuk menyelaraskan `RAST_BACKUP_DIR`, `ReadWritePaths`, `RAST_RECOVERY_EVIDENCE_DIR=/mnt/hdd2_HDD-1/backups/rast-phase6-20261206`, serta `RAST_BACKUP_DATA_EXCLUDES` berisi 8 entri relatif `AppData/...` (4 soket UNIX dan 4 symlink yang teridentifikasi pada baseline Phase 6).
+2. **Scope `data` (`src/backup/mod.rs` & `frontend/src/apps/backup/index.ts`)**: `SCOPES` diperluas menjadi `["db", "config", "users", "apps", "system", "data"]`. `import_data_archive`, `verify`, dan `test_restore` memvalidasi `manifest-data.json` dan melaporkan `excludes` secara eksplisit (tidak ada skip diam-diam), sementara `restore_system_snapshot` dan `validate_outer_restore_archive` menolak restore langsung ke `/DATA` live tanpa `staging_root`.
+3. **Gate `backup-verified` dan `rollback-available` (`src/host_storage/casaos.rs`, `src/host_storage/recovery_evidence.rs`)**: `removal_readiness` memanggil `Request::RecoveryEvidence` pada `rast-storage-helper` (peer root terautentikasi). Verifikator menghitung ulang SHA-256 sidecar, memvalidasi `data-pre-manifest.json`, `data-full-20261206.tar.gz` (termasuk rekonstruksi SHA-256 entri sparse GNU PAX 1.0 tanpa ekstraksi), `data-verify-restore.json`, `casaos-pre-manifest.json`, `casaos-rollback-20261206.tar.gz`, `casaos-rollback-verify.json`, serta SHA-256 `/usr/bin/casaos` dan `/usr/bin/casaos.v0.4.15-orig` di disk. Bila `RAST_RECOVERY_EVIDENCE_DIR` kosong atau salah satu pemeriksaan gagal, gate tetap `false`.
+
+### Hasil verifikasi lokal sebelum Tahap 2
+
+| Pemeriksaan | Hasil | Detail terverifikasi |
+|---|---|---|
+| Frontend (`npm --prefix frontend run typecheck`, `test -- --run`, `build`) | **Lulus** | `158` pass, `0` fail; `vite build` selesai dalam `3,36 dtk`. |
+| Harness deploy (`scripts/test-deploy-live-harness.py` & `dry-run`) | **Lulus** | `14` unit test Python lulus (`0,010 dtk`); `dry-run` `PASS` (`10` subcheck). |
+| Offline root replay (`examples/verify-recovery-evidence.rs`) | **Lulus** | Dengan `RAST_RECOVERY_EVIDENCE_DIR=/mnt/hdd2_HDD-1/backups/rast-phase6-20261206`: `{"backup_verified":true,"rollback_available":true,"detail":"Backup and rollback evidence verified."}` (exit `0`). Tanpa env tersebut: `{"backup_verified":false,"rollback_available":false,"detail":"Recovery evidence could not be verified."}` (`exit 1`). |
+| `cargo test --locked -j 1` | **Lulus** | Uji ulang `834 passed, 5 ignored (9 suites, 534.49s)`. |
+| `cargo clippy --all-targets --locked -j 1 -- -D warnings` | **Lulus** | Uji ulang: `cargo clippy: No issues found`. |
+
+Clippy awal gagal (`exit 101`) dengan `error: variable does not need to be mutable` (`-D unused-mut`) pada `let mut required_files` di `src/host_storage/recovery_evidence.rs:1253`. Deployment ditahan saat itu. Deklarasi fixture diperbaiki tanpa mengubah logika verifier, lalu Clippy dan suite Rust dijalankan ulang serial dan lulus. Pada penutupan Tahap 1, host live masih menjalankan `2a0e8e3` tanpa perubahan.
+
 ## Phase 6: backup /DATA dan verifikasi rollback CasaOS pada 6 Desember 2026
 
 **Backup penuh `/DATA` ke disk terpisah `/mnt/hdd2_HDD-1` (`539.548.289` byte, `21.791` entri), verifikasi restore pada direktori staging terisolasi (`0` mismatch, `0` live drift), serta verifikasi integritas dan rehearsal rollback biner/konfigurasi CasaOS lulus.** Seluruh layanan RAST, CasaOS, Docker, Samba, `/DATA`, dan `/etc/fstab` tetap utuh tanpa mutasi. Pada tingkat kode dan konfigurasi RAST yang berjalan di live host (`2a0e8e3`), scope `data` serta gate `backup-verified` dan `rollback-available` pada `GET /api/admin/storage/casaos/removal-readiness` masih tertutup (`false`) hingga perubahan kode/konfigurasi Phase 6 diotorisasi untuk deployment.

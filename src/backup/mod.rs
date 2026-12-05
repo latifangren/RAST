@@ -884,7 +884,8 @@ pub async fn verify(path: &Path) -> AppResult<Value> {
                                     expected_item.get("path").and_then(Value::as_str)
                                 else {
                                     mismatches.push(
-                                        "manifest-data.json has an entry without a path".to_string(),
+                                        "manifest-data.json has an entry without a path"
+                                            .to_string(),
                                     );
                                     data_valid = false;
                                     continue;
@@ -907,7 +908,9 @@ pub async fn verify(path: &Path) -> AppResult<Value> {
                                 match actual_digests.get(&full_key) {
                                     Some((size, sha))
                                         if Some(*size)
-                                            == expected_item.get("size").and_then(Value::as_u64)
+                                            == expected_item
+                                                .get("size")
+                                                .and_then(Value::as_u64)
                                             && Some(sha.as_str())
                                                 == expected_item
                                                     .get("sha256")
@@ -945,7 +948,8 @@ pub async fn verify(path: &Path) -> AppResult<Value> {
                         }
                     }
                 } else {
-                    mismatches.push("manifest-data.json has invalid scope/source/entries".to_string());
+                    mismatches
+                        .push("manifest-data.json has invalid scope/source/entries".to_string());
                     false
                 }
             }
