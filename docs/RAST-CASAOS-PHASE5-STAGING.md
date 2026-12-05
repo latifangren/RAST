@@ -1426,6 +1426,148 @@ generik tetap administratif pada shared daemon. Guardrail operator tidak
 menggantikan enforcement worker. Proteksi registration-only adopsi tidak
 melindungi container CasaOS dari seluruh endpoint Docker generik.
 
+## Investigasi read-only HTTP 400 alist setelah retry helper 6
+
+**5 Desember 2026, 18:11-18:23 WIB.** Otorisasi hanya investigasi dan
+pencatatan; tidak ada perbaikan implementasi, retry/enable helper, restart
+layanan, atau perubahan sumber native/AppData. Tidak mengakses direktori build
+CasaOS atau loop observasi terpisah. Kredensial tidak dipakai karena reproduksi
+HTTP tambahan tidak diperlukan untuk temuan ini.
+
+### Kesimpulan dan batas kepastian
+
+**Penyebab paling mungkin HTTP 400 retry #6 adalah penolakan interpolasi
+struktural pada bind source native `alist` yang masih mengandung `$AppID`.**
+Variabel yang disebut di sini adalah **nama token**, bukan nilai konfigurasi.
+Endpoint preview memakai renderer **safe adoption**, bukan sekadar parser YAML;
+renderer menuntut project name literal dan path/struktur yang sudah resolved.
+Ia tidak menyubstitusi variabel CasaOS pada mount tersebut sebelum pemeriksaan
+struktur. Dengan demikian helper bisa lolos handshake, tetapi preview tetap
+mengembalikan HTTP 400 setelah sumber dibaca.
+
+Temuan tersebut **direproduksi offline dengan fungsi Rust asli** terhadap
+sumber native saat investigasi. Namun body error historis 17:35:13 tidak
+tersimpan dan journal tidak mempunyai entri untuk request itu. Karena itu
+kesamaan pesan error historis tidak dapat dibuktikan langsung; statusnya
+**penyebab paling kuat didukung bukti**, bukan klaim telah membaca kembali
+body error lama. Sumber memiliki mtime lama dan pemeriksaan keamanan baca saat
+ini lolos, tetapi tidak ada hash/snapshot sumber pada tepat waktu request
+17:35:13 untuk membuktikan byte historisnya identik.
+
+### 1. Journal dan bukti retry
+
+- `journalctl -u rast.service`, **17:35:10-17:35:17 WIB**: **0 entri**;
+  perluasan **17:34:00-17:36:30 WIB** juga **0 entri**. Tidak ada pesan server
+  yang dapat dijadikan penyebab langsung 400.
+- Ini sesuai `src/error.rs:100-110`: `AppError::into_response` hanya mencatat
+  `request failed` otomatis ketika status **5xx**; 400 tetap menghasilkan JSON
+  `error.code`/`error.message`, tetapi tidak otomatis masuk journal tersebut.
+- Bukti retry dikonfirmasi: login **HTTP 200**, GET `alist` **HTTP 400** pada
+  **17:35:13.273243 WIB**; root/web handshake berhasil, nobody ditolak.
+  `h5-response-alist.json` sengaja tidak menyimpan raw body. Proyeksi frasa
+  allowlist tidak cukup untuk mengidentifikasi pesan generik mapping native.
+
+### 2. Jalur kode dan seluruh cabang HTTP 400 yang relevan
+
+| Tahap | Validasi/hasil |
+|---|---|
+| Nama app, `src/api/host_storage.rs:1511-1548` | Nama harus satu komponen aman, tidak hidden/traversal, panjang <=128. Invalid menghasilkan **400**; app tidak ditemukan hasilnya **404**. `alist` valid dan ditemukan. |
+| Pemilihan sumber, `src/api/host_storage.rs:1549-1563` | Compose lokal bila ada memakai Docker `compose_inspect`/map dan meneruskan error client tersebut; bila **tidak ada**, masuk `native_mapping`. Jalur lokal tidak dipilih untuk `alist`. |
+| Native helper, `src/host_storage/casaos_mapping.rs:18-42` | Nama native invalid atau helper error code `unsafe_casaos_source` menghasilkan **400**. Sumber tidak ada menghasilkan **404** pada caller. Helper unavailable/error lain menghasilkan **503**, bukan 400. |
+| Native reader, `src/host_storage/casaos_source.rs:18-45,82-106` | Open descriptor no-follow; ancestor root-owned tanpa group/world-write, app dir root-owned; file regular root-owned, single-link, tidak group/world-write, bounded, UTF-8. Mode app dir `0777` sendiri **diizinkan secara eksplisit**; jangan menyamakannya dengan kegagalan file safety. |
+| Mapping native, `src/host_storage/casaos_mapping.rs:45-66` | Memanggil `prepare_adoption(..., true)` sebelum membuat mapping. Semua error renderer dibungkus **400** dengan pesan kode: `cannot safely map native CasaOS configuration; review its Compose features and interpolation`. Parse YAML hasil renderer yang gagal juga **400**. |
+| Renderer, `src/casaos_store/template.rs:910-1119` | Memvalidasi project literal, sintaks `.env`, env_file/environment, path relatif tanpa traversal, interpolasi struktural, kompatibilitas fitur dan policy/Compose. `approve_overrides=true` tidak mengizinkan konfigurasi Unsupported atau interpolasi struktural. |
+
+Pemeriksaan penentu di `src/casaos_store/template.rs:1076-1092`: metadata
+`x-casaos` root dan environment service dikeluarkan dari dokumen struktural;
+jika representasi struktur tersebut **masih mengandung `$`**, renderer
+mengembalikan `BadRequest`. Pada `alist`, satu-satunya lokasi nilai bertanda `$`
+adalah **`services.alist.volumes[0].source`**, token **`$AppID`**. Ia tetap ada
+di struktur, sehingga pemeriksaan menolak sebelum klasifikasi fitur berikutnya.
+
+### 3. Korelasi data tanpa menampilkan sumber/rahasia
+
+- `/DATA/AppData/alist`: direktori **0755 root:root**, hanya subdirektori `data`,
+  tanpa Compose lokal atau symlink pada entry yang diperiksa.
+- Native `/var/lib/casaos/apps/alist/docker-compose.yml`: regular **0600
+  root:root**, single-link, **30304 byte**, bukan symlink. Mtime
+  **2 November 2026 03:42:20.975472 WIB**. SHA-256
+  `ce48604a8b9a7c31df445694f0b3ba583325bfa807f7ec5148ba2586efdafdb3`.
+  `.env` native **tidak ada**, sehingga reader memberikan dotenv kosong.
+- Ancestor `/var`, `/var/lib`, `/var/lib/casaos`, `/var/lib/casaos/apps` semuanya
+  root-owned **0755**. Open descriptor no-follow dan metadata file sesuai
+  syarat reader saat investigasi. App dir `alist` **0777 root:root** tidak
+  melanggar syarat khusus app dir pada kode tersebut.
+- YAML dapat diparse oleh parser Rust RAST asli, project name valid/literal,
+  satu service, tanpa environment/env_file service. Bind source absolute,
+  tanpa komponen parent, tetapi mengandung satu token `$AppID`; nilai path
+  lengkap, Compose dan `.env` tidak dicetak/disimpan.
+
+### 4. Replay offline dan uji pembeda dalam memori
+
+Probe diagnostik `/tmp/rast-http400-diagnose.rs` ditautkan ke library RAST
+cached `target/debug/deps/librast-a6c8ed49544fce19.rlib`, bukan memulai web atau
+helper. Ia hanya membaca source native ke memori dan memanggil parser/renderer.
+Tidak ada Cargo rebuild, Docker, mount, atau staging hasil renderer ke disk.
+Kode jalur terkait di HEAD identik dengan revisi biner fork terdokumentasi
+`78bdb5b` (`git diff --quiet` pada tujuh file terkait, exit 0). Hash executable
+web `/proc/2420891/exe` dan `/usr/local/bin/rast` tetap
+`f6564494a86f72c8db42b77bef9349a276a9e0d7a85ccb9e3c46d6db369a689d`.
+Replay library cached bukan capture ulang respons executable live.
+
+Perintah replay:
+
+```sh
+sudo -n /tmp/rast-http400-diagnose /var/lib/casaos/apps/alist/docker-compose.yml
+```
+
+Output aman, direproduksi beberapa kali:
+
+```text
+actual_yaml_parser=PASS
+bind_source_contains_AppID_variable=true
+in_memory_AppID_literal_probe=FAIL http_status=400 unsupported_features=true literal_identity_paths_error=false
+actual_prepare_adoption=FAIL http_status=400 literal_identity_paths_error=true
+```
+
+- Input **asli**: parser lolos, `prepare_adoption` menghasilkan **400**, dan
+  pesan persis cocok dengan literal kode di `template.rs:917`:
+  `adoption requires a literal Compose project name and fully resolved paths; review the original configuration first`.
+- Probe pembeda mengganti `$AppID` dengan literal `alist` **di salinan string
+  memori saja**: penolakan literal/path hilang; pemeriksaan berlanjut lalu
+  menghasilkan **400 Unsupported features** (`template.rs:1095-1098`). Ini
+  membuktikan interpolasi merupakan blocker awal pada input sekarang, tetapi
+  **tidak membuktikan substitusi satu token akan meluluskan mapping/adopsi**.
+  Penolakan fitur lanjutan belum dirinci dan bukan akar pertama yang diamati.
+- Tidak ada HTTP repro/login baru: helper sekarang tidak terpasang. GET dalam
+  keadaan tersebut berpotensi berhenti pada **503 sebelum renderer**, jadi
+  bukan reproduksi setara request retry #6. Tidak menyalakan helper untuk
+  menutup keterbatasan bukti historis.
+
+### 5. Hipotesis terurut dan bukti penolak
+
+| Hipotesis | Bukti pendukung | Bukti penolak/batas |
+|---|---|---|
+| **Interpolasi bind source ditolak renderer — paling kuat** | Token struktural ditemukan; parser asli lolos; renderer asli menghasilkan 400 yang cocok literal/path guard; substitusi RAM menghilangkan penolakan awal. | Body historis tidak tersedia; hasil berlaku pasti untuk sumber saat investigasi, inferensi kuat untuk 17:35:13. |
+| **Native source unsafe — alternatif lebih lemah** | Kode juga dapat memetakan `unsafe_casaos_source` ke 400. | Semua syarat descriptor/owner/mode/link/size saat investigasi lolos. Mode app dir 0777 diizinkan kode; handshake root/web lolos. Metadata saat persis request historis tidak direkam lengkap. |
+| **Fitur Compose Unsupported** | Probe sesudah substitusi RAM menghasilkan kategori ini. | Pada input asli penolakan interpolasi terjadi lebih dulu; bukan penjelasan pertama replay asli. Jangan menyimpulkan mapping akan lolos hanya dengan substitusi. |
+| **Nama/app hilang, YAML rusak, atau auth/helper unavailable** | Dapat menggagalkan endpoint secara umum. | Nama/project valid, app/file ada, parser asli lolos; app hilang biasanya 404, auth 401/403, unavailable 503. Bukti handshake dan login lolos serta status 400 tidak mendukung ini sebagai penyebab utama. |
+
+### Hasil akhir dan bukti
+
+Tidak ada fix/retry helper. Web tetap PID **2420891**/`NRestarts=0`, CasaOS
+**2951606**/`0`, worker **2420789**/`0`; helper **not-found/inactive, PID 0**
+pada pemeriksaan akhir. Tidak ada POST adopt/import/lifecycle, restart,
+perubahan konfigurasi, file data, container, biner atau prune.
+
+Bukti tambahan tersanitasi:
+`/var/backups/rast-storage-retry6-swm0652z/http400-investigation/findings.json`
+(parent **0700**, file **0600**), beserta `offline-probe.rs` (**0600**) agar
+probe dapat diperiksa/dibangun ulang. JSON berisi hash/metadata sumber, output
+replay aman, hash probe, dan batas bukti; tidak berisi Compose/source native,
+body mentah, kredensial, cookie atau token. **Menunggu keputusan owner; tidak
+ada perbaikan otomatis.**
+
 ## Retry helper 6: harness diperbaiki, H5 HTTP 400 dan rollback
 
 **5 Desember 2026, 17:30-17:36 WIB.** Pengguna mengotorisasi dua bagian
