@@ -1426,6 +1426,73 @@ generik tetap administratif pada shared daemon. Guardrail operator tidak
 menggantikan enforcement worker. Proteksi registration-only adopsi tidak
 melindungi container CasaOS dari seluruh endpoint Docker generik.
 
+## Retry helper 4: quiescence lolos, berhenti sebelum H3 karena crash CasaOS
+
+**Hasil 5 Desember 2026: STOP sebelum H3; helper belum dipasang.** Setelah
+pengguna mematikan PC Windows dan menetapkan jendela UI eksklusif, pemeriksaan
+langsung tidak lagi menemukan koneksi established ke `192.168.100.40:8720`.
+H1/H2 lolos pada baseline fresh **08:37:36–08:37:37 WIB**. Aktivasi belum
+langsung dilakukan karena otorisasi login khusus H5 masih ditunggu; tidak
+ada kredensial/sesi Docker yang dipakai ulang. Setelah pengguna memberikan
+otorisasi H5, pemeriksaan ulang sebelum H3 menemukan crash CasaOS baru.
+Sesuai aturan berhenti saat gagal/terganggu, agen tidak mengganti baseline
+secara diam-diam dan tidak menjalankan H3-H6.
+
+### Baseline dan drift yang terverifikasi
+
+| Layanan | Baseline 08:37 WIB | Pemeriksaan 08:56–08:57 WIB |
+|---|---|---|
+| `rast.service` | PID **2420891**, NRestarts **0**, mulai **06:10:12 WIB** | Identik; tidak direstart |
+| `rast-worker.service` | PID **2420789**, NRestarts **0**, mulai **06:10:11 WIB** | Identik; tetap active, disabled saat boot |
+| `casaos.service` | PID **2482265**, NRestarts **23**, mulai **07:24:35 WIB** | PID **2554887**, NRestarts **24**, mulai **08:55:20 WIB** |
+| `rast-storage-helper.service` | not-found/inactive, PID **0** | Identik; pemasangan/start tidak dicoba |
+
+Journal `casaos.service` merekam urutan berikut pada **08:55:20 WIB**:
+
+```text
+casaos[2482265]: fatal error: found pointer to free object
+casaos.service: Main process exited, code=exited, status=2/INVALIDARGUMENT
+casaos.service: Failed with result 'exit-code'.
+casaos.service: Scheduled restart job, restart counter is at 24.
+Started casaos.service - CasaOS Main Service.
+```
+
+**CasaOS masih crash.** Kejadian ini mendahului pemasangan helper dan login
+H5, sehingga tidak merupakan bukti kegagalan helper atau akibat aktivasi
+helper. Dampaknya pada retry ini adalah perubahan baseline layanan sebelum
+H3; handshake dan mapping belum diuji. Identitas **2482265/23** tetap benar
+sebagai baseline historis 08:37, bukan identitas live setelah 08:55:20.
+
+### Preservasi dan bukti
+
+Pemeriksaan read-only **08:57:10 WIB** membandingkan field baseline tersimpan:
+
+- Tetap **10 container / 7 running**; ID, nama, state, image ID, `StartedAt`,
+  dan `RestartCount` seluruh container identik.
+- `storage_operations=[]` dan `managed_mounts=[]` melalui SQLite read-only
+  dengan `query_only=ON`; tidak ada perubahan row.
+- Hash biner, konfigurasi RAST, fstab, unit/drop-in web/worker dan file Samba
+  yang tercatat, metadata path, identitas serta membership grup tetap sama.
+- Hash mountinfo host dan namespace web tetap identik; baseline web **72 entry**.
+- Koneksi established ke port **8720** tetap **0**. Pemblokir Windows sebelumnya
+  tidak ditemukan; penghentian kali ini bukan kegagalan gate koneksi.
+- **13 pemeriksaan preservasi cocok; satu berbeda: identitas CasaOS.** Ini
+  pemeriksaan penghentian sebelum H3, **bukan klaim H6 PASS**.
+
+Bukti root-only di `/var/backups/rast-storage-retry4-jzn96rdz/`:
+`baseline.json` dan `pre-h3-stop-verification.json`; direktori **0700**, file
+**0600**. Bukti hanya berisi metadata allowlist dan marker journal crash,
+bukan respons API mentah, Compose, `.env`, password, cookie, atau token.
+
+**Rollback tidak diperlukan:** tidak ada `storage enable`, unit/helper baru,
+atau perubahan privileged yang harus dibatalkan; `storage disable` tidak
+dijalankan. H4/H5 tidak dicoba dan tidak ada login menggunakan kredensial
+H5. Tidak ada POST import/adopt/install/handover/lifecycle, restart web,
+mount/unmount, perubahan fstab/SMB, atau penghapusan tree/database. Checklist
+helper dan mapping sembilan app tetap terbuka. Retry berikutnya memerlukan
+baseline fresh dengan identitas CasaOS aktual dan quiescence yang diperiksa
+ulang; tidak ada retry otomatis.
+
 ## Retry helper 08:19 WIB masih terblokir koneksi klien Windows
 
 **Hasil 5 Desember 2026: BLOCKED H1; H2-H6 tidak dijalankan.** Pengguna
