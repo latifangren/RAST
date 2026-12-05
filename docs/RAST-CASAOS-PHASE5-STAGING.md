@@ -1426,6 +1426,55 @@ generik tetap administratif pada shared daemon. Guardrail operator tidak
 menggantikan enforcement worker. Proteksi registration-only adopsi tidak
 melindungi container CasaOS dari seluruh endpoint Docker generik.
 
+## Retry helper 08:09 WIB berhenti pada koneksi established
+
+**Hasil 5 Desember 2026: BLOCKED H1; H2-H6 tidak dijalankan.** Pengguna
+menjamin jendela UI eksklusif sebagai operator, tetapi mensyaratkan pemeriksaan
+fresh dan berhenti jika ada koneksi established. Pemeriksaan langsung pada
+**08:09:20 WIB**, bukan hasil VM atau baseline 07:23, menemukan:
+
+| Sumber klien | Tujuan listener | Status | Proses server |
+|---|---|---|---|
+| **192.168.100.115:60812** | **192.168.100.40:8720** | **ESTABLISHED** | `rast`, PID **2420891**, fd **23** |
+
+Perintah pemeriksaan: `sudo ss -Htnp state established '( sport = :8720 )'`.
+Koneksi yang sama masih tercatat dalam baseline baru **08:09:35 WIB**.
+Keberadaan koneksi tidak membuktikan pengguna sedang melakukan mutasi storage;
+namun koneksi itu melanggar gate eksplisit retry ini. Agen tidak memutus koneksi,
+memasang firewall, atau menunggu lalu mencoba aktivasi otomatis.
+
+### Baseline fresh dan batas eksekusi
+
+Inventaris H1 diambil ulang dari host: metadata path/unit/drop-in/socket dan
+akun web, hash executable/konfigurasi/fstab/Samba, operasi storage dan desired
+mount metadata, mountinfo, serta metadata container. Fingerprint tambahan
+konfigurasi CasaOS dan drop-in disimpan tanpa isinya. Tidak ada hasil 07:23
+yang digunakan sebagai baseline perbandingan retry ini.
+
+- `storage_operations=[]`, `managed_mounts=[]`, sehingga **0 operasi in-flight**.
+  Pembacaan SQLite memakai `mode=ro` dan `PRAGMA query_only=ON`.
+- Helper masih **not-found/inactive**, PID **0**, NRestarts **0**; tidak ada
+  pemasangan, enable-at-boot, start, atau rollback helper yang dijalankan.
+- RAST tetap PID **2420891**, worker **2420789**, CasaOS **2367609**;
+  NRestarts masing-masing **0 / 0 / 22**. Web tidak direstart dan
+  `docker_enabled=true` tidak diubah.
+- Container tetap **10 total / 7 running**. Pemeriksaan **08:10:02 WIB** terhadap
+  baseline **08:09:35 WIB** mengonfirmasi metadata container termasuk
+  StartedAt/RestartCount, layanan, hash baseline, dan mountinfo shell identik;
+  kedua tabel storage tetap kosong.
+- Namespace shell **56 entri** dan namespace web **72 entri** dicatat terpisah.
+  Pemeriksaan ini bukan H6 dan tidak memvalidasi akses user web ke helper.
+
+Tidak ada login, GET mapping native, POST mutasi, perubahan permission/group,
+atau pembacaan sumber native/Compose/`.env`/environment proses. H2-H6 harus
+menunggu pemeriksaan H1 baru yang lolos; tidak ada retry otomatis.
+
+Bukti root-only baru: `/var/backups/rast-storage-h1-20261205-8zk2cotq/`,
+direktori **0700**, file **0600**, berisi `baseline.json` dan
+`fresh-h1-recheck.json`. Kredensial, cookie, Compose, `.env`, dan respons sumber
+native tidak disimpan. Operator perlu mengidentifikasi koneksi dari
+**192.168.100.115:60812** sebelum jendela retry berikutnya.
+
 ## Setup storage helper berhenti pada H1: quiescence belum terjamin
 
 **Hasil 5 Desember 2026, 07:23 WIB: BLOCKED pada gate H1; helper tidak
