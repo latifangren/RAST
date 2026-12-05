@@ -1426,7 +1426,80 @@ generik tetap administratif pada shared daemon. Guardrail operator tidak
 menggantikan enforcement worker. Proteksi registration-only adopsi tidak
 melindungi container CasaOS dari seluruh endpoint Docker generik.
 
+## Setup storage helper berhenti pada H1: quiescence belum terjamin
+
+**Hasil 5 Desember 2026, 07:23 WIB: BLOCKED pada gate H1; helper tidak
+dipasang, diaktifkan saat boot, atau dijalankan.** Pengguna sudah mengizinkan
+H1-H6 beserta rollback dan efek enable-at-boot H3. Persetujuan itu tidak
+menghapus gate quiescence: jika permintaan storage baru tidak dapat dicegah,
+helper tidak boleh dinyalakan. Rencana historis berada di seksi berikutnya.
+
+### Temuan dan baseline read-only
+
+- Pada 07:21 WIB, listener web `192.168.100.40:8720` masih aktif dengan tiga
+  koneksi TCP established dari klien LAN lain. Pada snapshot 07:23:06 WIB,
+  satu koneksi tersebut masih established. Ini **bukan bukti ada mutasi
+  storage**, tetapi akses masuk belum dibatasi selama jendela helper.
+- Pemeriksaan kode tidak menemukan kontrol admission/maintenance khusus
+  storage yang dapat diterapkan pada proses web berjalan. Belum ada mekanisme
+  atau koordinasi operator yang menjamin permintaan mutasi baru tidak masuk.
+  Memeriksa antrean kosong saja tidak menutup race setelah helper aktif.
+- `storage_operations` dan `managed_mounts` masing-masing **0 row**, dibaca
+  menggunakan koneksi SQLite `mode=ro` dan `PRAGMA query_only=ON`.
+  Tidak ada row operasi atau desired mount yang diubah.
+- `rast.service` tetap active/running, PID **2420891**, NRestarts **0**,
+  mulai **06:10:12 WIB**. Akun web `rast` UID **996**, GID **986**, hanya grup
+  `rast`. Data directory `/var/lib/rast` dimiliki UID/GID **996:986**.
+- `rast-worker.service` tetap active/running, PID **2420789**, NRestarts **0**,
+  mulai **06:10:11 WIB**, unit tetap disabled saat boot.
+- Helper `LoadState=not-found`, MainPID **0**, NRestarts **0**, inactive;
+  unit, drop-in, parent runtime, dan socket helper belum ada.
+- Baseline container **10 total / 7 running**. Metadata ID, status, StartedAt,
+  RestartCount, dan image ID disimpan tanpa membaca environment container.
+- Mountinfo shell **56 entri**; namespace proses web **72 entri**. Bukti
+  menyimpan identitas/flag mount shell dan fingerprint namespace web,
+  bukan klaim bahwa kedua namespace sama.
+- SHA-256 executable `/usr/local/bin/rast`:
+  `f6564494a86f72c8db42b77bef9349a276a9e0d7a85ccb9e3c46d6db369a689d`.
+  SHA-256 `/etc/rast/rast.toml`:
+  `3c90b61120eaa3687e1fdc7fc171453f6aab689617688bd6663b35313deef9d5`.
+  `docker_enabled=true` tetap dipertahankan dari retry Docker yang lolos.
+- Metadata path, unit/drop-in, akun, hash fstab/konfigurasi Samba, dan konfigurasi
+  RAST dicatat tanpa menampilkan isi rahasia. Path statis yang diamati tersedia;
+  ini hanya inventaris H1, **bukan kelulusan gate identitas/permission H2**.
+
+### Batas eksekusi dan preservasi
+
+**H2-H6 tidak dijalankan.** Tidak ada `storage enable`, `storage status`,
+login baru, GET mapping native, installer, perubahan permission/group,
+`daemon-reload`, restart web, aturan firewall, atau pemutusan koneksi klien.
+Tidak ada pembacaan sumber native, Compose, `.env`, atau environment proses.
+Rollback helper tidak diperlukan karena pemasangan/start belum terjadi;
+`storage disable` juga tidak dijalankan terhadap state yang belum dipasang.
+
+Pemeriksaan ulang read-only pada **07:23:45 WIB** mengonfirmasi layanan
+RAST/worker/helper/CasaOS tidak berubah, seluruh 10 container memiliki metadata
+identik termasuk StartedAt/RestartCount, hash konfigurasi/fstab/Samba/biner dan
+mountinfo shell identik, serta kedua tabel storage tetap kosong. CasaOS tetap
+PID **2367609**, NRestarts **22**. Pemeriksaan ini bukan H6 dan tidak membuktikan
+handshake/mapping, adopsi, mount, SMB, autostart, atau cutover.
+
+Bukti lokal root-only: `/var/backups/rast-storage-h1-20261205-gqe2k1n0/`,
+direktori **0700**, file **0600**, berisi `baseline.json` dan
+`h1-preservation-recheck.json`. Tidak ada kredensial/cookie, source native,
+Compose, atau nilai environment yang disimpan di bukti atau git.
+
+**Syarat melanjutkan:** tetapkan jendela quiescence bersama operator atau scope
+kontrol ingress sementara yang terverifikasi, termasuk pemulihannya, tanpa
+restart web. Menutup satu tab saja atau melihat antrean kosong belum menjamin
+semua producer berhenti. Setelah quiescence terjamin, ulangi baseline H1 lalu
+jalankan gate H2 sebelum aktivasi H3. Tidak ada retry helper otomatis.
+
 ## Rencana setup storage helper native CasaOS — belum dieksekusi
+
+> Status persetujuan di bawah adalah catatan saat rencana disusun.
+> H1-H6 sudah diotorisasi pada 5 Desember 2026; eksekusi berhenti pada gate H1.
+> Lihat [hasil pemeriksaan](#setup-storage-helper-berhenti-pada-h1-quiescence-belum-terjamin).
 
 **Hanya rencana, membutuhkan persetujuan terpisah.** Otorisasi Docker tidak
 meliputi storage helper. Tidak ada pemasangan/start/enable helper, perubahan
