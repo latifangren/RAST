@@ -1426,6 +1426,108 @@ generik tetap administratif pada shared daemon. Guardrail operator tidak
 menggantikan enforcement worker. Proteksi registration-only adopsi tidak
 melindungi container CasaOS dari seluruh endpoint Docker generik.
 
+## Scan read-only 20 app CasaOS untuk kandidat gate H5
+
+**5 Desember 2026, 18:48-19:06 WIB.** Scan offline dan read-only dilakukan
+terhadap 20 app hasil `scan_appdata()` setelah diagnosis HTTP 400 `alist`
+(`0beed8f`). Tidak ada helper dipasang atau dijalankan, tidak ada login/GET
+HTTP live, tidak ada Cargo rebuild, Docker, mount, staging disk, restart
+layanan, atau perubahan `/DATA`, Compose, maupun biner CasaOS.
+
+### Metode dan cakupan verifikasi
+
+- Probe offline `/tmp/rast-h5-candidate-scan.rs` ditautkan ke library RAST
+  cached `target/debug/deps/librast-a6c8ed49544fce19.rlib` (revisi kode jalur
+  terkait identik dengan `78bdb5b`). Probe membaca sumber native di
+  `/var/lib/casaos/apps/<app>/docker-compose.yml` (dan `.env` bila ada) ke
+  memori saja, memeriksa Compose lokal di `/DATA/AppData/<app>`, mendeteksi
+  token `$` struktural (nama token saja, tanpa nilai), lalu memanggil
+  `yaml::parse_yaml`, `template::prepare_adoption(..., true)`, dan rantai
+  mapping `casaos::map_compose`.
+- Untuk empat app yang lolos `prepare_adoption`, probe tambahan
+  `/tmp/rast-native-mapping-verify.rs` menjalankan body persis
+  `map_native_source` beserta syarat keamanan reader `casaos_source::read`
+  (ancestor root-owned tanpa group/world-write `0o022`, app dir root-owned,
+  file regular root-owned, `nlink=1`, tanpa `0o022`, non-symlink, <= 512 KiB).
+- Isi mentah Compose, `.env`, nilai konfigurasi, kredensial, dan cookie tidak
+  dicetak atau disimpan.
+
+### Tabel hasil scan (20 app)
+
+Seluruh 20 direktori AppData di `/DATA/AppData/<app>` **tidak memiliki Compose
+lokal**. Sebelas app juga tidak memiliki `/var/lib/casaos/apps/<app>/docker-compose.yml`
+sehingga belum bisa memakai jalur native ini.
+
+| App | Compose lokal | Sumber native | `$` struktural | `prepare_adoption` | `map_native_source` & reader safety | Kompleksitas (svc/vol/port) |
+|---|---|---|---|---|---|---|
+| `9router-go` | Tidak | Ada | Tidak | **LOLOS** | `map_native_source` LOLOS, **reader safety GAGAL** (dir/file UID 1000, file mode `0664`) | 1 / 1 / 1 |
+| `alist` | Tidak | Ada | Ya (`$AppID`) | **400 literal-path** | Tidak dijalankan | 1 / 2 / 1 |
+| `anaconda3` | Tidak | Ada | Ya (`$AppID`) | **400 literal-path** | Tidak dijalankan | 1 / 1 / 1 |
+| `bazarr` | Tidak | Tidak | — | Tidak ada sumber native | — | — |
+| `big-bear-dockhand` | Tidak | Ada | Ya (`$AppID`) | **400 literal-path** | Tidak dijalankan | 1 / 2 / 1 |
+| `big-bear-seerr` | Tidak | Tidak | — | Tidak ada sumber native | — | — |
+| `blinko` | Tidak | Ada | Ya (`$AppID`) | **400 environment interpolation** (`error lain`) | Tidak dijalankan | 2 / 2 / 1 |
+| `casaos-cloudflared` | Tidak | Tidak | — | Tidak ada sumber native | — | — |
+| `config` | Tidak | Tidak | — | Tidak ada sumber native | — | — |
+| `crawl4ai` | Tidak | Tidak | — | Tidak ada sumber native | — | — |
+| `gopeed` | Tidak | Ada | Tidak | **LOLOS** | **LOLOS** (keduanya) | 1 / 2 / 1 |
+| `jellyfin` | Tidak | Tidak | — | Tidak ada sumber native | — | — |
+| `multica` | Tidak | Ada | Tidak | **LOLOS** | **LOLOS** (keduanya) | 3 / 2 / 2 |
+| `n8n` | Tidak | Tidak | — | Tidak ada sumber native | — | — |
+| `obsidian` | Tidak | Ada | Ya (`$AppID`) | **400 environment interpolation** (`error lain`) | Tidak dijalankan | 1 / 1 / 2 |
+| `prowlarr` | Tidak | Ada | Tidak | **LOLOS** | **LOLOS** (keduanya) | 1 / 1 / 1 |
+| `pycharm` | Tidak | Tidak | — | Tidak ada sumber native | — | — |
+| `qbittorrent` | Tidak | Tidak | — | Tidak ada sumber native | — | — |
+| `radarr` | Tidak | Tidak | — | Tidak ada sumber native | — | — |
+| `sonarr` | Tidak | Tidak | — | Tidak ada sumber native | — | — |
+
+Ringkasan kategori:
+- **3 app lolos penuh** (`prowlarr`, `gopeed`, `multica`): tanpa Compose lokal,
+  tanpa `$` struktural, lolos `prepare_adoption`, lolos `map_native_source`, dan
+  lolos pemeriksaan keamanan file reader.
+- **1 app lolos renderer tetapi tertolak reader safety** (`9router-go`): file
+  native dimiliki UID 1000 (bukan root) dengan mode `0664` (group-writable),
+  sehingga bila diuji live melalui helper akan ditolak oleh `casaos_source::read`
+  (`unsafe_casaos_source` → HTTP 400).
+- **5 app ditolak `prepare_adoption` dengan HTTP 400**: `alist`, `anaconda3`,
+  `big-bear-dockhand` (`400 literal-path` karena `$AppID` di struktur), serta
+  `blinko` dan `obsidian` (`400 environment interpolation` karena referensi
+  `$AppID` pada blok environment).
+- **11 app tidak memiliki sumber native** di `/var/lib/casaos/apps/<app>/docker-compose.yml`.
+
+### Rekomendasi kandidat H5 (belum dieksekusi)
+
+1. **Kandidat utama: `prowlarr`**
+   - Tanpa Compose lokal di `/DATA/AppData/prowlarr`; sumber native
+     `/var/lib/casaos/apps/prowlarr/docker-compose.yml` (`15444` byte, SHA-256
+     `dbd998f792d0b1342be1b12ab9961c487ff126adde37504c541b39fc152a8b9b`, tanpa
+     `.env`).
+   - Tidak mengandung `$` struktural; lolos syarat keamanan reader (`uid=0`,
+     file `0600`, `nlink=1`, non-symlink, dir `0777` diizinkan kode), lolos
+     `prepare_adoption`, dan lolos `map_native_source`.
+   - Paling sederhana di antara semua kandidat yang lolos penuh: **1 service,
+     1 volume, 1 port**.
+2. **Kandidat cadangan: `gopeed`**
+   - Tanpa Compose lokal di `/DATA/AppData/gopeed`; sumber native
+     `/var/lib/casaos/apps/gopeed/docker-compose.yml` (`38272` byte, SHA-256
+     `f17a930868438d911682eb9046e834a837d666fd8619b38b113d2abc36c05dc6`, tanpa
+     `.env`).
+   - Tidak mengandung `$` struktural; lolos syarat keamanan reader (`uid=0`,
+     file `0600`, `nlink=1`, non-symlink), `prepare_adoption`, dan
+     `map_native_source`.
+   - Lebih sederhana dari `multica` (**1 service, 2 volume, 1 port** vs
+     `multica` dengan **3 service, 2 volume, 2 port**). `9router-go` tidak
+     dipilih karena gagal syarat kepemilikan/permission reader.
+
+### Batas dan kondisi host
+
+Scan ini hanya rekomendasi offline; **retry helper tidak dijalankan dan tetap
+memerlukan persetujuan terpisah dari owner**. Seluruh layanan host tetap tidak
+berubah saat scan berakhir: `rast.service` PID **2420891** (`NRestarts=0`),
+`casaos.service` PID **2951606** (`NRestarts=0`), `rast-worker.service` PID
+**2420789** (`NRestarts=0`), dan `rast-storage-helper.service` tetap
+**not-found/inactive** (`MainPID=0`).
+
 ## Investigasi read-only HTTP 400 alist setelah retry helper 6
 
 **5 Desember 2026, 18:11-18:23 WIB.** Otorisasi hanya investigasi dan
