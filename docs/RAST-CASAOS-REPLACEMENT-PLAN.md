@@ -325,27 +325,28 @@ Dokumen ini menjadi roadmap teknis untuk mengembangkan fork **`dev-rastplus`** a
 
 ## Phase 7 — Staged Cutover, Decommissioning CasaOS & Kesiapan Rilis Fork
 
-**Tujuan:** Mengalihkan operasional harian sepenuhnya ke RAST+, menonaktifkan/melepas CasaOS secara terkendali, dan memverifikasi sistem end-to-end. `dev-rastplus` adalah branch default fork ini; tidak ada target PR ke upstream.
+**Tujuan:** Alihkan operasional harian dari CasaOS ke desktop RAST+ menggunakan **shortcut/kartu + Docker worker**. Docker tetap menjalankan container dan kebijakan restart-nya. Pergantian UI tidak memerlukan pemindahan kepemilikan Compose atau pembuatan ulang container. `dev-rastplus` adalah branch default fork ini; tidak ada target PR ke upstream.
 
-**Dependensi:** Phase 5, Phase 6.
+**Keputusan owner, 6 Desember 2026:** Container CasaOS sudah bisa dikelola sebagai container Docker, termasuk melalui Dockhand. Nilai khusus CasaOS yang perlu digantikan adalah pengalaman katalog, instalasi, dan akses WebUI. Karena itu, **adopsi penuh (`casa-store adopt`), `handover-autostart`, dan gate `apps-handed-over` dicabut sebagai syarat cutover**. Renderer, `prepare_adoption`, pencocokan identitas, dan kode handover tetap di repo, tetapi bukan bagian jalur cutover ini. Penilaian lama yang mewajibkan adopsi tidak menjadi penghalang lagi. Tahap redefinisi dan pengukuran ini tidak mengubah kode atau host.
 
-### Checklist Implementasi
-- [ ] **Gate sebelum cutover:** bukti Phase 5 dan Phase 6 ditautkan dalam change record; semua gate `removal-readiness` lulus; backup `/DATA` dan rollback CasaOS sudah diuji end-to-end di staging.
-- [ ] **Persetujuan dan jadwal:** rencana perubahan, dampak layanan, cara rollback, serta window pemeliharaan disetujui sebelum perubahan host.
-- [ ] **Pre-Cutover Checklist (`GET /api/admin/storage/casaos/removal-readiness`):**
-  - Semua gate bernilai `satisfied: true` (backup `/DATA` terverifikasi, snapshot rollback ada, semua mount non-`/DATA` sudah diadopsi, semua app yang dipakai sudah diimpor & handover autostart, tidak ada port conflict).
-- [ ] **Cutover Bertahap (Reversible Dulu sebelum Remove):**
-  - **Tahap A (Soft Cutover / Freeze CasaOS):** Hentikan dan disable service CasaOS (`casaos*.service`), matikan `include=/etc/samba/smb.casa.conf` di `/etc/samba/smb.conf` dan aktifkan `include=/etc/samba/smb.rast.conf`, lalu reboot uji atau jalankan operasional penuh lewat RAST selama masa pengamatan.
-  - **Tahap B (Final Decommission):** Implementasikan aksi aman di balik `POST /api/admin/storage/casaos/remove` (mengarsipkan state CasaOS, membersihkan unit/service CasaOS bila dipilih, tetap membiarkan `/DATA` utuh tanpa penghapusan data pengguna).
-- [ ] **Pengujian Akhir End-to-End:**
-  - `cargo test --lib` dan `cargo test --tests` lolos semua.
-  - `npm --prefix frontend run build` dan browser tests (`frontend/tests/browser/`) lolos.
-  - `tests/host-storage-smoke.sh` + smoke test CasaOS Store & Samba lolos.
-  - Verifikasi reboot: setelah reboot PC, seluruh mount RAST, SMB shares, dan app Docker dari CasaOS Store berjalan otomatis sesuai konfigurasi tanpa ada service CasaOS yang hidup.
-- [ ] **Dokumentasi & kesiapan rilis fork:**
-  - Perbarui `CHANGELOG.md`, `docs/API.md`, `docs/HOST_STORAGE.md`, dan dokumentasi `CasaOS App Store` & `SMB Shares`.
-  - Pastikan CI berjalan di `dev-rastplus`. Sebelum rilis fork pertama, selaraskan installer, updater, dan attestation dengan repo fork, lalu uji artefak di staging. Ini bukan persetujuan deploy ke host aktif.
+**Dependensi:** Phase 6 dan bukti Phase 5 yang tetap relevan untuk storage, mount, dan rollback; bukan kelulusan jalur adopsi aplikasi. Lihat [hasil pengukuran model sederhana](RAST-CASAOS-PHASE5-STAGING.md#phase-7-model-sederhana-shortcut-dan-docker-6-desember-2026).
 
-### Kriteria Penerimaan (Acceptance Criteria)
-- [ ] PC beroperasi 100% di atas RAST+ (Dual App Store berjalan berdampingan, NAS Storage & Samba berfungsi aman, seluruh container lama & baru dikelola RAST) tanpa ketergantungan CasaOS.
-- [ ] Semua test otomatis, build produksi, dan verifikasi pasca-reboot lolos.
+### Gate model sederhana
+
+| Gate | Bukti lulus yang diperlukan |
+|---|---|
+| A. Inventaris Docker | Worker RAST melihat semua container, termasuk yang berhenti; cocokkan ID dan state dengan Docker. Inventaris Compose/AppData tanpa container dipisahkan dari workload; jangan membuat container hanya untuk memenuhi inventaris. |
+| B. Akses per aplikasi | Setiap workload aktif punya shortcut atau kartu. Jika ada WebUI/layanan yang memang perlu dibuka, verifikasi URL, kepemilikan port, dan akses dari klien; untuk workload headless, kartu status/lifecycle tanpa URL sudah sesuai. Jangan membuka port baru untuk memenuhi gate. |
+| C. Lifecycle Docker | Buktikan `logs`, `stop`, dan `start` pada container yang sama melalui worker, termasuk kembalinya WebUI atau health dan tidak adanya perubahan pada workload lain. Uji mutasi di staging atau di jendela yang disetujui; log yang sukses saja tidak meluluskan gate ini. |
+| D. Startup setelah reboot | Cocokkan `HostConfig.RestartPolicy` dengan `restart` di Compose native bila ada. Sepakati container yang harus hidup atau tetap berhenti. Buktikan pada reboot terjadwal bahwa Docker menyalakan workload yang diharapkan tanpa CasaOS maupun mesin autostart RAST. Verifikasi juga worker RAST tersedia setelah boot agar pengelolaan tetap bisa dipakai. |
+| E. SMB | Ikuti [Jalur B](RAST-CASAOS-PHASE5-STAGING.md#jalur-b-migrasi-enam-share-samba) tanpa perubahan: inventaris, impor nonaktif, uji staging per share, switch include atomik, verifikasi klien, dan rollback. Jadwalkan terpisah dari perubahan workload. |
+| F. Katalog instalasi baru | Catat cakupan sumber dan kompatibilitas katalog RAST, lalu uji satu alur pilih → install → jalankan → buka WebUI/kartu di staging. Daftar sumber yang gagal atau template yang tidak kompatibel perlu diselesaikan atau diterima eksplisit oleh owner; tidak perlu mengadopsi container lama untuk menguji katalog. |
+
+### Checklist implementasi dan penerimaan
+
+- [ ] Tautkan bukti backup `/DATA`, rollback CasaOS, dan preservasi storage Phase 6 ke change record. Pastikan mount/port yang dibutuhkan tetap berfungsi. Endpoint `GET /api/admin/storage/casaos/removal-readiness` tetap sumber bukti untuk gate pemulihan/storage yang relevan; pada kode saat ini `ready` masih mencakup gate lama. Jangan mensyaratkan `ready=true` untuk **soft cutover model baru**, memalsukan status adopsi, atau melewati pengamanan endpoint penghapusan.
+- [ ] Lengkapi bukti pra-cutover untuk A–E, termasuk rehearsal reboot Docker-only dan switch/rollback Samba di staging. Uji katalog dan catat gap serta keputusan owner untuk F. Dapatkan persetujuan eksplisit atas dampak, jendela, dan rollback sebelum perubahan live; verifikasi reboot live dan akses klien pada observasi Tahap A, bukan pada tahap pengukuran.
+- [ ] **Tahap A, soft cutover reversibel:** jalankan Jalur B sebagai perubahan tersendiri. Setelah gate pra-cutover lulus dan owner menyetujui jendela, hentikan/nonaktifkan layanan CasaOS yang disetujui untuk periode observasi; buktikan operasi Docker/RAST, mount, dan SMB tetap berjalan. Rencanakan uji reboot dengan bukti Docker-only. Saat ada regresi, gunakan rollback yang disepakati; jangan hapus container, volume, atau data.
+- [ ] **Tahap B, final decommission:** di luar persetujuan saat ini. Rancang dan telaah terpisah kontrak keamanan `POST /api/admin/storage/casaos/remove` agar konsisten dengan gate baru sebelum mempertimbangkan aksi remove. Simpan snapshot state, pertahankan `/DATA` dan artefak Docker/Compose yang masih dibutuhkan, dan minta persetujuan baru.
+- [ ] Jalankan `cargo test --lib`, `cargo test --tests`, build produksi frontend, browser tests, dan smoke test storage, katalog, dan Samba sebelum rilis. Catat bukti pasca-reboot dan hasil observasi; operasi harian tidak boleh bergantung pada service CasaOS yang dihentikan.
+- [ ] Untuk kesiapan rilis fork, perbarui `CHANGELOG.md`, `docs/API.md`, `docs/HOST_STORAGE.md`, dan dokumentasi katalog/SMB. Pastikan CI berjalan di `dev-rastplus`; selaraskan installer, updater, dan attestation dengan repo fork, lalu uji di staging. Ini bukan izin deploy ke host aktif.

@@ -13,7 +13,61 @@ keseluruhan **gagal**: konflik port tidak ditolak dan impor metadata layout
 native CasaOS mengembalikan 404. Handover lifecycle nyata, autostart saat boot,
 dan penghapusan CasaOS tetap belum terbukti.
 
+## Phase 7: model sederhana shortcut dan Docker (6 Desember 2026)
+
+**Keputusan owner:** Ganti jalur adopsi dengan **shortcut/kartu + Docker worker**. Container CasaOS sudah bisa dikelola oleh Docker atau Dockhand tanpa memindahkan kepemilikan Compose. Yang perlu digantikan dari CasaOS adalah akses aplikasi lewat desktop dan pengalaman katalog untuk instalasi baru. **`casa-store adopt`, `handover-autostart`, dan gate `apps-handed-over` dicabut sebagai syarat cutover.** Kode adopsi, renderer, pencocokan identitas, dan handover tetap di repo; tidak ada kode yang diubah. Hasil Phase 7.0 dan pilot Prowlarr di bawah adalah catatan historis, bukan penghalang adopsi untuk rencana baru. [Jalur B Samba](#jalur-b-migrasi-enam-share-samba) tetap berlaku tanpa perubahan. Belum ada persetujuan soft cutover atau remove dari tahap ini.
+
+### Pengukuran live hanya-baca (06:37–06:39 WIB)
+
+Worker `ps-all` sebagai akun layanan `rast` mengembalikan **10 container: 7 running, 3 exited**. Set lengkap ID dan state cocok dengan Docker. Worker `container-logs` mengembalikan satu baris untuk masing-masing dari 10 container; isi log tidak dicatat. `docker inspect` menyediakan restart policy dan binding aktual. Untuk delapan container berlabel Compose CasaOS, path di tabel berasal dari `com.docker.compose.project.config_files`; field `services.<service>.restart` dibaca dari file native di `/var/lib/casaos/apps/` dan cocok **8/8** dengan Docker. Dua container EarnApp tidak punya label Compose atau file native yang bisa dicocokkan. Pembacaan shortcut dan katalog via SQLite `mode=ro`; tidak perlu login atau mencatat kredensial.
+
+| Container (ID pendek) | State | Restart Docker | Compose native: app / service (`restart`) | Ekspektasi setelah daemon Docker mulai lagi |
+|---|---|---|---|---|
+| `alist` (`776c47b44de2`) | Running | `unless-stopped` | `alist / alist` (`unless-stopped`) | Kembali jika tetap running saat shutdown normal |
+| `cloudflared` (`4170a2b9bca2`) | Running | `unless-stopped` | `cloudflared / cloudflared` (`unless-stopped`) | Kembali dengan kondisi yang sama |
+| `dockhand` (`d69f3c74300b`) | Running | `unless-stopped` | `big-bear-dockhand / app` (`unless-stopped`) | Kembali dengan kondisi yang sama |
+| `earnapp` (`db7403dd77fa`) | Running | `unless-stopped` | Tidak ditemukan | Kembali dengan kondisi yang sama |
+| `earnapp1` (`71fd739865c5`) | Exited | `no` | Tidak ditemukan | Tidak otomatis kembali |
+| `hgi-manager` (`dd98263395a1`) | Exited | `unless-stopped` | `hgi-manager / hgi-manager` (`unless-stopped`) | Jangan hitung sebagai workload yang kembali; tetap off bila telah dihentikan |
+| `honeygain-1` (`a86abf5418e7`) | Running | `always` | `honeygain / honeygain` (`always`) | Kembali ketika daemon mulai lagi, termasuk setelah stop manual |
+| `honeygain-pot` (`63a2801c0a79`) | Running | `unless-stopped` | `honeygain / honeygain-pot` (`unless-stopped`) | Kembali jika tetap running saat shutdown normal |
+| `omniroute_old-omniroute_old-1` (`3793e39958d2`) | Exited | `unless-stopped` | `omniroute / omniroute_old` (`unless-stopped`) | Jangan hitung sebagai workload yang kembali; tetap off bila telah dihentikan |
+| `webdav` (`e30a523efbdd`) | Running | `unless-stopped` | `webdav / webdav` (`unless-stopped`) | Kembali jika tetap running saat shutdown normal |
+
+Ekspektasi boot berasal dari [semantik restart policy Docker](https://docs.docker.com/engine/containers/start-containers-automatically/) dan state saat diperiksa, bukan hasil reboot. Penyebab berhentinya dua container `unless-stopped` tidak disimpulkan dari policy. `docker.service` **active/enabled**; `rast-worker.service` **active/disabled**, tanpa dependensi boot langsung dari `rast.service`. Docker bisa menjalankan container tanpa RAST/CasaOS, tetapi akses inventaris/lifecycle RAST setelah boot masih perlu dibuktikan; setujui konfigurasi boot worker sebelum uji. Prowlarr, Gopeed, dan Multica tidak muncul sebagai container live; entri katalog/Compose/AppData tidak dianggap container yang hilang.
+
+### Shortcut, port, dan hasil probe per container running
+
+Probe dari host menuju alamat LAN RAST, tanpa kredensial dan tanpa mengikuti redirect. Uji browser/klien lain belum dilakukan.
+
+| Container | Port aktual dan kandidat akses | Hasil dan gap |
+|---|---|---|
+| `alist` | Host `5244/tcp` → container `5244/tcp`; `http://192.168.100.40:5244/` | Shortcut **Alist** sudah ada; GET `200`. Port container `5245/tcp` tidak dipublikasikan. |
+| `dockhand` | Host `3003/tcp` → container `3000/tcp`; `http://192.168.100.40:3003/` | Shortcut **Dockhand** sudah ada; GET `200`. |
+| `cloudflared` | Host network; listener langsung `0.0.0.0:14333`; `http://192.168.100.40:14333/` | **Belum ada shortcut.** GET `200`, halaman Cloudflare; PID listener dicocokkan dengan proses/cgroup container. Bukan NAT/published port Docker. |
+| `webdav` | Host `5005/tcp` → container `80/tcp`; `http://192.168.100.40:5005/` | **Belum ada shortcut.** GET `401` dengan challenge autentikasi; OPTIONS `200` dengan header DAV. Endpoint DAV hidup; verifikasi klien berautentikasi masih diperlukan, bukan WebUI terbuka. |
+| `earnapp` | Bridge, tidak ada port terpublikasi | **Belum ada shortcut.** Kartu status/lifecycle tanpa URL; jangan buka port. |
+| `honeygain-1` | Compose network, tidak ada port terpublikasi | **Belum ada shortcut.** Kartu status/lifecycle tanpa URL. |
+| `honeygain-pot` | Compose network, tidak ada port terpublikasi | **Belum ada shortcut.** Kartu status/lifecycle tanpa URL; bisa dikelompokkan dengan `honeygain-1` tanpa menghilangkan kontrol per container. |
+
+Hanya **2** shortcut di DB. Mapping `8090 → 8080/tcp` untuk `hgi-manager` dan `20128 → 20128/tcp` untuk `omniroute_old-omniroute_old-1` hanya konfigurasi container berhenti; tidak dihitung sebagai URL aktif. Tidak ada shortcut yang ditambah.
+
+### Status gate baru dan pekerjaan berikutnya
+
+| Gate | Hasil pengukuran / langkah berikutnya |
+|---|---|
+| A. Inventaris | **Lulus untuk baseline ini.** Worker dan Docker cocok 10/10. Pertahankan tampilan untuk container stopped serta bedakan dari entri katalog yang belum diinstal. |
+| B. Akses aplikasi | **Parsial.** Pertahankan Alist/Dockhand; setelah persetujuan, daftarkan Cloudflared dan tawarkan link WebDAV sebagai layanan berautentikasi, lalu uji dari klien LAN. Audit apakah kartu Docker yang ada cukup untuk EarnApp/Honeygain; bila belum, sediakan kartu tanpa URL, bukan port baru. |
+| C. Lifecycle | **Parsial.** Log lulus 10/10. API `start`/`stop` meneruskan ID container yang sama ke worker, tetapi tidak dijalankan live. Jadwalkan uji canary nonkritis, mulai dari staging: log → stop → start → status dan akses pulih, tanpa membuat ulang container. |
+| D. Startup | **Policy terukur, reboot belum diuji.** Sepakati tujuh container running yang harus kembali dan tiga exited yang diharapkan tetap off. Selesaikan ketersediaan worker saat boot dan uji Docker-only tanpa layanan CasaOS dalam jendela terpisah. |
+| E. SMB | **Belum bermigrasi.** Helper: `includeMode=casaos`, `testparmOk=true`; `smbd` aktif, 6 share CasaOS, file `smb.rast.conf` belum ada. Lanjutkan audit canary dan staging sesuai Jalur B; jangan switch include sekarang. |
+| F. Katalog | **Ada fungsi dasar, parity belum terbukti.** Cache RAST berisi **430** template: official **181**, LinuxServer **249**, BigBear aktif tetapi **0** dan sync tercatat gagal. Belum ada instance Casa Store di DB live. RAST mendukung browse/search sumber ZIP, instalasi template kompatibel atau Compose kustom melalui validasi dan Docker, serta tautan WebUI di kartu instance bila port diketahui. Ini terpisah dari `app_shortcuts`; alur install tidak otomatis menambah shortcut desktop generik. Tinjau kegagalan BigBear dan kesenjangan template (bind/port/privilege/policy), lalu buktikan satu alur instalasi baru → kartu → WebUI di staging. Jangan sync/install live pada tahap ini. |
+
+Ringkasan: belum siap soft cutover. Kontrak `removal-readiness` live tidak diubah; `ready` lama masih mencakup `apps-handed-over`. Gunakan daftar gate baru untuk pekerjaan persiapan, bukan untuk melewati pengamanan remove. Tidak ada perubahan container, Samba, `/DATA`, registrasi shortcut, kode adopsi, atau reboot.
+
 ## Phase 7.0: penilaian cutover live pada 6 Desember 2026
+
+**Catatan historis:** Ini hasil penilaian sebelum keputusan model sederhana di atas. Gate adopsi lama tidak lagi menjadi syarat cutover.
 
 **Penilaian selesai; Tahap 7.A tertahan sebelum perubahan host.** Pemeriksaan live mulai pukul 05:26 WIB pada RAST `b9cba85` menghasilkan HTTP `200` untuk `GET /api/admin/storage/casaos/removal-readiness`, dengan verdict `ready=false`. Phase 6 sudah membuktikan backup dan rollback, tetapi belum membuktikan bahwa RAST dapat mengambil alih aplikasi dan Samba live.
 
@@ -69,6 +123,8 @@ Untuk melanjutkan tanpa menyalin kredensial live, diperlukan persetujuan atas sa
 **Status: rencana saja, belum dieksekusi.** Baseline rujukan adalah penilaian `b8fbfd0`: 20 entri AppData, 0 impor, 6 share CasaOS, 0 share RAST, dan `includeMode=casaos`. Sebelum eksekusi, ambil baseline segar dan minta persetujuan owner untuk daftar objek, dampak, jendela pemeliharaan, batas waktu verifikasi, dan rollback. Latih app dan Samba di staging terisolasi dulu; jangan gabungkan perubahan app dan switch Samba dalam satu jendela live. Tidak ada bagian rencana ini yang mengizinkan 7.B atau penghentian/penonaktifan CasaOS.
 
 ### Jalur A: impor dan handover per aplikasi
+
+**Historis; digantikan model sederhana di atas.** Jangan lanjutkan pilot adopsi sebagai syarat cutover. Jalur B di bawah tetap aktif.
 
 **Urutan kandidat:** `prowlarr` (canary) → `gopeed` → `multica` (multi-service, terakhir). Ketiganya sudah lolos `prepare_adoption`, tetapi itu hanya validasi dokumen Compose. Baseline sebelumnya tidak menemukan container untuk ketiganya. `GET /api/admin/casa-store/adopt/{app}/plan` juga memerlukan kecocokan identitas Docker: project, working dir, config file, dan container non-one-off untuk setiap service. Bila masih tidak ada atau tidak cocok, tandai **tertahan**; jangan menciptakan container untuk meloloskan adopsi. App berikutnya boleh dinilai read-only, tetapi jangan promosi pilot lain tanpa keputusan owner. Untuk 20 entri AppData, bedakan workload aktif, lama/tidak dipakai, dependensi, dan entri non-app; rekonsiliasi juga container yang tidak berasal dari inventaris AppData. Setiap entri punya keputusan dan bukti sendiri, bukan impor massal.
 
