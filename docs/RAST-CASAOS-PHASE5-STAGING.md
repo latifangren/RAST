@@ -95,6 +95,22 @@ Dua dummy lama hanya menjalankan `sleep` dan tidak punya endpoint HTTP. Dibuat s
 
 VM dikembalikan ke `STOPPED` pukul 06:59 WIB; fixture ditinggalkan hanya di guest. Tidak ada aksi lifecycle atau perubahan pada Docker, Samba, `/DATA`, atau layanan live; host live tidak direboot. Bukti ini menutup uji canary staging Gate C, bukan verifikasi lifecycle live atau persetujuan cutover.
 
+### Gate D: uji restart daemon Docker-only di staging (6 Desember 2026, 07:07 WIB)
+
+**Lulus untuk restart daemon Docker di `rast-phase5`; bukan uji reboot atau boot otomatis worker.** Setelah menyalakan guest yang sebelumnya `STOPPED`, enam unit CasaOS guest dihentikan dan di-mask **runtime** sebelum baseline agar tidak dapat ikut menyalakan container. Docker guest `29.1.3` melaporkan `live-restore=false`. Tiga fixture BusyBox yang sudah ada dipakai tanpa pull, recreate, atau port baru. Canary HTTP diubah ke `unless-stopped`, dummy `phase5dummy` ke `always`, dan `phase5browser` dibiarkan `no` serta berhenti. RPC start persiapan sempat melewati batas baca klien 2 detik; inspeksi guest membuktikan keduanya sudah running sebelum baseline, sehingga start tidak diulang. Dua fixture running telah berjalan lebih dari 10 detik saat baseline.
+
+Selama pengukuran hanya `systemctl restart docker.service` dijalankan, tanpa perintah start container setelah restart. Waktu pulih di bawah adalah observasi pertama dari polling, dihitung sejak perintah restart. `StartedAt` dalam UTC.
+
+| Fixture / restart policy | Baseline: state, PID, `StartedAt` | Sesudah restart daemon | Akses / health |
+|---|---|---|---|
+| `phase7-lifecycle-canary` (`bd6ad097720b`) / `unless-stopped` | `running`, PID `1506`, `2026-12-06T00:06:43.620457119Z` | `running`, PID `2919`, `2026-12-06T00:07:37.034335622Z`; teramati pada `+21,39 s` | Docker `healthy` dan GET `200` dengan marker yang benar pada `+22,63 s` di `127.0.0.1:18081` guest. |
+| `phase5dummy-dummy-1` (`606fac20903c`) / `always` | `running`, PID `1604`, `2026-12-06T00:06:47.226825587Z` | `running`, PID `2881`, `2026-12-06T00:07:36.955850549Z`; teramati pada `+21,39 s` | Dummy `sleep`; tidak punya HTTP atau healthcheck. |
+| `phase5browser-dummy-1` (`5cf6b5b1bee4`) / `no` | `exited`, PID `0`, `2026-12-04T02:15:39.174668274Z` | Tetap `exited`, PID `0`, `StartedAt` sama | Tidak berlaku. |
+
+Docker PID berubah `929 → 2588`; boot ID guest dan identitas `containerd` (PID `619`) tetap. Semua container mempertahankan ID dan `Created`. Keenam unit CasaOS guest tetap masked/inactive. Worker sementara `phase7-restart-worker` tetap PID `1373` dengan inode socket yang sama: delapan probe klien gagal saat daemon belum tersedia, lalu `version` dan `ps-all` lulus pada `+21,47 s` **tanpa restart worker**. Inventaris worker cocok dengan Docker (tiga ID dan state); `container-logs` kembali membaca marker canary.
+
+Policy kedua fixture dikembalikan ke `no` setelah pengukuran. Guest dimatikan dan terverifikasi `STOPPED` pukul 07:08 WIB; mask CasaOS bersifat runtime, bukan perubahan enablement permanen. Tidak ada mutasi pada Docker, container, layanan, Samba, atau `/DATA` live. Hasil ini membuktikan pemulihan workload oleh daemon Docker dan pemulihan akses worker yang sudah berjalan. Boot otomatis worker, reboot VM/host sebagai skenario pengujian, dan cutover live belum diuji.
+
 ## Phase 7.0: penilaian cutover live pada 6 Desember 2026
 
 **Catatan historis:** Ini hasil penilaian sebelum keputusan model sederhana di atas. Gate adopsi lama tidak lagi menjadi syarat cutover.
