@@ -200,9 +200,17 @@ pub fn check_compose_text(text: &str, slug: &str) -> Result<(), String> {
         }
         // Key checks: `key:` or `- key:` style mappings.
         let key_text = trimmed.strip_prefix("- ").unwrap_or(trimmed);
-        if let Some((key, _)) = key_text.split_once(':') {
+        if let Some((key, value)) = key_text.split_once(':') {
             let key = key.trim().trim_matches(['"', '\'']).to_ascii_lowercase();
-            if FORBIDDEN_RAW_KEYS.contains(&key.as_str()) {
+            let value = value.trim();
+            // Some catalog templates explicitly disable privilege. Accept only
+            // the literal boolean here, and check the normalized config too.
+            let non_privileged = key == "privileged"
+                && (value == "false"
+                    || value.strip_prefix("false").is_some_and(|tail| {
+                        tail.starts_with(char::is_whitespace) && tail.trim_start().starts_with('#')
+                    }));
+            if FORBIDDEN_RAW_KEYS.contains(&key.as_str()) && !non_privileged {
                 return Err(format!(
                     "compose key '{key}' is not allowed for managed applications"
                 ));
@@ -416,12 +424,16 @@ pub fn validate_normalized_config_with_policy(
                 "service '{service_name}' uses 'build', which is not supported for managed apps"
             ));
         }
-        if service
-            .get("privileged")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-        {
-            return Err(format!("service '{service_name}' requests privileged mode"));
+        match service.get("privileged") {
+            None | Some(Value::Bool(false)) => {}
+            Some(Value::Bool(true)) => {
+                return Err(format!("service '{service_name}' requests privileged mode"));
+            }
+            Some(_) => {
+                return Err(format!(
+                    "service '{service_name}' privileged must be boolean false"
+                ));
+            }
         }
         if service.get("pid").is_some() {
             return Err(format!(
@@ -627,6 +639,35 @@ mod tests {
             },
             "volumes": {"cache": {}}
         })
+    }
+
+    #[test]
+    fn raw_compose_accepts_only_literal_false_for_privileged() {
+        for value in ["false", "false # explicitly disabled"] {
+            let yaml =
+                format!("services:\n  web:\n    image: nginx:alpine\n    privileged: {value}\n");
+            assert!(check_compose_text(&yaml, "shop").is_ok(), "{value}");
+        }
+        for value in ["true", "'false'", "null", "${PRIVILEGED}"] {
+            let yaml =
+                format!("services:\n  web:\n    image: nginx:alpine\n    privileged: {value}\n");
+            assert!(check_compose_text(&yaml, "shop")
+                .unwrap_err()
+                .contains("privileged"));
+        }
+    }
+
+    #[test]
+    fn normalized_compose_accepts_boolean_false_and_rejects_other_values() {
+        let mut config = sample_config();
+        config["services"]["web"]["privileged"] = json!(false);
+        assert!(validate_normalized_config(&config, &app_dir()).is_ok());
+        for value in [json!(true), json!("false"), Value::Null, json!(1)] {
+            config["services"]["web"]["privileged"] = value;
+            assert!(validate_normalized_config(&config, &app_dir())
+                .unwrap_err()
+                .contains("privileged"));
+        }
     }
 
     #[test]
