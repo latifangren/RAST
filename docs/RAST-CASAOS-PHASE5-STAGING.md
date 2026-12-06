@@ -111,6 +111,23 @@ Docker PID berubah `929 → 2588`; boot ID guest dan identitas `containerd` (PID
 
 Policy kedua fixture dikembalikan ke `no` setelah pengukuran. Guest dimatikan dan terverifikasi `STOPPED` pukul 07:08 WIB; mask CasaOS bersifat runtime, bukan perubahan enablement permanen. Tidak ada mutasi pada Docker, container, layanan, Samba, atau `/DATA` live. Hasil ini membuktikan pemulihan workload oleh daemon Docker dan pemulihan akses worker yang sudah berjalan. Boot otomatis worker, reboot VM/host sebagai skenario pengujian, dan cutover live belum diuji.
 
+### Gate D: boot otomatis worker setelah reboot penuh VM staging (6 Desember 2026, 07:17 WIB)
+
+**Lulus di `rast-phase5`.** Perintah `systemctl reboot --no-wall` dijalankan di dalam guest saja. Boot ID guest berubah dari `a77e70c2-c6b3-4767-96a7-5e5a8f2addab` ke `1ba7f429-cc18-48ef-923d-491375d20c40`; boot ID host live tetap sama. Enam unit CasaOS guest di-mask sebelum baseline dan tidak berjalan setelah reboot. Tidak ada perintah start manual untuk worker atau container setelah reboot.
+
+**Persiapan guest:** `rast-worker.service` awalnya `not-found`; `phase5-reconcile-worker.service` tetap `disabled`. Dipasang `/etc/systemd/system/rast-worker.service` dengan `Wants=` dan `After=docker.service`, `WantedBy=multi-user.target`, dan `ExecStart=/opt/phase7-lifecycle/rast worker` dari biner staging yang sudah ada. Unit di-enable dengan `systemctl enable --now` sebelum reboot. Konfigurasi akhirnya memakai akun sistem khusus `phase7worker` (UID `995`), grup `phase5rast`, grup tambahan `docker`, dan socket `/run/phase7-boot/worker.sock` dengan peer UID `999` (`phase5rast`). Mask CasaOS dibuat persisten sementara agar bertahan melewati reboot. Sebelum baseline, canary diatur `unless-stopped`, dummy `phase5dummy` diatur `always`, dan keduanya dinyalakan. Dummy `phase5browser` tetap `exited` dengan policy `no`.
+
+| Pemeriksaan | Baseline sebelum reboot | Hasil setelah reboot guest |
+|---|---|---|
+| Worker RAST | `active/enabled`, PID `2281`; socket `0660` milik `phase7worker:phase5rast`, inode `1569`; RPC `version` dan `ps-all` lulus | Systemd menyalakan worker otomatis: `active/enabled`, PID `1491`, `NRestarts=0`; socket kembali dengan mode dan pemilik yang sama, inode `1225`. RPC `version` dan `ps-all` lulus pada **+76,14 detik**; tiga ID dan state cocok dengan Docker. |
+| Canary `phase7-lifecycle-canary` (`unless-stopped`) | `running`, PID `1556`, `healthy`, GET `200` dengan marker `phase7-lifecycle-canary-ready` | `running`, PID `1390`, dan GET `200` dengan marker yang sama pada **+74,26 detik** di `127.0.0.1:18081`; `healthy` terkonfirmasi pada **+76,14 detik**. |
+| `phase5dummy-dummy-1` (`always`) | `running`, PID `1652` | Kembali `running`, PID `1388`, pada **+74,26 detik**. |
+| `phase5browser-dummy-1` (`no`) | `exited`, PID `0` | Tetap `exited`, PID `0`, dan `StartedAt` tidak berubah. |
+
+Waktu di tabel adalah observasi pertama dari polling sejak perintah reboot, bukan waktu persis transisi. Systemd mulai menjalankan worker sekitar **50,70 detik setelah boot kernel guest**. ID dan `Created` ketiga container tidak berubah; Docker memulihkan workload tanpa CasaOS atau mesin autostart RAST.
+
+Setelah pengukuran, ketiga fixture dikembalikan ke `exited` dengan policy `no`, enam mask CasaOS dilepas dan enablement semula dipulihkan, worker staging ditinggalkan `enabled`, lalu VM dikembalikan ke **`STOPPED`** pukul 07:18 WIB. Tidak ada perubahan pada layanan, Docker, Samba, atau `/DATA` live. Worker live tetap `active/disabled`; hasil staging ini bukan verifikasi reboot live atau persetujuan cutover.
+
 ## Phase 7.0: penilaian cutover live pada 6 Desember 2026
 
 **Catatan historis:** Ini hasil penilaian sebelum keputusan model sederhana di atas. Gate adopsi lama tidak lagi menjadi syarat cutover.
