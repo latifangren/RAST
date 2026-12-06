@@ -149,7 +149,13 @@ class Phase6DeploymentTests(unittest.TestCase):
                 expected_candidate_sha='newsha',
                 expected_shortcuts=2,
                 preserve_shortcuts=True,
+                allow_phase6_backup_mount=True,
             )
+            strict = harness['compare_snapshots'](
+                before, after, mode='deploy', expected_candidate_sha='newsha',
+                expected_shortcuts=2, preserve_shortcuts=True,
+            )
+            self.assertFalse(strict['checks']['web_mountinfo_normalized_equal'])
         self.assertTrue(comp['passed'], comp['checks'])
         self.assertTrue(comp['checks']['app_shortcuts_preserved'])
         self.assertTrue(comp['checks']['hashes_except_live_rast_equal'])
@@ -564,6 +570,7 @@ class ValidatorDeploymentTests(unittest.TestCase):
                         rollback.assert_called_once()
                 self.assertEqual(compare.call_args.kwargs['expected_shortcuts'], 4)
                 self.assertTrue(compare.call_args.kwargs['preserve_shortcuts'])
+                self.assertFalse(compare.call_args.kwargs['allow_phase6_backup_mount'])
                 self.assertIn(('GET', '/api/admin/storage/casaos/apps/anaconda3'), requests)
                 self.assertFalse(any(method != 'GET' for method, path in requests if path != '/api/auth/login'))
                 self.assertFalse(any(path == '/api/bootstrap' for method, path in requests))

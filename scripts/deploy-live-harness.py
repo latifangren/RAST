@@ -1032,7 +1032,8 @@ def sqlite_consistent_backup(dest_path):
 
 
 def compare_snapshots(
-    before, after, *, mode, expected_candidate_sha=None, expected_shortcuts=0, preserve_shortcuts=False
+    before, after, *, mode, expected_candidate_sha=None, expected_shortcuts=0, preserve_shortcuts=False,
+    allow_phase6_backup_mount=False,
 ):
     restarted = set(RAST_UNITS)
     checks = {}
@@ -1066,7 +1067,7 @@ def compare_snapshots(
         read_write_paths=tuple(after.get('unit_sandbox', {}).get('ReadWritePathsList', DEFAULT_READ_WRITE_PATHS)),
         unit_sandbox=after.get('unit_sandbox'),
         rast_uid=rast_uid,
-        allow_new_readwrite_paths=(str(PHASE6_BACKUP_DIR),) if preserve_shortcuts else (),
+        allow_new_readwrite_paths=(str(PHASE6_BACKUP_DIR),) if allow_phase6_backup_mount else (),
     )
     checks['web_mountinfo_normalized_equal'] = web_mount_check['passed']
 
@@ -1854,6 +1855,7 @@ def verify_live(evidence_dir, binary_backup_path, *, creds=None, credential_read
                 expected_candidate_sha=candidate_sha,
                 expected_shortcuts=expected_shortcuts if preserve_shortcuts else len(targets),
                 preserve_shortcuts=preserve_shortcuts,
+                allow_phase6_backup_mount=phase6,
             )
             recorder.save_json('h6-comparison.json', comp)
             if not comp['passed']:

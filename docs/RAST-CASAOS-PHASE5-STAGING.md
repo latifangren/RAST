@@ -57,7 +57,10 @@ dan `h6-rollback-checks.json` dalam direktori rollback di atas.
 `PrivateMounts=no`. Nilai terakhir tidak membuktikan bahwa proses berbagi
 namespace mount host; inode namespace host dan web memang berbeda.
 Pemeriksaan ini tidak mengubah mount, LXD, fstab, atau sandbox. Tidak ada
-pengecualian H6 baru. Retry harus memakai baseline fresh dan tetap gagal bila
+pengecualian H6 baru. Izin penambahan mount backup khusus profil Phase 6
+menggunakan parameter tersendiri yang tidak diaktifkan profil validator;
+regresi membuktikan bahwa preserve shortcut saja tidak memberikan izin itu.
+Retry harus memakai baseline fresh dan tetap gagal bila
 propagation berubah lagi; temuan ini bukan bukti bahwa perbedaan lama aman.
 
 ## Deploy live validator `696d376`: dihentikan dan rollback (6 Desember 2026, 13:49–13:51 WIB)
