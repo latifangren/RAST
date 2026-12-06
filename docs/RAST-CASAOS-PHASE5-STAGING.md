@@ -144,6 +144,20 @@ Percobaan pertama berhenti setelah B1 karena password admin RAST dummy tidak mem
 
 **Masih terbuka sebelum Gate E dinyatakan siap untuk live:** validasi kelima share lainnya dan sempitnya cakupan `magpie` asli, keterikatan mount/ACL aktual (termasuk home, FUSE dan path tumpang tindih), penolakan write pada share RO (canary ini RW), serta pengujian klien LAN nyata, termasuk reconnect. Pengujian tersebut memerlukan fixture yang mewakili masing-masing kasus dan klien uji pada jaringan staging yang diizinkan, lalu baseline dan jendela perubahan live yang disetujui terpisah. Tidak ada switch live dari hasil ini.
 
+### Gate F: instalasi katalog offline tertahan di staging (6 Desember 2026)
+
+**Tertahan sebelum install.** VM `rast-phase5` tetap terisolasi tanpa NIC LAN atau default route. Enam DB staging yang sudah ada masing-masing berisi `0` template Casa Store. Pada sesi RAST guest sementara dengan DB terpisah, `GET /api/admin/casa-store/apps`, pencarian `?q=gopeed`, dan daftar `instances` masing-masing mengembalikan HTTP `200` dengan `0` entri. Ketiga sumber sudah terdaftar tetapi cache guest kosong. `GET /api/admin/casa-store/apps/official%3Agopeed` mengembalikan `404`. Pemeriksaan ini lewat API; tampilan browser belum diuji.
+
+| Langkah | Hasil |
+|---|---|
+| Cari dan pilih template | Cache katalog rujukan live dibaca tanpa perubahan atau penyalinan ke guest: **181** official + **249** LinuxServer; BigBear **0** dengan galat sync tercatat. Tidak satu pun dari 430 template merujuk BusyBox, dan tidak ada yang semua image-nya cocok dengan cache guest. |
+| Preflight image kandidat | Kandidat **Gopeed** dari sumber official memakai `docker.io/liwei2633/gopeed:v1.9.3`. `docker image inspect` di guest mengonfirmasi image tersebut tidak ada. Satu-satunya image guest adalah `busybox:1.37.0`, yang merupakan fixture, bukan image kandidat. |
+| Install → running → port → kartu/WebUI | **Tidak diuji.** Tidak ada sync, pull, POST install, container baru, publish port, atau pembuatan kartu. Tidak ada pengganti sintetis yang dihitung sebagai bukti instalasi katalog. |
+
+Untuk melanjutkan tanpa membuka NIC guest, sediakan jalur staging yang didukung untuk memuat template katalog asli serta image dengan tag/digest dan arsitektur yang cocok (misalnya transfer arsip image yang diverifikasi). Lalu ulangi pencarian, detail, instalasi, inspeksi container/port, kartu di UI RAST, dan probe WebUI. BigBear dan kesetaraan katalog tetap belum terverifikasi.
+
+Unit probe dan DB sementara dihapus; cache image dan tiga fixture Docker guest tetap sama. VM dikembalikan ke **`STOPPED`** pukul 07:45 WIB. Tidak ada mutasi pada layanan, container, Samba, atau `/DATA` live, dan host tidak direboot.
+
 ## Phase 7.0: penilaian cutover live pada 6 Desember 2026
 
 **Catatan historis:** Ini hasil penilaian sebelum keputusan model sederhana di atas. Gate adopsi lama tidak lagi menjadi syarat cutover.
