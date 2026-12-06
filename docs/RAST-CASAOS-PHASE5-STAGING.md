@@ -173,6 +173,37 @@ Image tidak ada di cache Docker live saat preflight. Image dipull sekali hanya u
 
 Langkah berikutnya adalah meninjau kompatibilitas `privileged: false` tanpa melonggarkan larangan `privileged: true`, lalu mengulang Gate F dari template official hingga kartu dan WebUI. Unit, DB, dan sesi uji sementara dibersihkan. Template dan arsip yang terverifikasi serta image yang sudah dimuat dipertahankan **hanya di guest** untuk uji berikutnya. `rast-phase5` kembali **`STOPPED`** pukul 07:58 WIB. Selain pull dan penghapusan tag sementara yang diotorisasi, tidak ada perubahan pada live; inventaris Docker tetap 10 container, 7 running.
 
+### Gate F: fix validator dan retest Gopeed lengkap (6 Desember 2026, 08:33–08:34 WIB)
+
+**Alur katalog → container → kartu Installed → WebUI lulus di staging setelah fix `696d376`.** Blocker `privileged: false` pada percobaan 07:59 WIB di atas sudah terselesaikan. Hasil ini terbatas pada template `official:gopeed`; bukan bukti parity semua katalog, bukan instalasi live, dan bukan izin cutover.
+
+**Tahap 1 — repo lebih dahulu:** commit `696d376` (`fix(compose): accept explicit non-privileged services`) sudah di-push ke `origin/dev-rastplus` sebelum build staging. Perubahan hanya pada `src/docker/compose.rs`, tetapi menyentuh **dua lapisan validator**: pemindai teks Compose mentah dan pemeriksaan JSON hasil normalisasi. Pemindai menerima literal `privileged: false` (termasuk komentar YAML setelahnya), sedangkan normalisasi menerima boolean `false` atau field absen. `privileged: true` tetap ditolak; string/angka/null/substitusi variabel tidak diberi pengecualian. Larangan `env_file`, `include`, `extends`, dan `volumes_from` tetap berlaku. Tidak ada pelonggaran privilege atau perubahan kode adopsi.
+
+- Dua unit test baru menguji arah penerimaan boolean `false` dan penolakan nilai tidak aman/non-boolean pada kedua lapisan.
+- `cargo test --locked --lib -j 1 'docker::compose::tests'`: **15 passed, 734 filtered out**. Ini suite validator Compose terarah, **bukan seluruh test suite**.
+- `cargo clippy --locked --lib --tests -j 1 -- -D warnings`: **lulus**, tanpa warning.
+- Build release diserialkan dengan VM staging tetap mati. Biner dari fix tersebut memiliki SHA-256 `3cb55d7e9f99b2932d36d41b29c3a73212df17f9a17b16ca93ae8c38a2b68288`; salinan guest `/opt/phase7-gopeed-fix/rast` cocok hash. **Tidak disalin ke `/usr/local/bin/rast` live.**
+
+**Tahap 2 — guest `rast-phase5` saja:** guest tetap tanpa NIC eksternal/default route. Memakai ulang template, arsip image, dan image `linux/amd64` yang sudah tersedia; hash template `d02284e96f2f78664e69bb880b979995daea4c4d2a39b55c0f4fc163e276c0f3`, hash arsip `977b499c81d4a97283a0278429acc4cb145d68eca83ec9e17352b8cc5048fa9f`, dan image ID `sha256:3823990a4dad4ec8988c3952483aad6eecdc41b4174bfd061976c6dab55656c1` diverifikasi lagi. Tidak ada pull/sync katalog baru di live.
+
+| Langkah | Bukti staging |
+|---|---|
+| Cari → detail → schema | Ketiganya HTTP `200` untuk `official:gopeed`. |
+| Konfirmasi standar | Install tanpa konfirmasi ditolak HTTP `400` (`admin override confirmation required` untuk bind Downloads). Dengan `overrides.approveOverrides=true`, HTTP `200`; pemeriksaan bind tetap aktif, bukan bypass validator. |
+| Deploy lewat worker | Job `70c3b548-3cbc-47ef-9cc5-47517e4801e3`, slug/project `gopeed`; instance mencapai `running`, `adoptedFromCasaos=false`. |
+| Container dan port | Container `b89ecd82aae2` running; image ID sesuai; `HostConfig.Privileged=false`; `9999/tcp` terpublikasi sebagai host port `9999` (IPv4/IPv6 di guest). |
+| WebUI langsung | `GET http://127.0.0.1:9999/` **HTTP `200`**, marker `<title>Gopeed</title>`. |
+| Desktop → kartu | Headless Chrome membuka desktop RAST guest, double-click **CasaOS App Store**, lalu tab **Installed**: kartu **Gopeed**, status **running**, port **9999**, tombol **Open** aktif. |
+| Kartu → WebUI | Klik **Open** dengan browser user gesture membuka tab `http://127.0.0.1:9999/`; judul dokumen **Gopeed** terverifikasi. |
+
+Browser berjalan di host melalui relay HTTP loopback sementara menuju guest, bukan ke layanan live. Sesi admin sintetis hanya diteruskan ke relay RAST guest `18872`, tidak ke Gopeed. Autentikasi, API instalasi, dan probe HTTP dilakukan di guest; browser memverifikasi navigasi desktop/kartu dan tautan WebUI. Startup Chrome awal sempat macet pada harness; verifikasi akhir berhasil dengan profil sementara dan `--password-store=basic --disable-extensions`, tanpa perubahan kode frontend.
+
+**Batasan kartu desktop:** yang terbukti adalah kartu aplikasi di **CasaOS App Store → Installed**, dibuka dari ikon Store di desktop RAST. **Ikon Gopeed langsung pada desktop tidak otomatis dibuat**; tabel `app_shortcuts` staging tetap **0**. Tidak ada shortcut yang didaftarkan manual untuk menyamarkan perbedaan ini. Bila syaratnya ikon Gopeed langsung di desktop, bagian tersebut **belum terpenuhi**.
+
+**Cleanup pukul 08:34 WIB:** hentikan unit transient `phase7-gopeed-web`/`phase7-gopeed-worker`, jalankan Compose down untuk project fixture Gopeed, hapus sesi sintetis, state `/srv/phase7-gopeed`, dan `/DATA/AppData/gopeed` **di guest saja**. `/DATA/Downloads` guest tetap kosong; port guest `9999`/`18872` tidak lagi listen. Tiga container fixture lama tetap ada dan `exited`. Template/arsip/image offline dan biner fix staging dipertahankan untuk reproduksi. VM kembali **STOPPED**.
+
+**Pemeriksaan live hanya-baca setelah retest:** tetap **10 container (7 running, 3 exited)** dengan ID/state yang sama; image tag Gopeed tidak ada. SHA-256 `/usr/local/bin/rast` tetap `3867f2fc5a8bc4e74e29c7cc5f5d8e4021724435b606e83c25f33404fb7962c5`. `rast`/worker tetap active sejak 05:04:49/05:04:50 WIB (PID `553350`/`553460`); Docker dan `smbd`/`nmbd` tetap active dengan PID `2842`/`1438`/`1415`. Health endpoint terikat LAN `http://192.168.100.40:8720/healthz` HTTP `200` (`ok`); percobaan ke loopback host `127.0.0.1:8720` tidak tersambung, bukan kegagalan endpoint LAN. Tidak ada deploy fix, instalasi Gopeed, perubahan layanan/container/Samba/`/DATA`, atau reboot host live. Tidak dilakukan pemindaian ulang hash seluruh `/DATA` live pada retest ini.
+
 ## Phase 7.0: penilaian cutover live pada 6 Desember 2026
 
 **Catatan historis:** Ini hasil penilaian sebelum keputusan model sederhana di atas. Gate adopsi lama tidak lagi menjadi syarat cutover.
