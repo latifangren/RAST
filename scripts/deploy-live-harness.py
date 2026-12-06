@@ -176,6 +176,8 @@ class SubcheckRecorder:
         self.evidence_dir.mkdir(parents=True, exist_ok=True)
         self.secrets = list(secrets)
         self.entries = []
+        self.best_effort = False
+        self.persistence_errors = []
 
     def add_secret(self, value):
         if value and value not in self.secrets:
@@ -184,9 +186,14 @@ class SubcheckRecorder:
     def save_json(self, filename, data):
         target = self.evidence_dir / filename
         tmp = target.with_name(f'.{target.name}.tmp.{os.getpid()}')
-        tmp.write_text(json.dumps(data, indent=2))
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, target)
+        try:
+            tmp.write_text(json.dumps(data, indent=2))
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, target)
+        except OSError as exc:
+            if not self.best_effort:
+                raise
+            self.persistence_errors.append({'file': filename, 'error': type(exc).__name__})
         return target
 
     def record(self, name, stage, status, *, detail=None, duration_ms=0.0, exc=None):
@@ -1129,14 +1136,17 @@ def validate_rollback_backup(evidence_dir, binary_backup_path, before=None):
     ) or meta['mode'] > 0o7777:
         raise HarnessError('rollback requires complete integer db_metadata uid/gid/mode')
     expected_old_sha = before['hashes'][str(LIVE_BIN)]
-    if not backup_bin.is_file() or not (edir / 'rast.db').is_file() or not (edir / 'rast.toml').is_file():
+    db_file = backup_meta.get('db_backup_file', 'rast.db')
+    if db_file not in ('rast.db', 'rast.quiesced.db'):
+        raise HarnessError('invalid rollback database backup filename')
+    if not backup_bin.is_file() or not (edir / db_file).is_file() or not (edir / 'rast.toml').is_file():
         raise HarnessError('rollback prerequisites missing')
     if file_sha256(backup_bin) != expected_old_sha:
         raise HarnessError('binary backup SHA-256 mismatch against baseline')
-    for filename, key in (('rast.db', 'db_sha256'), ('rast.toml', 'config_sha256')):
+    for filename, key in ((db_file, 'db_sha256'), ('rast.toml', 'config_sha256')):
         if file_sha256(edir / filename) != backup_meta.get(key):
             raise HarnessError(f'rollback {filename} backup SHA-256 mismatch')
-    conn = sqlite3.connect(f'file:{edir / "rast.db"}?mode=ro', uri=True)
+    conn = sqlite3.connect(f'file:{edir / db_file}?mode=ro', uri=True)
     try:
         if conn.execute('PRAGMA quick_check').fetchone()[0] != 'ok':
             raise HarnessError('rollback database quick_check failed')
@@ -1151,6 +1161,9 @@ def perform_rollback(evidence_dir, binary_backup_path, reason, recorder=None):
     before = json.loads((edir / 'before.json').read_text())
     backup_meta = validate_rollback_backup(edir, backup_bin, before)
     expected_old_sha = before['hashes'][str(LIVE_BIN)]
+    rec = recorder or SubcheckRecorder(edir)
+    rec.best_effort = True
+    preservation_errors = []
 
     run_cmd('systemctl', 'stop', *RAST_UNITS)
     sidecars = {}
@@ -1165,7 +1178,7 @@ def perform_rollback(evidence_dir, binary_backup_path, reason, recorder=None):
             sidecar.unlink()
     if DB_PATH.exists():
         shutil.copy2(DB_PATH, edir / 'rollback-forward-rast.db')
-    shutil.copy2(edir / 'rast.db', DB_PATH)
+    shutil.copy2(edir / backup_meta.get('db_backup_file', 'rast.db'), DB_PATH)
     meta = backup_meta['db_metadata']
     os.chown(DB_PATH, meta['uid'], meta['gid'])
     os.chmod(DB_PATH, meta['mode'])
@@ -1474,13 +1487,16 @@ def run_removal_readiness_check(http_json, recorder):
 
 
 def handle_verification_failure(evidence_dir, binary_backup_path, stage, failed_name, exc, recorder, rollback_fn=None):
-    recorder.write_failure(stage, failed_name, exc)
-    rollback = rollback_fn or perform_rollback
-    rollback(evidence_dir, binary_backup_path, f'verification gate failed at {stage}/{failed_name}', recorder)
+    try:
+        recorder.write_failure(stage, failed_name, exc)
+    finally:
+        rollback = rollback_fn or perform_rollback
+        rollback(evidence_dir, binary_backup_path, f'verification gate failed at {stage}/{failed_name}', recorder)
 
 
 def deploy_binary(evidence_dir, candidate_path, binary_backup_path, expected_head=None, *, phase6=False,
-                  validator_fix=False, source_dir='/mnt/hdd2_HDD-1/Project/active/RAST'):
+                  validator_fix=False, source_dir='/mnt/hdd2_HDD-1/Project/active/RAST',
+                  transaction_state=None):
     if phase6 and validator_fix:
         raise HarnessError('phase6 and validator-fix profiles are mutually exclusive')
     edir = pathlib.Path(evidence_dir)
@@ -1488,6 +1504,8 @@ def deploy_binary(evidence_dir, candidate_path, binary_backup_path, expected_hea
     backup_bin = pathlib.Path(binary_backup_path)
     candidate = pathlib.Path(candidate_path)
     before = json.loads((edir / 'before.json').read_text())
+    state = transaction_state if transaction_state is not None else {}
+    state.update(swap_started=False, rollback_completed=False)
     swap_started = False
 
     def _preflight():
@@ -1572,9 +1590,13 @@ def deploy_binary(evidence_dir, candidate_path, binary_backup_path, expected_hea
                 raise HarnessError('QUIESCENCE FAILED right before service stop')
             stop_begin = now_iso()
             swap_started = True
+            state['swap_started'] = True
             run_cmd('systemctl', 'stop', 'rast.service')
-            sqlite_consistent_backup(edir / 'rast.db')
-            backup_meta['db_sha256'] = file_sha256(edir / 'rast.db')
+            # Keep the initial validated backup immutable until the new manifest
+            # has atomically selected a separate, complete quiesced backup.
+            sqlite_consistent_backup(edir / 'rast.quiesced.db')
+            backup_meta['db_backup_file'] = 'rast.quiesced.db'
+            backup_meta['db_sha256'] = file_sha256(edir / 'rast.quiesced.db')
             backup_meta['final_db_snapshot_web_stopped'] = True
             recorder.save_json('backup.json', backup_meta)
             validate_rollback_backup(edir, backup_bin, before)
@@ -1608,9 +1630,12 @@ def deploy_binary(evidence_dir, candidate_path, binary_backup_path, expected_hea
         return recorder.run_check('swap_binary_and_start_web', 'deploy', _quiescent_swap)
     except BaseException as exc:
         failed_name = recorder.entries[-1]['name'] if recorder.entries else 'deploy_init'
-        recorder.write_failure('deploy', failed_name, exc)
-        if (swap_started or phase6) and backup_bin.exists() and (edir / 'rast.db').exists() and (edir / 'backup.json').exists():
-            perform_rollback(edir, backup_bin, f'deploy gate failed at {failed_name}', recorder)
+        try:
+            recorder.write_failure('deploy', failed_name, exc)
+        finally:
+            if (swap_started or phase6) and backup_bin.exists() and (edir / 'rast.db').exists() and (edir / 'backup.json').exists():
+                perform_rollback(edir, backup_bin, f'deploy gate failed at {failed_name}', recorder)
+                state['rollback_completed'] = True
         raise
 
 

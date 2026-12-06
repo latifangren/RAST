@@ -13,6 +13,25 @@ keseluruhan **gagal**: konflik port tidak ditolak dan impor metadata layout
 native CasaOS mengembalikan 404. Handover lifecycle nyata, autostart saat boot,
 dan penghapusan CasaOS tetap belum terbukti.
 
+## Retry deploy validator (6 Desember 2026)
+
+**Kandidat terbangun; verifikasi live belum dijalankan.** Driver perbaikan
+sudah di-commit dan di-push terpisah pada `fa3cada` dan `c10dc7f`, sebelum
+swap atau restart live. Kandidat dibangun di worktree detached
+`/tmp/rast-claude6-source-696d376` pada
+`696d3760e614923a78891af32d3bd2c03d6a0a00`.
+`git diff 696d376 -- . ':!docs'` bersih di worktree itu sebelum dan sesudah
+build; marker `696d3760e614` terkonfirmasi dalam biner hasil build.
+
+- Frontend: `npm --prefix /tmp/rast-claude6-source-696d376/frontend run build`
+  **PASS**, dengan peringatan Vite untuk chunk di atas 500 kB.
+- Release: `cargo build --release --locked -j 1` dengan manifest worktree dan
+  target directory repo utama, **PASS** dalam 5 menit 2 detik.
+- Kandidat: 21.862.200 byte, SHA-256
+  `b061e115669af18f48cd67e56c53d2cd9ca45669527bdd3bae4ecd1a21d7f3be`.
+- `rast-phase5`: **STOPPED** sebelum build. Rust test, clippy, dan release
+  dijalankan serial.
+
 ## Perbaikan driver validator dan investigasi namespace (6 Desember 2026)
 
 **Driver sudah memiliki regresi offline untuk kontrak endpoint, snapshot, dan
