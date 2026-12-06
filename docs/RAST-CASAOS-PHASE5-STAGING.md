@@ -13,6 +13,53 @@ keseluruhan **gagal**: konflik port tidak ditolak dan impor metadata layout
 native CasaOS mengembalikan 404. Handover lifecycle nyata, autostart saat boot,
 dan penghapusan CasaOS tetap belum terbukti.
 
+## Perbaikan driver validator dan investigasi namespace (6 Desember 2026)
+
+**Driver sudah memiliki regresi offline untuk kontrak endpoint, snapshot, dan
+rollback. Belum ada swap atau restart live dalam pemeriksaan ini.**
+`scripts/deploy-live-harness.py` membaca boolean top-level `dockerAvailable`
+dari `/api/admin/storage/casaos`; `/api/bootstrap` tidak diterima sebagai
+sumber gate tersebut. Profil `validator-fix` mempertahankan empat shortcut
+yang sudah ada, tanpa registrasi ulang atau discovery port container.
+
+- `python3 -I scripts/test-deploy-live-harness.py`: **20 test lulus**.
+  Bukti regresi mencakup endpoint benar diterima, endpoint salah ditolak,
+  snapshot wajib memakai `hashes` dan menolak drift, serta pembuatan
+  `backup.json` dengan `db_metadata` lengkap sebelum simulasi swap gagal.
+  Restore metadata diuji dengan `uid`, `gid`, dan mode file sebenarnya;
+  metadata tidak lengkap ditolak sebelum ada perintah stop unit.
+- Replay offline `/var/backups/rast-validator-deploy-20261206T134944+0700/`:
+  **PASS**, empat shortcut, `db_metadata` lengkap, endpoint benar diterima,
+  endpoint salah ditolak, **0 operasi live**. Biner, DB, dan config backup
+  diverifikasi SHA-256, dengan `PRAGMA quick_check` pada DB backup.
+- `cargo test -j 1`: **836 passed, 0 failed, 5 ignored**. Lima test yang
+  diabaikan tetap tidak dijalankan karena membaca host, menjalankan helper
+  nyata, atau membutuhkan internet/root; tidak diklaim lulus.
+- `cargo clippy -j 1 --all-targets -- -D warnings`: **PASS**.
+- Regresi verifikasi HTTP memastikan H5 dijalankan dan empat shortcut
+  dipertahankan; kegagalan H6 tetap memicu rollback. Regresi propagation
+  secara eksplisit menolak hilangnya flag `master`.
+
+### Temuan read-only propagation LXD
+
+**Perbedaan namespace web terkonfirmasi; penyebab hilangnya `master` belum
+terbukti.** Kedua baseline percobaan sebelumnya mencatat mount tmpfs
+`0:86`, root `/`, pada `/var/snap/lxd/common/ns` dengan
+`rw,relatime shared:1102 master:1089`. Pemeriksaan `/proc/963309/mountinfo`
+dalam sesi retry mencatat backing yang sama dengan
+`ro,nosuid,relatime shared:958`, tanpa `master`. Mount host pada
+`/proc/1/mountinfo` tetap `rw,relatime`, tanpa tag propagation, sesuai snapshot
+host lama. Sumber bukti historis adalah `before.json`, `after-rollback.json`,
+dan `h6-rollback-checks.json` dalam direktori rollback di atas.
+
+`systemctl show rast.service` mengonfirmasi `ProtectSystem=strict`,
+`ProtectHome=yes`, `PrivateTmp=yes`, `PrivateDevices=yes`, dan
+`PrivateMounts=no`. Nilai terakhir tidak membuktikan bahwa proses berbagi
+namespace mount host; inode namespace host dan web memang berbeda.
+Pemeriksaan ini tidak mengubah mount, LXD, fstab, atau sandbox. Tidak ada
+pengecualian H6 baru. Retry harus memakai baseline fresh dan tetap gagal bila
+propagation berubah lagi; temuan ini bukan bukti bahwa perbedaan lama aman.
+
 ## Deploy live validator `696d376`: dihentikan dan rollback (6 Desember 2026, 13:49–13:51 WIB)
 
 **TIDAK LULUS deploy. Biner live dikembalikan ke build `b9cba85`, SHA-256 `3867f2fc5a8bc4e74e29c7cc5f5d8e4021724435b606e83c25f33404fb7962c5`.** Kandidat sempat berjalan, tetapi gate HTTP tidak terverifikasi akibat kesalahan driver verifikasi sementara; tidak ada percobaan deploy ulang setelah rollback. H6 setelah rollback **15/16**, dengan satu perbedaan namespace mount web yang tetap dilaporkan, bukan diabaikan agar lulus.

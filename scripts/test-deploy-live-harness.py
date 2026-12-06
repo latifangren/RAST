@@ -3,6 +3,8 @@
 import json
 import pathlib
 import runpy
+import os
+import sqlite3
 import subprocess
 import tempfile
 import unittest
@@ -435,6 +437,181 @@ class MountinfoNormalizationTests(unittest.TestCase):
         res = harness['run_dry_run']()
         self.assertEqual(res['dry_run'], 'PASS')
         self.assertGreaterEqual(res['subchecks_recorded'], 8)
+
+
+class ValidatorDeploymentTests(unittest.TestCase):
+    def test_coexistence_endpoint_contract_both_directions(self):
+        check = harness['check_docker_available']
+        http = mock.Mock(return_value=({'dockerAvailable': True}, None))
+        self.assertTrue(check(http)['dockerAvailable'])
+        http.assert_called_once_with('GET', '/api/admin/storage/casaos', expected=200)
+        for report in ({'features': {'dockerAvailable': True}}, {'dockerAvailable': False},
+                       {'dockerAvailable': 1}, {}):
+            with self.subTest(report=report), self.assertRaises(harness['HarnessError']):
+                check(mock.Mock(return_value=(report, None)))
+        http.reset_mock()
+        with self.assertRaises(harness['HarnessError']):
+            check(http, endpoint='/api/bootstrap')
+        http.assert_not_called()
+
+    def test_snapshot_hashes_required_and_drift_rejected(self):
+        before = {key: {} for key in ('containers', 'services', 'identities', 'tables',
+                                      'migrations', 'hashes', 'directory_metadata',
+                                      'unit_sandbox', 'mountinfo')}
+        before['tables']['app_shortcuts'] = [{'id': str(i)} for i in range(4)]
+        before['established_8720'] = 0
+        before['casaos_journal'] = {'fatal_count': 0}
+        before['containers'] = [{'state': {'Running': i < 7}} for i in range(10)]
+        check = harness['check_pre_swap_snapshot']
+        check(before, json.loads(json.dumps(before)))
+        wrong = json.loads(json.dumps(before))
+        wrong['files'] = wrong.pop('hashes')
+        with self.assertRaises(harness['HarnessError']):
+            check(before, wrong)
+        wrong = json.loads(json.dumps(before))
+        wrong['hashes']['binary'] = 'changed'
+        with self.assertRaises(harness['HarnessError']):
+            check(before, wrong)
+
+    def test_rollback_validates_metadata_before_stop_and_restores_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            live_db = root / 'live.db'
+            config = root / 'live.toml'
+            config.write_text('fixture')
+            binary = root / 'rast.previous'
+            binary.write_bytes(b'old binary')
+            (root / 'rast.toml').write_text('fixture')
+            with sqlite3.connect(root / 'rast.db') as conn:
+                conn.execute('CREATE TABLE fixture (id INTEGER)')
+            before = {'hashes': {str(harness['LIVE_BIN']): harness['file_sha256'](binary),
+                                 str(config): harness['file_sha256'](config)},
+                      'migrations': [{'version': 42}], 'tables': {'app_shortcuts': []}}
+            (root / 'before.json').write_text(json.dumps(before))
+            meta = {'db_sha256': harness['file_sha256'](root / 'rast.db'),
+                    'config_sha256': harness['file_sha256'](root / 'rast.toml')}
+            commands = mock.Mock(return_value=subprocess.CompletedProcess([], 0, 'active\n', ''))
+            patches = {'DB_PATH': live_db, 'CONFIG_PATH': config, 'run_cmd': commands,
+                       'atomic_replace_binary': mock.Mock(), 'wait_for_healthz': lambda **kw: {},
+                       'wait_until': lambda *a, **kw: {'detail': {'pid': '123'}},
+                       '_probe_storage_status_as': lambda user: (False, {'exit': 3, 'helper_on': False}, None),
+                       'read_schema_state': lambda: {'version': 42, 'app_shortcuts': True, 'quick_check': 'ok'}}
+            with mock.patch.dict(harness['perform_rollback'].__globals__, patches):
+                for invalid in (None, {'uid': 0, 'gid': 0}, {'uid': True, 'gid': 0, 'mode': 384}):
+                    meta['db_metadata'] = invalid
+                    (root / 'backup.json').write_text(json.dumps(meta))
+                    with self.assertRaises(harness['HarnessError']):
+                        harness['perform_rollback'](root, binary, 'offline regression')
+                    commands.assert_not_called()
+                meta['db_metadata'] = {'uid': os.getuid(), 'gid': os.getgid(), 'mode': 0o640}
+                (root / 'backup.json').write_text(json.dumps(meta))
+                harness['perform_rollback'](root, binary, 'offline regression')
+                self.assertEqual(live_db.stat().st_mode & 0o7777, 0o640)
+                self.assertEqual(live_db.stat().st_uid, os.getuid())
+                self.assertEqual(live_db.stat().st_gid, os.getgid())
+                self.assertEqual(commands.call_args_list[0].args[:2], ('systemctl', 'stop'))
+                self.assertTrue((root / 'rollback.json').exists())
+
+    def test_validator_verify_preserves_four_shortcuts_and_rolls_back_on_h6_failure(self):
+        for h6_passed in (True, False):
+            with self.subTest(h6_passed=h6_passed), tempfile.TemporaryDirectory() as tmp:
+                root = pathlib.Path(tmp)
+                shortcuts = [{'id': str(i), 'url': f'http://192.0.2.1:{8000+i}/'} for i in range(4)]
+                for name, data in {'before.json': {'tables': {'app_shortcuts': shortcuts}},
+                                   'deployment.json': {'sha256': 'candidate'},
+                                   'backup.json': {'profile': 'validator-fix'}}.items():
+                    (root / name).write_text(json.dumps(data))
+                requests = []
+                class Connection:
+                    def __init__(self, *args, **kwargs):
+                        pass
+                    def request(self, method, path, **kwargs):
+                        requests.append((method, path))
+                        self.path = path
+                    def getresponse(self):
+                        path = self.path
+                        if path == '/api/auth/login':
+                            data = {'csrfToken': 'offline-csrf'}
+                        elif path == '/api/admin/storage/casaos':
+                            data = {'dockerAvailable': True}
+                        elif path == '/api/admin/app-shortcuts':
+                            data = {'items': shortcuts}
+                        else:
+                            data = {'app': path.rsplit('/', 1)[-1], 'services': [{}]}
+                        status = dict(harness['H5_EXPECTATIONS']).get(path.rsplit('/', 1)[-1], 200)
+                        return mock.Mock(status=status, read=lambda size: json.dumps(data).encode(),
+                                         headers=mock.Mock(get_all=lambda name: ['rast_session=offline-cookie']))
+                    def close(self):
+                        pass
+                compare = mock.Mock(return_value={'passed': h6_passed, 'passed_count': 16 if h6_passed else 15,
+                                                   'total_count': 16, 'checks': {'web_mountinfo_normalized': h6_passed}})
+                rollback = mock.Mock()
+                patches = {'restart_and_verify_worker': mock.Mock(), 'restart_and_verify_helper': mock.Mock(),
+                           'capture_snapshot': mock.Mock(return_value={}), 'compare_snapshots': compare,
+                           'perform_rollback': rollback}
+                with mock.patch.dict(harness['verify_live'].__globals__, patches), \
+                        mock.patch.object(harness['http'].client, 'HTTPConnection', Connection):
+                    if h6_passed:
+                        result = harness['verify_live'](root, root / 'rast.previous',
+                                                        creds={'username': 'offline', 'password': 'offline'})
+                        self.assertEqual(result['result'], 'PASS')
+                        self.assertEqual(result['shortcuts'], [row['url'] for row in shortcuts])
+                        rollback.assert_not_called()
+                    else:
+                        with self.assertRaises(harness['HarnessError']):
+                            harness['verify_live'](root, root / 'rast.previous',
+                                                   creds={'username': 'offline', 'password': 'offline'})
+                        rollback.assert_called_once()
+                self.assertEqual(compare.call_args.kwargs['expected_shortcuts'], 4)
+                self.assertTrue(compare.call_args.kwargs['preserve_shortcuts'])
+                self.assertIn(('GET', '/api/admin/storage/casaos/apps/anaconda3'), requests)
+                self.assertFalse(any(method != 'GET' for method, path in requests if path != '/api/auth/login'))
+                self.assertFalse(any(path == '/api/bootstrap' for method, path in requests))
+
+    def test_deploy_writes_complete_rollback_metadata_before_swap_failure(self):
+        import os
+        import shutil
+        import sqlite3
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            evidence = root / 'evidence'
+            evidence.mkdir()
+            live, candidate, config, db = (root / name for name in ('live', 'candidate', 'config', 'db'))
+            live.write_bytes(b'old binary')
+            candidate.write_bytes(b'new binary')
+            config.write_text('unchanged config')
+            sqlite3.connect(db).close()
+            db.chmod(0o640)
+            before = {'hashes': {str(live): harness['file_sha256'](live)}}
+            (evidence / 'before.json').write_text(json.dumps(before))
+            schema = {'version': 42, 'app_shortcuts': True, 'quick_check': 'ok'}
+            rollback = mock.Mock()
+            g = harness['deploy_binary'].__globals__
+            with mock.patch.dict(g, {
+                'LIVE_BIN': live, 'CONFIG_PATH': config, 'DB_PATH': db,
+                'run_cmd': mock.Mock(return_value=mock.Mock(stdout='')),
+                'read_schema_state': lambda: schema,
+                'sqlite_consistent_backup': lambda dest: shutil.copy2(db, dest),
+                'atomic_replace_binary': mock.Mock(side_effect=RuntimeError('swap failed')),
+                'perform_rollback': rollback,
+            }):
+                with self.assertRaisesRegex(RuntimeError, 'swap failed'):
+                    harness['deploy_binary'](evidence, candidate, root / 'old-bin')
+                meta = json.loads((evidence / 'backup.json').read_text())
+                self.assertEqual(meta['db_metadata'], {'uid': os.getuid(), 'gid': os.getgid(), 'mode': 0o640})
+                harness['validate_rollback_backup'](evidence, root / 'old-bin', before)
+                self.assertTrue(meta['final_db_snapshot_web_stopped'])
+                rollback.assert_called_once()
+
+    def test_web_mount_propagation_loss_still_fails(self):
+        before = make_line(1, 0, '0:86', '/', '/var/snap/lxd/common/ns',
+                           'ro,nosuid,relatime', ['shared:1102', 'master:1089'], 'tmpfs', 'tmpfs', 'rw')
+        after = make_line(2, 0, '0:86', '/', '/var/snap/lxd/common/ns',
+                          'ro,nosuid,relatime', ['shared:958'], 'tmpfs', 'tmpfs', 'rw')
+        result = harness['normalize_and_compare_web_mountinfo'](
+            before, after, host_after_text=after, unit_sandbox=SANDBOX_STRICT)
+        self.assertFalse(result['passed'])
+        self.assertTrue(result['violations'])
 
 
 if __name__ == '__main__':

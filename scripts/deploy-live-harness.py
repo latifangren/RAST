@@ -1116,16 +1116,40 @@ def compare_snapshots(
     }
 
 
+def validate_rollback_backup(evidence_dir, binary_backup_path, before=None):
+    """Validate every restore prerequisite before any service can be stopped."""
+    edir = pathlib.Path(evidence_dir)
+    backup_bin = pathlib.Path(binary_backup_path)
+    before = before if before is not None else json.loads((edir / 'before.json').read_text())
+    backup_meta = json.loads((edir / 'backup.json').read_text())
+    meta = backup_meta.get('db_metadata')
+    if not isinstance(meta, dict) or any(
+        type(meta.get(key)) is not int or meta[key] < 0 for key in ('uid', 'gid', 'mode')
+    ) or meta['mode'] > 0o7777:
+        raise HarnessError('rollback requires complete integer db_metadata uid/gid/mode')
+    expected_old_sha = before['hashes'][str(LIVE_BIN)]
+    if not backup_bin.is_file() or not (edir / 'rast.db').is_file() or not (edir / 'rast.toml').is_file():
+        raise HarnessError('rollback prerequisites missing')
+    if file_sha256(backup_bin) != expected_old_sha:
+        raise HarnessError('binary backup SHA-256 mismatch against baseline')
+    for filename, key in (('rast.db', 'db_sha256'), ('rast.toml', 'config_sha256')):
+        if file_sha256(edir / filename) != backup_meta.get(key):
+            raise HarnessError(f'rollback {filename} backup SHA-256 mismatch')
+    conn = sqlite3.connect(f'file:{edir / "rast.db"}?mode=ro', uri=True)
+    try:
+        if conn.execute('PRAGMA quick_check').fetchone()[0] != 'ok':
+            raise HarnessError('rollback database quick_check failed')
+    finally:
+        conn.close()
+    return backup_meta
+
+
 def perform_rollback(evidence_dir, binary_backup_path, reason, recorder=None):
     edir = pathlib.Path(evidence_dir)
     backup_bin = pathlib.Path(binary_backup_path)
     before = json.loads((edir / 'before.json').read_text())
-    backup_meta = json.loads((edir / 'backup.json').read_text())
+    backup_meta = validate_rollback_backup(edir, backup_bin, before)
     expected_old_sha = before['hashes'][str(LIVE_BIN)]
-    if not backup_bin.exists() or not (edir / 'rast.db').exists():
-        raise HarnessError('rollback prerequisites missing')
-    if file_sha256(backup_bin) != expected_old_sha:
-        raise HarnessError('binary backup SHA-256 mismatch against baseline')
 
     run_cmd('systemctl', 'stop', *RAST_UNITS)
     sidecars = {}
@@ -1218,8 +1242,68 @@ def validate_predeploy_schema(schema):
     return schema.get('app_shortcuts') is (schema['version'] == 42)
 
 
-def validate_deploy_profile_schema(schema, phase6=False):
-    return validate_predeploy_schema(schema) and (not phase6 or schema['version'] == 42)
+def validate_deploy_profile_schema(schema, phase6=False, validator_fix=False):
+    return validate_predeploy_schema(schema) and (not (phase6 or validator_fix) or schema['version'] == 42)
+
+
+COEXISTENCE_ENDPOINT = '/api/admin/storage/casaos'
+
+
+def check_docker_available(http_json, *, endpoint=COEXISTENCE_ENDPOINT):
+    """Require the real coexistence endpoint and its top-level boolean field."""
+    if endpoint != COEXISTENCE_ENDPOINT:
+        raise HarnessError('dockerAvailable must be checked at the CasaOS coexistence endpoint')
+    report, _ = http_json('GET', endpoint, expected=200)
+    if not isinstance(report, dict) or report.get('dockerAvailable') is not True:
+        raise HarnessError('coexistence endpoint did not return top-level dockerAvailable=true')
+    return {k: report.get(k) for k in ('dockerAvailable', 'dockerReason', 'detected', 'appdataReadable')}
+
+
+def check_pre_swap_snapshot(before, current, *, expected_shortcuts=4):
+    """Fail closed on missing hashes or drift; never substitute a 'files' field."""
+    keys = ('containers', 'services', 'identities', 'tables', 'migrations', 'hashes',
+            'directory_metadata', 'unit_sandbox', 'mountinfo')
+    missing = [key for key in keys if key not in before or key not in current]
+    if missing:
+        raise HarnessError('snapshot fields missing: ' + ','.join(missing))
+    drift = [key for key in keys if before[key] != current[key]]
+    if drift:
+        raise HarnessError('pre-swap baseline drift: ' + ','.join(drift))
+    if len(current['tables'].get('app_shortcuts', [])) != expected_shortcuts:
+        raise HarnessError('unexpected baseline shortcut count')
+    if current.get('established_8720') != 0 or current.get('casaos_journal', {}).get('fatal_count') != 0:
+        raise HarnessError('pre-swap quiescence/CasaOS journal check failed')
+    if len(current['containers']) != 10 or sum(c['state']['Running'] for c in current['containers']) != 7:
+        raise HarnessError('expected ten baseline containers, seven running')
+    if not all(s['ActiveState'] == 'active' and s['NRestarts'] == '0' for s in current['services'].values()):
+        raise HarnessError('baseline services must be active without restarts')
+    return {'hashes_read': True, 'unchanged_fields': list(keys), 'shortcuts': expected_shortcuts}
+
+
+def replay_validator_evidence(evidence_dir):
+    """Read saved evidence only: no live HTTP, service commands, or /proc access."""
+    edir = pathlib.Path(evidence_dir)
+    before = json.loads((edir / 'before.json').read_text())
+    current = json.loads((edir / 'pre-swap.json').read_text())
+    snapshot = check_pre_swap_snapshot(before, current)
+    backup = validate_rollback_backup(edir, edir / 'rast.previous', before)
+    calls = []
+    def recorded_http(method, path, **kwargs):
+        calls.append((method, path))
+        return {'dockerAvailable': True}, []
+    check_docker_available(recorded_http)
+    try:
+        check_docker_available(recorded_http, endpoint='/api/bootstrap')
+    except HarnessError:
+        wrong_endpoint_rejected = True
+    else:
+        raise HarnessError('wrong endpoint accepted during replay')
+    if calls != [('GET', COEXISTENCE_ENDPOINT)]:
+        raise HarnessError('unexpected endpoint replay requests')
+    return {'offline_replay': 'PASS', 'snapshot': snapshot,
+            'db_metadata': backup['db_metadata'], 'backup_checksums_valid': True,
+            'correct_endpoint_contract': True, 'wrong_endpoint_rejected': wrong_endpoint_rejected,
+            'http_responses_synthetic': True, 'live_operations': 0}
 
 
 def http_timeout_for_path(path):
@@ -1394,12 +1478,16 @@ def handle_verification_failure(evidence_dir, binary_backup_path, stage, failed_
     rollback(evidence_dir, binary_backup_path, f'verification gate failed at {stage}/{failed_name}', recorder)
 
 
-def deploy_binary(evidence_dir, candidate_path, binary_backup_path, expected_head=None, *, phase6=False):
+def deploy_binary(evidence_dir, candidate_path, binary_backup_path, expected_head=None, *, phase6=False,
+                  validator_fix=False, source_dir='/mnt/hdd2_HDD-1/Project/active/RAST'):
+    if phase6 and validator_fix:
+        raise HarnessError('phase6 and validator-fix profiles are mutually exclusive')
     edir = pathlib.Path(evidence_dir)
     recorder = SubcheckRecorder(edir)
     backup_bin = pathlib.Path(binary_backup_path)
     candidate = pathlib.Path(candidate_path)
     before = json.loads((edir / 'before.json').read_text())
+    swap_started = False
 
     def _preflight():
         established = run_cmd(
@@ -1408,18 +1496,23 @@ def deploy_binary(evidence_dir, candidate_path, binary_backup_path, expected_hea
         if established:
             raise HarnessError(f'QUIESCENCE FAILED: {len(established)} established connections')
         if expected_head:
-            head = run_cmd(
-                'git', '-C', '/mnt/hdd2_HDD-1/Project/active/RAST', 'rev-parse', 'HEAD'
-            ).stdout.strip()
+            head = run_cmd('git', '-C', str(source_dir), 'rev-parse', 'HEAD').stdout.strip()
             if head != expected_head:
                 raise HarnessError(f'HEAD mismatch: got {head}, expected {expected_head}')
+            run_cmd('git', '-C', str(source_dir), 'diff', '--exit-code', expected_head, '--', '.', ':!docs')
+        if validator_fix:
+            check_pre_swap_snapshot(before, capture_snapshot(edir / 'pre-swap.json'))
+            if not expected_head:
+                raise HarnessError('validator-fix requires an exact source commit')
+            if file_sha256(candidate) == file_sha256(LIVE_BIN):
+                raise HarnessError('candidate is already the live binary')
         live_sha = file_sha256(LIVE_BIN)
         if live_sha != before['hashes'][str(LIVE_BIN)]:
             raise HarnessError('live binary changed since baseline snapshot')
         if backup_bin.exists() or (edir / 'rast.db').exists():
             raise HarnessError('backup destination already exists')
         schema = read_schema_state()
-        if not validate_deploy_profile_schema(schema, phase6=phase6):
+        if not validate_deploy_profile_schema(schema, phase6=phase6, validator_fix=validator_fix):
             raise HarnessError(f'unexpected pre-deploy schema state: {schema!r}')
         return {'live_sha256': live_sha, 'schema': schema}
 
@@ -1447,13 +1540,16 @@ def deploy_binary(evidence_dir, candidate_path, binary_backup_path, expected_hea
             if meta['binary_sha256'] != before['hashes'][str(LIVE_BIN)]:
                 raise HarnessError('binary backup verification failed')
             meta['baseline_schema'] = preflight['schema']
-            meta['profile'] = 'phase6' if phase6 else 'default'
+            meta['profile'] = 'phase6' if phase6 else ('validator-fix' if validator_fix else 'default')
+            meta['source_commit'] = expected_head
+            meta['source_dir'] = str(source_dir)
             if phase6:
                 meta['phase6'] = {
                     'config_metadata': _stat_metadata(CONFIG_PATH),
                     'dropins': capture_phase6_dropins(edir),
                 }
             recorder.save_json('backup.json', meta)
+            validate_rollback_backup(edir, backup_bin, before)
             return meta
 
         backup_meta = recorder.run_check('backup_binary_db_config', 'deploy', _backup)
@@ -1466,17 +1562,21 @@ def deploy_binary(evidence_dir, candidate_path, binary_backup_path, expected_hea
             recorder.run_check('phase6_backup_configuration', 'deploy', _configure_phase6)
 
         def _quiescent_swap():
+            nonlocal swap_started
+            validate_rollback_backup(edir, backup_bin, before)
             established = run_cmd(
                 'ss', '-Htn', 'state', 'established', f'( sport = :{BASE_PORT} )'
             ).stdout.splitlines()
             if established:
                 raise HarnessError('QUIESCENCE FAILED right before service stop')
             stop_begin = now_iso()
+            swap_started = True
             run_cmd('systemctl', 'stop', 'rast.service')
             sqlite_consistent_backup(edir / 'rast.db')
             backup_meta['db_sha256'] = file_sha256(edir / 'rast.db')
             backup_meta['final_db_snapshot_web_stopped'] = True
             recorder.save_json('backup.json', backup_meta)
+            validate_rollback_backup(edir, backup_bin, before)
             atomic_replace_binary(candidate)
             run_cmd('systemctl', 'start', 'rast.service')
             health = wait_for_healthz(timeout_s=20.0)
@@ -1508,7 +1608,7 @@ def deploy_binary(evidence_dir, candidate_path, binary_backup_path, expected_hea
     except BaseException as exc:
         failed_name = recorder.entries[-1]['name'] if recorder.entries else 'deploy_init'
         recorder.write_failure('deploy', failed_name, exc)
-        if backup_bin.exists() and (edir / 'rast.db').exists() and (edir / 'backup.json').exists():
+        if (swap_started or phase6) and backup_bin.exists() and (edir / 'rast.db').exists() and (edir / 'backup.json').exists():
             perform_rollback(edir, backup_bin, f'deploy gate failed at {failed_name}', recorder)
         raise
 
@@ -1528,6 +1628,9 @@ def verify_live(evidence_dir, binary_backup_path, *, creds=None, credential_read
     deployment = json.loads((edir / 'deployment.json').read_text())
     candidate_sha = deployment['sha256']
     phase6 = _phase6_from_backup(edir)
+    validator_fix = json.loads((edir / 'backup.json').read_text()).get('profile') == 'validator-fix'
+    preserve_shortcuts = phase6 or validator_fix
+    expected_shortcuts = 4 if validator_fix else 2
     requests_log = []
     session_cookie = None
     csrf_token = None
@@ -1589,13 +1692,7 @@ def verify_live(evidence_dir, binary_backup_path, *, creds=None, credential_read
 
         stage = 'initial-coexistence'
         def _coexistence_initial():
-            report, _ = http_json('GET', '/api/admin/storage/casaos', expected=200)
-            if report.get('dockerAvailable') is not True:
-                raise HarnessError(f'dockerAvailable!=true before restarts: {report.get("dockerReason")}')
-            summary = {
-                k: report.get(k)
-                for k in ('dockerAvailable', 'dockerReason', 'detected', 'appdataReadable')
-            }
+            summary = check_docker_available(http_json)
             recorder.save_json('coexistence-initial.json', summary)
             return summary
 
@@ -1609,13 +1706,7 @@ def verify_live(evidence_dir, binary_backup_path, *, creds=None, credential_read
 
         stage = 'post-restart-coexistence'
         def _coexistence_after():
-            report, _ = http_json('GET', '/api/admin/storage/casaos', expected=200)
-            if report.get('dockerAvailable') is not True:
-                raise HarnessError(f'dockerAvailable!=true after restarts: {report.get("dockerReason")}')
-            summary = {
-                k: report.get(k)
-                for k in ('dockerAvailable', 'dockerReason', 'detected', 'appdataReadable')
-            }
+            summary = check_docker_available(http_json)
             recorder.save_json('coexistence-after-restarts.json', summary)
             return summary
 
@@ -1680,7 +1771,7 @@ def verify_live(evidence_dir, binary_backup_path, *, creds=None, credential_read
             recorder.save_json('shortcut-port-evidence.json', evidence)
             return targets
 
-        targets = recorder.run_check('discover_container_ports', stage, _discover_targets)
+        targets = [] if validator_fix else recorder.run_check('discover_container_ports', stage, _discover_targets)
 
         for item in targets:
             stage = f'shortcut-url-{item["containerRef"]}'
@@ -1707,19 +1798,19 @@ def verify_live(evidence_dir, binary_backup_path, *, creds=None, credential_read
 
             recorder.run_check(f'probe_url_{item["containerRef"]}', stage, _probe_url)
 
-        stage = 'shortcut-preservation' if phase6 else 'shortcut-register'
+        stage = 'shortcut-preservation' if preserve_shortcuts else 'shortcut-register'
         def _register_shortcuts():
-            if phase6:
+            if preserve_shortcuts:
                 listing, _ = http_json('GET', '/api/admin/app-shortcuts', expected=200)
                 baseline = before['tables'].get('app_shortcuts', [])
                 items = listing.get('items', [])
-                if len(baseline) != 2 or len(items) != 2:
-                    raise HarnessError('Phase 6 requires exactly the existing two shortcuts')
+                if len(baseline) != expected_shortcuts or len(items) != expected_shortcuts:
+                    raise HarnessError(f'requires exactly the existing {expected_shortcuts} shortcuts')
                 baseline_ids = {row['id'] for row in baseline}
                 if {row.get('id') for row in items} != baseline_ids:
-                    raise HarnessError('Phase 6 shortcut identities changed')
+                    raise HarnessError('preserved shortcut identities changed')
                 recorder.save_json('shortcuts.json', listing)
-                return {'count': 2, 'urls': [row.get('url') for row in items]}
+                return {'count': expected_shortcuts, 'urls': [row.get('url') for row in items]}
             existing, _ = http_json('GET', '/api/admin/app-shortcuts', expected=200)
             if existing.get('items') != []:
                 raise HarnessError(f'expected empty shortcuts before registration, got {len(existing.get("items", []))}')
@@ -1744,8 +1835,8 @@ def verify_live(evidence_dir, binary_backup_path, *, creds=None, credential_read
             recorder.save_json('shortcuts.json', listing)
             return {'count': len(items), 'urls': [i['url'] for i in created]}
 
-        recorder.run_check(
-            'preserve_existing_shortcuts' if phase6 else 'register_and_list_shortcuts',
+        shortcut_summary = recorder.run_check(
+            'preserve_existing_shortcuts' if preserve_shortcuts else 'register_and_list_shortcuts',
             stage,
             _register_shortcuts,
         )
@@ -1761,8 +1852,8 @@ def verify_live(evidence_dir, binary_backup_path, *, creds=None, credential_read
                 after_snap,
                 mode='deploy',
                 expected_candidate_sha=candidate_sha,
-                expected_shortcuts=2 if phase6 else len(targets),
-                preserve_shortcuts=phase6,
+                expected_shortcuts=expected_shortcuts if preserve_shortcuts else len(targets),
+                preserve_shortcuts=preserve_shortcuts,
             )
             recorder.save_json('h6-comparison.json', comp)
             if not comp['passed']:
@@ -1777,7 +1868,7 @@ def verify_live(evidence_dir, binary_backup_path, *, creds=None, credential_read
             'result': 'PASS',
             'time': now_iso(),
             'h5': h5_results,
-            'shortcuts': [t['url'] for t in targets],
+            'shortcuts': shortcut_summary['urls'],
             'h6_passed': f'{h6["passed_count"]}/{h6["total_count"]}',
         }
         recorder.save_json('live-verification.json', result)
@@ -1922,6 +2013,8 @@ def main(argv=None):
     p_dep.add_argument('--binary-backup', required=True)
     p_dep.add_argument('--expected-head')
     p_dep.add_argument('--phase6', action='store_true', help='schema-42 redeploy with verified recovery gates')
+    p_dep.add_argument('--validator-fix', action='store_true', help='schema-42 redeploy preserving four shortcuts')
+    p_dep.add_argument('--source-dir', default='/mnt/hdd2_HDD-1/Project/active/RAST')
 
     p_ver = sub.add_parser('verify')
     p_ver.add_argument('--evidence-dir', required=True)
@@ -1951,7 +2044,10 @@ def main(argv=None):
             'casaos_fatal': snap['casaos_journal']['fatal_count'],
         }, indent=2))
     elif args.cmd == 'deploy':
-        res = deploy_binary(args.evidence_dir, args.candidate, args.binary_backup, args.expected_head, phase6=args.phase6)
+        res = deploy_binary(
+            args.evidence_dir, args.candidate, args.binary_backup, args.expected_head,
+            phase6=args.phase6, validator_fix=args.validator_fix, source_dir=args.source_dir,
+        )
         print(json.dumps(res, indent=2))
     elif args.cmd == 'verify':
         creds = json.loads(sys.stdin.readline())
