@@ -15,22 +15,54 @@ dan penghapusan CasaOS tetap belum terbukti.
 
 ## Retry deploy validator (6 Desember 2026)
 
-**Kandidat terbangun; verifikasi live belum dijalankan.** Driver perbaikan
-sudah di-commit dan di-push terpisah pada `fa3cada` dan `c10dc7f`, sebelum
-swap atau restart live. Kandidat dibangun di worktree detached
-`/tmp/rast-claude6-source-696d376` pada
-`696d3760e614923a78891af32d3bd2c03d6a0a00`.
-`git diff 696d376 -- . ':!docs'` bersih di worktree itu sebelum dan sesudah
-build; marker `696d3760e614` terkonfirmasi dalam biner hasil build.
+**LULUS deploy live dan verifikasi pasca-restart (`15:12 WIB`).** Biner live
+`/usr/local/bin/rast` diganti dari build `b9cba85` (`3867f2fc...`) ke biner
+yang dibangun bersih dari commit
+`696d3760e614923a78891af32d3bd2c03d6a0a00` (SHA-256
+`b061e115669af18f48cd67e56c53d2cd9ca45669527bdd3bae4ecd1a21d7f3be`,
+21.862.200 byte, marker `696d3760e614`). Driver verifikasi memakai commit
+`47fa501` dengan baseline baru, backup sebelum swap, serta profil
+`validator-fix`.
 
-- Frontend: `npm --prefix /tmp/rast-claude6-source-696d376/frontend run build`
-  **PASS**, dengan peringatan Vite untuk chunk di atas 500 kB.
-- Release: `cargo build --release --locked -j 1` dengan manifest worktree dan
-  target directory repo utama, **PASS** dalam 5 menit 2 detik.
-- Kandidat: 21.862.200 byte, SHA-256
-  `b061e115669af18f48cd67e56c53d2cd9ca45669527bdd3bae4ecd1a21d7f3be`.
-- `rast-phase5`: **STOPPED** sebelum build. Rust test, clippy, dan release
-  dijalankan serial.
+Bukti utama tersimpan di `/var/backups/rast-validator-retry-20261206T151203+0700/`
+(`root`, `0700`): `before.json`, `pre-swap.json`, `backup.json`,
+`rast.predeploy` (biner lama `3867f2fc...`), `rast.db`, `rast.quiesced.db`,
+`rast.toml`, `deployment.json`, `coexistence-initial.json`,
+`worker-restart.json`, `helper-restart.json`, `coexistence-after-restarts.json`,
+`h5-live-results.json`, `shortcuts.json`, `h6-comparison.json`,
+`live-verification.json`, `http-summary.json`, dan `subchecks.json`.
+
+- **Build dan isolasi source:** Worktree detached `/tmp/rast-claude6-source-696d376`
+  pada `696d376` diverifikasi `git diff 696d376 -- . ':!docs'` bersih sebelum
+  dan sesudah build. Frontend (`npm run build`, dengan peringatan ukuran chunk
+  Vite di atas 500 kB) dan release (`cargo build --release --locked -j 1`,
+  5 menit 2 detik) lulus dengan `rast-phase5` dalam status `STOPPED`.
+- **Quiescence, swap, dan restart unit:** Koneksi `:8720` nol sebelum swap.
+  Setelah swap, ketiga unit aktif dengan `NRestarts=0` dan exe hash baru
+  `b061e115...`: `rast.service` PID `1084942`, `rast-worker.service` PID
+  `1085087` (socket `op=version`: `protocolVersion=1`, `rastVersion=0.11.0`,
+  Docker `29.10.1`), dan `rast-storage-helper.service` PID `1085128`.
+  `casaos.service` tetap PID `1331` (`NRestarts=0`), `rast-terminal.service`
+  tetap PID `793` (`NRestarts=0`).
+- **Storage helper:** Pemeriksaan status sebagai `root` dan `rast` keduanya
+  lulus (`exit 0`, `helper_on=true`); caller `nobody` ditolak (`exit 3`,
+  `helper_on=false`).
+- **Endpoint koeksistensi dan H5 live:** `GET /api/admin/storage/casaos`
+  mengembalikan HTTP `200` dengan `dockerAvailable=true` (`detected=true`,
+  `appdataReadable=true`) baik sebelum maupun sesudah restart worker dan
+  helper. Pada gate H5, `anaconda3` (`1` service), `prowlarr` (`1`), `gopeed`
+  (`1`), dan `multica` (`3`) mengembalikan HTTP `200`; `alist` dan
+  `big-bear-dockhand` ditolak HTTP `400` sesuai kontrak.
+- **Shortcuts dan kesehatan LAN:** Empat shortcut (`alist`, `dockhand`,
+  `cloudflared`, `webdav`) dipertahankan dengan ID dan URL identik. Probe
+  `GET http://192.168.100.40:8720/healthz` mengembalikan HTTP `200`.
+- **Perbandingan H6:** **17/17 PASS**, termasuk `containers`,
+  `host_mountinfo_raw_equal`, `web_mountinfo_normalized_equal` (`74` entri
+  mentah sebelum dan sesudah, `2` artefak `private_tmp_recreated` untuk `/tmp`
+  dan `/var/tmp`, `0` pelanggaran), `migrations` (schema `42`),
+  `app_shortcuts_preserved`, dan `running_exe_hashes_match`. Ketujuh container
+  Docker tetap `running`, journal CasaOS nol fatal, dan `rast-phase5` tetap
+  `STOPPED`.
 
 ## Perbaikan driver validator dan investigasi namespace (6 Desember 2026)
 
