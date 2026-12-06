@@ -128,6 +128,22 @@ Waktu di tabel adalah observasi pertama dari polling sejak perintah reboot, buka
 
 Setelah pengukuran, ketiga fixture dikembalikan ke `exited` dengan policy `no`, enam mask CasaOS dilepas dan enablement semula dipulihkan, worker staging ditinggalkan `enabled`, lalu VM dikembalikan ke **`STOPPED`** pukul 07:18 WIB. Tidak ada perubahan pada layanan, Docker, Samba, atau `/DATA` live. Worker live tetap `active/disabled`; hasil staging ini bukan verifikasi reboot live atau persetujuan cutover.
 
+### Gate E: uji B1–B4 dan rollback Samba canary di staging (6 Desember 2026)
+
+**Lulus untuk satu canary RW sintetis `magpie` di `rast-phase5`, bukan untuk enam share live.** VM tidak memiliki NIC LAN atau default route. SMB diuji via `127.0.0.1:445` dengan `smbclient` 4.19.5 yang disediakan offline dari paket software versi sama. Daemon `smbd` untuk fixture hanya mendengarkan pada loopback. RAST web guest (`127.0.0.1:18872`) dan storage helper guest dijalankan dalam unit sementara dengan state RAST baru. Tidak ada data, konfigurasi, atau kredensial live yang disalin. Password uji dibuat acak di proses guest; tidak ada nilai password yang disimpan sebagai berkas atau dicatat di sini.
+
+| Langkah | Hasil terverifikasi |
+|---|---|
+| B1. Inventaris dan baseline | Share sintetis `magpie` mengarah ke `/srv/phase7-smb-canary/share` di ext4 guest, UID/GID `1001:1002`, mode `0755`, tanpa ACL POSIX tambahan; `read only=no`, `browseable=yes`, `guest ok=no`, hanya pengguna dummy `p7smbowner`. Konfigurasi awal guest dicadangkan secara root-only. `testparm` lulus; dengan include CasaOS saja, klien berizin melihat share, membaca seed, menulis/rename/membaca balik/menghapus file dummy. Guest anonim dan pengguna terautentikasi di luar `valid users` ditolak. |
+| B2. Impor nonaktif | Setelah root guest disetujui sebagai read-write, `POST /api/admin/storage/casaos/smb-import` mengembalikan HTTP `201` dan `enabled=false`, `guestOk=false`, dengan path canary yang benar. Share tidak muncul di render RAST; klien masih melihat share dari include CasaOS. `smb.conf` dan `smb.casa.conf` tidak berubah pada langkah ini. |
+| B3. Saklar atomik | Share uji di-enable di DB, lalu `POST /api/admin/smb/apply` meminta helper merender `smb.rast.conf` sementara include CasaOS masih aktif. Kandidat `smb.conf` dengan tepat satu include RAST lulus `testparm`. File utama diganti dengan rename atomik pada filesystem yang sama dan `smbd` guest di-reload. `GET /api/admin/smb/status` menunjukkan `includeMode=rast`, `testparmOk=true`; byte `smb.casa.conf` tetap identik. |
+| B4. Verifikasi klien | Sesi baru melihat komentar canary dari include RAST. Identitas berizin membaca seed dan menyelesaikan put → rename → get → delete pada file dummy; isi round-trip cocok. Guest anonim dan pengguna terautentikasi tanpa izin ditolak dengan `NT_STATUS_ACCESS_DENIED`. |
+| Rollback | Include dibalik dengan rename atomik ke CasaOS saja; `testparm` lulus, `smbd` di-reload, dan status kembali `includeMode=casaos`. Sesi klien baru melihat komentar baseline dan mengulang tes akses yang sama, termasuk penolakan guest/nonmember. Isi seed dan `smb.casa.conf` sintetis tetap utuh. |
+
+Percobaan pertama berhenti setelah B1 karena password admin RAST dummy tidak memenuhi aturan kompleksitas; konfigurasi guest dipulihkan dan belum ada switch. Percobaan berikutnya lulus B1–B4 dan rollback dengan password dummy yang memenuhi aturan. Setelah selesai, `smb.conf` asli guest dipulihkan dengan byte/mode/pemilik yang sama; include sintetis, akun dummy Samba/Unix, data dummy dan state RAST sementara dihapus, serta unit RAST uji dihentikan. RAST staging yang dipakai pada Gate D tidak diubah. `rast-phase5` diverifikasi **`STOPPED`** pukul 07:36 WIB. Tidak ada perubahan Samba, share, layanan, container, atau `/DATA` live; host tidak direboot.
+
+**Masih terbuka sebelum Gate E dinyatakan siap untuk live:** validasi kelima share lainnya dan sempitnya cakupan `magpie` asli, keterikatan mount/ACL aktual (termasuk home, FUSE dan path tumpang tindih), penolakan write pada share RO (canary ini RW), serta pengujian klien LAN nyata, termasuk reconnect. Pengujian tersebut memerlukan fixture yang mewakili masing-masing kasus dan klien uji pada jaringan staging yang diizinkan, lalu baseline dan jendela perubahan live yang disetujui terpisah. Tidak ada switch live dari hasil ini.
+
 ## Phase 7.0: penilaian cutover live pada 6 Desember 2026
 
 **Catatan historis:** Ini hasil penilaian sebelum keputusan model sederhana di atas. Gate adopsi lama tidak lagi menjadi syarat cutover.
