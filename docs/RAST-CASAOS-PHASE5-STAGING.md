@@ -41,12 +41,17 @@ dari `/api/admin/storage/casaos`; `/api/bootstrap` tidak diterima sebagai
 sumber gate tersebut. Profil `validator-fix` mempertahankan empat shortcut
 yang sudah ada, tanpa registrasi ulang atau discovery port container.
 
-- `python3 -I scripts/test-deploy-live-harness.py`: **20 test lulus**.
+- `python3 -I scripts/test-deploy-live-harness.py`: **23 test lulus**.
   Bukti regresi mencakup endpoint benar diterima, endpoint salah ditolak,
   snapshot wajib memakai `hashes` dan menolak drift, serta pembuatan
   `backup.json` dengan `db_metadata` lengkap sebelum simulasi swap gagal.
   Restore metadata diuji dengan `uid`, `gid`, dan mode file sebenarnya;
   metadata tidak lengkap ditolak sebelum ada perintah stop unit.
+  Pengerasan rollback menjamin pemanggilan `systemctl start` pada blok
+  `finally` saat unit dihentikan, mengumpulkan `preservation_errors` saat
+  penyimpanan forward evidence mengalami `OSError` agar restorasi biner dan
+  database baseline tidak terhenti, serta memverifikasi bahwa seluruh unit
+  berstatus `active` setelah rollback.
 - Replay offline `/var/backups/rast-validator-deploy-20261206T134944+0700/`:
   **PASS**, empat shortcut, `db_metadata` lengkap, endpoint benar diterima,
   endpoint salah ditolak, **0 operasi live**. Biner, DB, dan config backup

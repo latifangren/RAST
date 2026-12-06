@@ -4,6 +4,7 @@ import json
 import pathlib
 import runpy
 import os
+import shutil
 import sqlite3
 import subprocess
 import tempfile
@@ -516,7 +517,115 @@ class ValidatorDeploymentTests(unittest.TestCase):
                 self.assertEqual(live_db.stat().st_uid, os.getuid())
                 self.assertEqual(live_db.stat().st_gid, os.getgid())
                 self.assertEqual(commands.call_args_list[0].args[:2], ('systemctl', 'stop'))
+                self.assertEqual(commands.call_args_list[1].args[:2], ('systemctl', 'start'))
                 self.assertTrue((root / 'rollback.json').exists())
+                rb_data = json.loads((root / 'rollback.json').read_text())
+                self.assertEqual(rb_data['preservation_errors'], [])
+                self.assertEqual(rb_data['services']['rast.service'], 'active')
+
+    def test_rollback_collects_preservation_errors_on_oserror_and_revives_units(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            live_db = root / 'live.db'
+            live_db.write_text('forward data')
+            config = root / 'live.toml'
+            config.write_text('fixture')
+            binary = root / 'rast.previous'
+            binary.write_bytes(b'old binary')
+            (root / 'rast.toml').write_text('fixture')
+            with sqlite3.connect(root / 'rast.db') as conn:
+                conn.execute('CREATE TABLE fixture (id INTEGER)')
+            before = {'hashes': {str(harness['LIVE_BIN']): harness['file_sha256'](binary),
+                                 str(config): harness['file_sha256'](config)},
+                      'migrations': [{'version': 42}], 'tables': {'app_shortcuts': []}}
+            (root / 'before.json').write_text(json.dumps(before))
+            meta = {'db_sha256': harness['file_sha256'](root / 'rast.db'),
+                    'config_sha256': harness['file_sha256'](root / 'rast.toml'),
+                    'db_metadata': {'uid': os.getuid(), 'gid': os.getgid(), 'mode': 0o640}}
+            (root / 'backup.json').write_text(json.dumps(meta))
+            commands = mock.Mock(return_value=subprocess.CompletedProcess([], 0, 'active\n', ''))
+            orig_copy = shutil.copy2
+            def failing_copy(src, dst, *args, **kwargs):
+                if 'rollback-forward-rast.db' in str(dst):
+                    raise OSError('simulated disk full during forward DB preservation')
+                return orig_copy(src, dst, *args, **kwargs)
+            patches = {'DB_PATH': live_db, 'CONFIG_PATH': config, 'run_cmd': commands,
+                       'atomic_replace_binary': mock.Mock(), 'wait_for_healthz': lambda **kw: {},
+                       'wait_until': lambda *a, **kw: {'detail': {'pid': '123'}},
+                       '_probe_storage_status_as': lambda user: (False, {'exit': 3, 'helper_on': False}, None),
+                       'read_schema_state': lambda: {'version': 42, 'app_shortcuts': True, 'quick_check': 'ok'},
+                       'shutil': mock.Mock(copy2=failing_copy)}
+            with mock.patch.dict(harness['perform_rollback'].__globals__, patches):
+                harness['perform_rollback'](root, binary, 'test preservation error')
+            rb_data = json.loads((root / 'rollback.json').read_text())
+            self.assertEqual(len(rb_data['preservation_errors']), 1)
+            self.assertEqual(rb_data['preservation_errors'][0]['file'], 'rollback-forward-rast.db')
+            self.assertEqual(commands.call_args_list[0].args[:2], ('systemctl', 'stop'))
+            self.assertEqual(commands.call_args_list[1].args[:2], ('systemctl', 'start'))
+
+    def test_rollback_guarantees_units_started_in_finally_on_replace_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            live_db = root / 'live.db'
+            config = root / 'live.toml'
+            config.write_text('fixture')
+            binary = root / 'rast.previous'
+            binary.write_bytes(b'old binary')
+            (root / 'rast.toml').write_text('fixture')
+            with sqlite3.connect(root / 'rast.db') as conn:
+                conn.execute('CREATE TABLE fixture (id INTEGER)')
+            before = {'hashes': {str(harness['LIVE_BIN']): harness['file_sha256'](binary),
+                                 str(config): harness['file_sha256'](config)},
+                      'migrations': [{'version': 42}], 'tables': {'app_shortcuts': []}}
+            (root / 'before.json').write_text(json.dumps(before))
+            meta = {'db_sha256': harness['file_sha256'](root / 'rast.db'),
+                    'config_sha256': harness['file_sha256'](root / 'rast.toml'),
+                    'db_metadata': {'uid': os.getuid(), 'gid': os.getgid(), 'mode': 0o640}}
+            (root / 'backup.json').write_text(json.dumps(meta))
+            commands = mock.Mock(return_value=subprocess.CompletedProcess([], 0, 'active\n', ''))
+            patches = {'DB_PATH': live_db, 'CONFIG_PATH': config, 'run_cmd': commands,
+                       'atomic_replace_binary': mock.Mock(side_effect=RuntimeError('atomic replace failed')),
+                       'wait_for_healthz': lambda **kw: {},
+                       'wait_until': lambda *a, **kw: {'detail': {'pid': '123'}},
+                       '_probe_storage_status_as': lambda user: (False, {'exit': 3, 'helper_on': False}, None),
+                       'read_schema_state': lambda: {'version': 42, 'app_shortcuts': True, 'quick_check': 'ok'}}
+            with mock.patch.dict(harness['perform_rollback'].__globals__, patches):
+                with self.assertRaisesRegex(RuntimeError, 'atomic replace failed'):
+                    harness['perform_rollback'](root, binary, 'test replace failure')
+            self.assertEqual(commands.call_args_list[0].args[:2], ('systemctl', 'stop'))
+            self.assertEqual(commands.call_args_list[1].args[:2], ('systemctl', 'start'))
+
+    def test_rollback_fails_if_unit_not_active(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            live_db = root / 'live.db'
+            config = root / 'live.toml'
+            config.write_text('fixture')
+            binary = root / 'rast.previous'
+            binary.write_bytes(b'old binary')
+            (root / 'rast.toml').write_text('fixture')
+            with sqlite3.connect(root / 'rast.db') as conn:
+                conn.execute('CREATE TABLE fixture (id INTEGER)')
+            before = {'hashes': {str(harness['LIVE_BIN']): harness['file_sha256'](binary),
+                                 str(config): harness['file_sha256'](config)},
+                      'migrations': [{'version': 42}], 'tables': {'app_shortcuts': []}}
+            (root / 'before.json').write_text(json.dumps(before))
+            meta = {'db_sha256': harness['file_sha256'](root / 'rast.db'),
+                    'config_sha256': harness['file_sha256'](root / 'rast.toml'),
+                    'db_metadata': {'uid': os.getuid(), 'gid': os.getgid(), 'mode': 0o640}}
+            (root / 'backup.json').write_text(json.dumps(meta))
+            def cmd_runner(*args, **kwargs):
+                if args[:2] == ('systemctl', 'is-active') and args[2] == 'rast-worker.service':
+                    return subprocess.CompletedProcess([], 0, 'failed\n', '')
+                return subprocess.CompletedProcess([], 0, 'active\n', '')
+            patches = {'DB_PATH': live_db, 'CONFIG_PATH': config, 'run_cmd': cmd_runner,
+                       'atomic_replace_binary': mock.Mock(), 'wait_for_healthz': lambda **kw: {},
+                       'wait_until': lambda *a, **kw: {'detail': {'pid': '123'}},
+                       '_probe_storage_status_as': lambda user: (False, {'exit': 3, 'helper_on': False}, None),
+                       'read_schema_state': lambda: {'version': 42, 'app_shortcuts': True, 'quick_check': 'ok'}}
+            with mock.patch.dict(harness['perform_rollback'].__globals__, patches):
+                with self.assertRaisesRegex(harness['HarnessError'], 'unit rast-worker.service is not active'):
+                    harness['perform_rollback'](root, binary, 'test inactive unit')
 
     def test_validator_verify_preserves_four_shortcuts_and_rolls_back_on_h6_failure(self):
         for h6_passed in (True, False):

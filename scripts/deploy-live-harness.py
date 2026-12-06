@@ -1165,29 +1165,44 @@ def perform_rollback(evidence_dir, binary_backup_path, reason, recorder=None):
     rec.best_effort = True
     preservation_errors = []
 
-    run_cmd('systemctl', 'stop', *RAST_UNITS)
+    units_stopped = False
     sidecars = {}
-    for suffix in ('-wal', '-shm'):
-        sidecar = pathlib.Path(str(DB_PATH) + suffix)
-        if sidecar.exists():
-            sidecars[sidecar.name] = {
-                'size': sidecar.stat().st_size,
-                'sha256': file_sha256(sidecar),
-            }
-            shutil.copy2(sidecar, edir / f'rollback-{sidecar.name}')
-            sidecar.unlink()
-    if DB_PATH.exists():
-        shutil.copy2(DB_PATH, edir / 'rollback-forward-rast.db')
-    shutil.copy2(edir / backup_meta.get('db_backup_file', 'rast.db'), DB_PATH)
-    meta = backup_meta['db_metadata']
-    os.chown(DB_PATH, meta['uid'], meta['gid'])
-    os.chmod(DB_PATH, meta['mode'])
+    try:
+        run_cmd('systemctl', 'stop', *RAST_UNITS)
+        units_stopped = True
+        for suffix in ('-wal', '-shm'):
+            sidecar = pathlib.Path(str(DB_PATH) + suffix)
+            if sidecar.exists():
+                try:
+                    sidecars[sidecar.name] = {
+                        'size': sidecar.stat().st_size,
+                        'sha256': file_sha256(sidecar),
+                    }
+                    shutil.copy2(sidecar, edir / f'rollback-{sidecar.name}')
+                except OSError as exc:
+                    preservation_errors.append({'file': sidecar.name, 'error': type(exc).__name__})
+                try:
+                    sidecar.unlink()
+                except OSError as exc:
+                    preservation_errors.append({'file': sidecar.name, 'action': 'unlink', 'error': type(exc).__name__})
+        if DB_PATH.exists():
+            try:
+                shutil.copy2(DB_PATH, edir / 'rollback-forward-rast.db')
+            except OSError as exc:
+                preservation_errors.append({'file': 'rollback-forward-rast.db', 'error': type(exc).__name__})
+        shutil.copy2(edir / backup_meta.get('db_backup_file', 'rast.db'), DB_PATH)
+        meta = backup_meta['db_metadata']
+        os.chown(DB_PATH, meta['uid'], meta['gid'])
+        os.chmod(DB_PATH, meta['mode'])
 
-    atomic_replace_binary(backup_bin)
-    if backup_meta.get('profile') == 'phase6':
-        restore_phase6_configuration(edir, backup_meta)
-        run_cmd('systemctl', 'daemon-reload')
-    run_cmd('systemctl', 'start', 'rast-worker.service', 'rast-storage-helper.service', 'rast.service')
+        atomic_replace_binary(backup_bin)
+        if backup_meta.get('profile') == 'phase6':
+            restore_phase6_configuration(edir, backup_meta)
+            run_cmd('systemctl', 'daemon-reload')
+    finally:
+        if units_stopped:
+            # Revive all units once stopped, even if forward preservation or replacement raised.
+            run_cmd('systemctl', 'start', 'rast-worker.service', 'rast-storage-helper.service', 'rast.service')
 
     health = wait_for_healthz(timeout_s=20.0)
     worker_ok = wait_until(
@@ -1231,6 +1246,8 @@ def perform_rollback(evidence_dir, binary_backup_path, reason, recorder=None):
         'schema': schema,
         'sha256': file_sha256(LIVE_BIN),
         'sidecars': sidecars,
+        'preservation_errors': preservation_errors,
+        'persistence_errors': list(rec.persistence_errors),
         'worker': {'process': worker_ok, 'handshake': worker_hs},
         'helper': {
             'process': helper_ok,
@@ -1240,12 +1257,10 @@ def perform_rollback(evidence_dir, binary_backup_path, reason, recorder=None):
         },
         'services': {u: run_cmd('systemctl', 'is-active', u).stdout.strip() for u in RAST_UNITS},
     }
-    if recorder is not None:
-        recorder.save_json('rollback.json', result)
-    else:
-        target = edir / 'rollback.json'
-        target.write_text(json.dumps(result, indent=2))
-        os.chmod(target, 0o600)
+    for unit, status in result['services'].items():
+        if status != 'active':
+            raise HarnessError(f'unit {unit} is not active after rollback: {status}')
+    rec.save_json('rollback.json', result)
     return result
 
 
@@ -1487,6 +1502,7 @@ def run_removal_readiness_check(http_json, recorder):
 
 
 def handle_verification_failure(evidence_dir, binary_backup_path, stage, failed_name, exc, recorder, rollback_fn=None):
+    recorder.best_effort = True
     try:
         recorder.write_failure(stage, failed_name, exc)
     finally:
@@ -1630,6 +1646,7 @@ def deploy_binary(evidence_dir, candidate_path, binary_backup_path, expected_hea
         return recorder.run_check('swap_binary_and_start_web', 'deploy', _quiescent_swap)
     except BaseException as exc:
         failed_name = recorder.entries[-1]['name'] if recorder.entries else 'deploy_init'
+        recorder.best_effort = True
         try:
             recorder.write_failure('deploy', failed_name, exc)
         finally:
@@ -1639,7 +1656,7 @@ def deploy_binary(evidence_dir, candidate_path, binary_backup_path, expected_hea
         raise
 
 
-def verify_live(evidence_dir, binary_backup_path, *, creds=None, credential_reader=None):
+def verify_live(evidence_dir, binary_backup_path, *, creds=None, credential_reader=None, transaction_state=None):
     if creds is None:
         if credential_reader is None:
             raise HarnessError('verify_live requires creds or credential_reader')
@@ -1905,7 +1922,14 @@ def verify_live(evidence_dir, binary_backup_path, *, creds=None, credential_read
         session_cookie = None
         csrf_token = None
         failed_name = recorder.entries[-1]['name'] if recorder.entries else stage
-        handle_verification_failure(edir, binary_backup_path, stage, failed_name, exc, recorder)
+        try:
+            handle_verification_failure(edir, binary_backup_path, stage, failed_name, exc, recorder)
+            if transaction_state is not None:
+                transaction_state['rollback_completed'] = True
+        except BaseException as rb_exc:
+            if transaction_state is not None:
+                transaction_state['rollback_error'] = str(rb_exc)
+            raise
         raise
 
 
