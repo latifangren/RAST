@@ -158,6 +158,21 @@ Untuk melanjutkan tanpa membuka NIC guest, sediakan jalur staging yang didukung 
 
 Unit probe dan DB sementara dihapus; cache image dan tiga fixture Docker guest tetap sama. VM dikembalikan ke **`STOPPED`** pukul 07:45 WIB. Tidak ada mutasi pada layanan, container, Samba, atau `/DATA` live, dan host tidak direboot.
 
+### Gate F: Gopeed disiapkan offline, instalasi tertahan oleh validasi Compose (6 Desember 2026)
+
+**Template dan image tersedia di guest; instalasi template official belum lulus.** Template `official:gopeed` (`liwei2633/gopeed:v1.9.3`, port `9999/tcp`) diambil dari cache katalog official live dengan SQLite `mode=ro` dan `query_only`. Hanya satu template dan metadata publik terpilih ditransfer; tidak ada DB utuh, kredensial, atau AppData live yang disalin. `compose_yaml` utuh memiliki SHA-256 `d02284e96f2f78664e69bb880b979995daea4c4d2a39b55c0f4fc163e276c0f3`. Template dimuat ke DB uji terpisah di guest, tanpa sync jaringan.
+
+Image tidak ada di cache Docker live saat preflight. Image dipull sekali hanya untuk transfer, lalu `docker image save --platform linux/amd64` dialirkan ke arsip root-only guest. Arsip `44.499.456` byte memiliki SHA-256 `977b499c81d4a97283a0278429acc4cb145d68eca83ec9e17352b8cc5048fa9f` di sisi pengirim dan penerima. Sesudah `docker image load`, digest manifest **`linux/amd64`** sama di live, arsip, dan guest: `sha256:3823990a4dad4ec8988c3952483aad6eecdc41b4174bfd061976c6dab55656c1`; daftar layer `RootFS` juga cocok. Perbandingan awal atas digest default tidak cocok karena live mencatat indeks registry multi-platform (`sha256:3ad6274077eb81282f0782efb9824783bb2f969c3a4ce966f0d959cc53c23eae`), sedangkan guest memuat manifest platform yang dipilih, bukan indeks tersebut. Tag yang baru dipull dihapus dari live setelah digest platform terverifikasi; pemeriksaan akhir mengonfirmasi tag tidak ada dan tidak ada container Gopeed live.
+
+| Langkah | Hasil |
+|---|---|
+| Cari → detail → schema | **Lulus lewat API RAST staging.** Pencarian `q=gopeed` menemukan satu entri `official:gopeed`. Detail dan schema mengembalikan HTTP `200`. |
+| Install template tanpa konfirmasi | HTTP `400`: `admin override confirmation required` untuk bind bersama `/DATA/Downloads` di guest. Direktori guest tersebut diperiksa kosong. |
+| Install dengan konfirmasi standar | Dicoba dengan `overrides.approveOverrides=true`, tanpa mengubah template atau melonggarkan policy. HTTP `400`: `compose key 'privileged' is not allowed for managed applications`. Template official menyertakan `privileged: false`, tetapi validator managed Compose menolak keberadaan key itu. |
+| Container → port → kartu → WebUI | **Tidak diuji.** Tabel `apps` dan `casa_app_instances` di DB uji tetap kosong; tidak ada container Gopeed, listener `:9999`, AppData Gopeed, atau kartu yang bisa diverifikasi. Tidak ada retry dengan template modifikasi. |
+
+Langkah berikutnya adalah meninjau kompatibilitas `privileged: false` tanpa melonggarkan larangan `privileged: true`, lalu mengulang Gate F dari template official hingga kartu dan WebUI. Unit, DB, dan sesi uji sementara dibersihkan. Template dan arsip yang terverifikasi serta image yang sudah dimuat dipertahankan **hanya di guest** untuk uji berikutnya. `rast-phase5` kembali **`STOPPED`** pukul 07:58 WIB. Selain pull dan penghapusan tag sementara yang diotorisasi, tidak ada perubahan pada live; inventaris Docker tetap 10 container, 7 running.
+
 ## Phase 7.0: penilaian cutover live pada 6 Desember 2026
 
 **Catatan historis:** Ini hasil penilaian sebelum keputusan model sederhana di atas. Gate adopsi lama tidak lagi menjadi syarat cutover.
